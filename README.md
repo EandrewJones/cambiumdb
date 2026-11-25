@@ -77,7 +77,9 @@ Every write commits through an S3 conditional put (`If-None-Match` / `If-Match`)
 - **AWS S3**
 - **SeaweedFS ≥ 4.55**: verified, including under concurrent writes. SeaweedFS 3.97 fails: it rejects a second conditional put but lets concurrent ones all succeed.
 
-Any other S3-compatible store must pass the startup check. On startup GroveFS writes probe objects under `.grovefs/probe/`, checks that a repeated create-only put is rejected and that exactly one of several concurrent create-only puts succeeds, then deletes them. If the backend fails, GroveFS refuses to start with `S3 backend does not enforce conditional writes`.
+Any other S3-compatible store must pass the startup check. On startup GroveFS writes probe objects under `.grovefs/probe/` and checks both `If-None-Match` and `If-Match`, sequentially and concurrently: a repeated create-only put and a put on a stale ETag must be rejected, a put on the current ETag must succeed, and at most one of several concurrent create-only puts, or of several concurrent puts on the same ETag, may succeed. It then deletes the probe objects. If the backend fails, GroveFS refuses to start with `S3 backend does not enforce conditional writes`.
+
+In a versioned bucket, each process start leaves delete markers and noncurrent versions under `.grovefs/probe/`; a lifecycle rule on that prefix can expire them.
 
 ### Authentication
 

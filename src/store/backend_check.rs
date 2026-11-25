@@ -4,7 +4,9 @@
 //! backend that accepts `If-None-Match` / `If-Match` but does not enforce them
 //! (LocalStack 3.0 ignores them; SeaweedFS 3.97 enforces them only sequentially)
 //! would let concurrent writers overwrite each other silently, so the store
-//! checks before it starts.
+//! checks before it starts. Both conditions are checked: creates commit through
+//! `If-None-Match`, updates through `If-Match`, and backends have shipped the
+//! two separately.
 
 use super::l3::{L3Error, L3Store, PutCondition};
 use super::types::ObjectMeta;
@@ -17,16 +19,19 @@ use tokio::sync::OnceCell;
 /// Prefix for probe objects; each probe uses fresh keys and deletes them.
 const PROBE_PREFIX: &str = ".grovefs/probe/";
 
-/// Number of simultaneous create-only puts per round of the concurrent check.
+/// Number of simultaneous conditional puts per round of the concurrent check.
 const CONCURRENT_PUTS: usize = 8;
 
-/// Rounds of the concurrent check, each on a fresh key. The first round mostly
+/// Rounds of the concurrent create-only check, each on a fresh key. The first round mostly
 /// opens connections: one request rides the connection left warm by the
 /// sequential check and finishes before the rest connect, so a non-atomic
 /// backend (SeaweedFS 3.97) can pass it. Later rounds race on warm connections.
 const CONCURRENT_ROUNDS: usize = 3;
 
-const UNSAFE_BACKEND: &str = "S3 backend does not enforce conditional writes (If-None-Match); refusing to start because concurrent writes could be lost";
+const UNSAFE_BACKEND: &str = "S3 backend does not enforce conditional writes (If-None-Match / If-Match); refusing to start because concurrent writes could be lost";
+
+/// A well-formed ETag that no probe object has: an `If-Match` on it must fail.
+const STALE_ETAG: &str = "\"deadbeefdeadbeefdeadbeefdeadbeef\"";
 
 /// `(endpoint, bucket)`, from [`L3Store::backend_id`].
 type BackendId = (String, String);
@@ -51,8 +56,9 @@ pub async fn verify_conditional_writes(l3: &L3Store) -> Result<(), StoreError> {
         .map(|_| ())
 }
 
-/// Verify that the backend enforces `If-None-Match: *`, both for sequential and
-/// concurrent puts to one key. Uncached; see [`verify_conditional_writes`].
+/// Verify that the backend enforces `If-None-Match: *` and `If-Match`, both for
+/// sequential puts and for concurrent puts to one key. Uncached; see
+/// [`verify_conditional_writes`].
 ///
 /// Returns [`StoreError::Internal`] when the backend accepts a put it should have
 /// rejected, and [`StoreError::S3`] for any other failure (network, auth, ...)
@@ -66,65 +72,119 @@ pub async fn probe_conditional_writes(l3: &L3Store) -> Result<(), StoreError> {
 
     for _ in 0..CONCURRENT_ROUNDS {
         let key = probe_key();
-        let concurrent = check_concurrent(l3, &key).await;
+        let concurrent = race(l3, &key, PutCondition::IfAbsent, 1).await;
         cleanup(l3, &key).await;
         concurrent?;
     }
-    Ok(())
+
+    // Updates commit through If-Match, which backends have shipped separately
+    // from If-None-Match. This round runs on connections the rounds above warmed.
+    let key = probe_key();
+    let concurrent = check_concurrent_if_match(l3, &key).await;
+    cleanup(l3, &key).await;
+    concurrent
 }
 
 fn probe_key() -> String {
     format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4())
 }
 
-async fn put_if_absent(l3: &L3Store, key: &str) -> Result<String, L3Error> {
+/// One conditional probe put recording `version` (so a test can see which puts
+/// landed). Returns the new ETag.
+async fn put(l3: &L3Store, key: &str, cond: PutCondition, version: u64) -> Result<String, L3Error> {
     let meta = ObjectMeta {
         path: key.to_string(),
         content_type: "application/octet-stream".to_string(),
-        version: 1,
+        version,
         updated_at: 0,
         size: 0,
     };
     let commit_id = uuid::Uuid::new_v4().to_string();
-    // Non-empty body: LocalStack 3.0 answers an empty conditional put with a 500,
-    // which would be reported as an S3 error instead of an unsafe backend.
-    l3.put_conditional(
-        key,
-        &Bytes::from_static(b"probe"),
-        &meta,
-        PutCondition::IfAbsent,
-        &commit_id,
-    )
-    .await
+    // A body unique to this put: the ETag is the body's MD5, so identical bodies
+    // would leave the ETag unchanged and every If-Match racer would rightly win.
+    // Non-empty also matters: LocalStack 3.0 answers an empty conditional put
+    // with a 500, which would be reported as an S3 error, not an unsafe backend.
+    let body = Bytes::from(commit_id.clone());
+    l3.put_conditional(key, &body, &meta, cond, &commit_id)
+        .await
+}
+
+/// Create `key` at version 1 and return its ETag (from the put, or a HEAD if the
+/// backend's put response carries none).
+async fn create(l3: &L3Store, key: &str) -> Result<String, StoreError> {
+    let etag = put(l3, key, PutCondition::IfAbsent, 1)
+        .await
+        .map_err(|e| s3_error("first create-only put", e))?;
+    if !etag.is_empty() {
+        return Ok(etag);
+    }
+    match l3.head(key).await {
+        Ok(Some(head)) if !head.etag.is_empty() => Ok(head.etag),
+        Ok(_) => Err(StoreError::S3(
+            "conditional-write probe: HeadObject returned no ETag for the probe object".to_string(),
+        )),
+        Err(e) => Err(s3_error("head after create", e)),
+    }
 }
 
 fn s3_error(step: &str, e: L3Error) -> StoreError {
     StoreError::S3(format!("conditional-write probe, {step}: {e}"))
 }
 
-/// Create a key, then create it again: the second put must be rejected.
-async fn check_sequential(l3: &L3Store, key: &str) -> Result<(), StoreError> {
-    put_if_absent(l3, key)
-        .await
-        .map_err(|e| s3_error("first create-only put", e))?;
-    match put_if_absent(l3, key).await {
-        Ok(_) => Err(StoreError::Internal(UNSAFE_BACKEND.to_string())),
+fn unsafe_backend() -> StoreError {
+    StoreError::Internal(UNSAFE_BACKEND.to_string())
+}
+
+/// A put the backend must reject with a precondition failure.
+fn expect_rejected(result: Result<String, L3Error>, step: &str) -> Result<(), StoreError> {
+    match result {
+        Ok(_) => Err(unsafe_backend()),
         Err(L3Error::PreconditionFailed) => Ok(()),
-        Err(e) => Err(s3_error("second create-only put", e)),
+        Err(e) => Err(s3_error(step, e)),
     }
 }
 
-/// Race [`CONCURRENT_PUTS`] create-only puts on one fresh key: at most one may win.
+/// On a fresh `key`: create it (version 1); create it again, which must be
+/// rejected; put with a stale `If-Match`, which must be rejected; then put with
+/// the real ETag, which must succeed. Leaves `key` at version 2 on a safe backend.
+pub async fn check_sequential(l3: &L3Store, key: &str) -> Result<(), StoreError> {
+    let etag = create(l3, key).await?;
+    expect_rejected(
+        put(l3, key, PutCondition::IfAbsent, 1).await,
+        "second create-only put",
+    )?;
+    expect_rejected(
+        put(l3, key, PutCondition::IfMatch(STALE_ETAG.to_string()), 2).await,
+        "put with a stale If-Match",
+    )?;
+    match put(l3, key, PutCondition::IfMatch(etag), 2).await {
+        Ok(_) => Ok(()),
+        // Rejecting the current ETag is not a lost write, but it is not
+        // If-Match semantics either; the commit protocol cannot run on it.
+        Err(L3Error::PreconditionFailed) => Err(unsafe_backend()),
+        Err(e) => Err(s3_error("put with the current If-Match", e)),
+    }
+}
+
+/// On a fresh `key`: create it, then race [`CONCURRENT_PUTS`] puts with
+/// `If-Match` on its ETag. At most one may win.
+pub async fn check_concurrent_if_match(l3: &L3Store, key: &str) -> Result<(), StoreError> {
+    let etag = create(l3, key).await?;
+    race(l3, key, PutCondition::IfMatch(etag), 2).await
+}
+
+/// Race [`CONCURRENT_PUTS`] puts under `cond` on one key: at most one may win.
 ///
 /// Each put runs in its own task. Polled together in one task (`join_all`) the
 /// requests are signed and sent one after another and reach the server nearly
 /// sequentially, which SeaweedFS 3.97 then passes.
-async fn check_concurrent(l3: &L3Store, key: &str) -> Result<(), StoreError> {
+async fn race(l3: &L3Store, key: &str, cond: PutCondition, version: u64) -> Result<(), StoreError> {
     let tasks: Vec<_> = (0..CONCURRENT_PUTS)
         .map(|_| {
             let l3 = l3.clone();
             let key = key.to_string();
-            tokio::spawn(async move { put_if_absent(&l3, &key).await })
+            let cond = cond.clone();
+            tokio::spawn(async move { put(&l3, &key, cond, version).await })
         })
         .collect();
 
@@ -136,14 +196,14 @@ async fn check_concurrent(l3: &L3Store, key: &str) -> Result<(), StoreError> {
         match result {
             Ok(_) => winners += 1,
             Err(L3Error::PreconditionFailed) => {}
-            Err(e) => return Err(s3_error("concurrent create-only put", e)),
+            Err(e) => return Err(s3_error("concurrent conditional put", e)),
         }
     }
     // Zero winners passes: every put was rejected, which is safe (no write was
     // lost). AWS can reject all racers with 409 ConditionalRequestConflict, which
     // `put_conditional` already reports as PreconditionFailed.
     if winners > 1 {
-        return Err(StoreError::Internal(UNSAFE_BACKEND.to_string()));
+        return Err(unsafe_backend());
     }
     Ok(())
 }

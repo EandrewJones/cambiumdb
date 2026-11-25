@@ -63,7 +63,7 @@ Batch reads do the same per tier in bulk: L1 lookups, one Redis `MGET`, then bou
 
 The flush worker (batching by count or interval, dedup by path, retry with backoff, a Redis DLQ behind `/admin/dlq` and `/admin/dlq/retry`) is still constructed and `/admin/drain` still stops it, but no write enqueues to it.
 
-On startup, `store/backend_check.rs` probes the bucket under `.grovefs/probe/` (a repeated create-only put must be rejected, and exactly one of several concurrent ones may succeed) and refuses to start if S3 does not enforce conditional writes, since every commit relies on them. A passed probe is cached for the process per endpoint and bucket; a failed one runs again on the next start.
+On startup, `store/backend_check.rs` probes the bucket under `.grovefs/probe/`, checking both `If-None-Match` and `If-Match`, sequentially and concurrently (a repeated create-only put and a put on a stale ETag must be rejected, a put on the current ETag must succeed, and at most one of several concurrent create-only puts, or of several concurrent puts on one ETag, may succeed), and refuses to start if S3 does not enforce conditional writes, since every commit relies on them. A passed probe is cached for the process per endpoint and bucket; a failed one runs again on the next start.
 
 If Redis fails repeatedly, the circuit breaker opens: reads go straight to S3, and writes still commit to S3 (versions are unaffected) until a half-open probe succeeds.
 
