@@ -154,3 +154,26 @@ async fn stale_read_backfill_does_not_regress_l2() {
     assert_eq!(resp.headers()["x-version"].to_str().unwrap(), "2");
     assert_eq!(resp.text().await.unwrap(), "v2");
 }
+
+/// Redis may evict the content key while its small version key survives
+/// (e.g. `allkeys-lru`). A backfill at the same version must repair the hole.
+#[tokio::test]
+async fn l2_set_recaches_when_content_key_evicted() {
+    let l2 = common::l2_cache().await;
+    let path = unique_path();
+
+    assert!(l2.set(&path, &entry(&path, "v2", 2), TTL).await.unwrap());
+    let mut conn = common::redis_connection().await;
+    let _: () = redis::cmd("DEL")
+        .arg(format!("gfs:{path}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let stored = l2.set(&path, &entry(&path, "v2", 2), TTL).await.unwrap();
+
+    assert!(stored, "a missing content key must not block re-caching");
+    let got = l2.get(&path).await.unwrap().expect("entry cached");
+    assert_eq!(got.meta.version, 2);
+    assert_eq!(got.content.as_ref(), b"v2");
+}
