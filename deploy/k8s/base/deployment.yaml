@@ -23,6 +23,14 @@ spec:
           readinessProbe:
             httpGet: { path: /health, port: http }
             periodSeconds: 5
+          # Startup probes the S3 backend for conditional-write support before
+          # serving (several seconds to ~20 s on a cold SeaweedFS); allow up to
+          # 60 s so liveness doesn't restart the pod mid-check.
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/grpc-health-probe", "-addr=:50051"]
+            periodSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             exec:
               command: ["/usr/local/bin/grpc-health-probe", "-addr=:50051"]
