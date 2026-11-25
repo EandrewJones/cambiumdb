@@ -4,6 +4,7 @@ mod flush_test;
 mod http_error_test;
 mod l1_test;
 mod l2_test;
+mod l3_backend_id_test;
 mod tls_test;
 mod types_test;
 mod write_tracker_test;

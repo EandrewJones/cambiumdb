@@ -101,6 +101,19 @@ fn is_precondition_failure(status: u16, code: Option<&str>) -> bool {
     status == 412 || (status == 409 && code == Some("ConditionalRequestConflict"))
 }
 
+/// The client's custom endpoint URL, if one is set.
+///
+/// The SDK has no getter for it (it lives in a crate-private config layer), so it
+/// is read from the config's `Debug` output, where a set endpoint appears as
+/// `EndpointUrl("<url>")`. A unit test pins this format against real clients.
+fn endpoint_url(config: &aws_sdk_s3::Config) -> Option<String> {
+    const MARKER: &str = "Set(EndpointUrl(\"";
+    let debug = format!("{config:?}");
+    let start = debug.find(MARKER)? + MARKER.len();
+    let len = debug[start..].find('"')?;
+    Some(debug[start..start + len].to_string())
+}
+
 impl L3Store {
     /// Build an S3 client from the default AWS credential chain (env vars, instance
     /// profile, etc.). `endpoint` points at an S3-compatible store (MinIO, Garage,
@@ -130,6 +143,14 @@ impl L3Store {
     /// Create with an existing S3 client (e.g. tests pointing at a container).
     pub fn with_client(client: Client, bucket: String) -> Self {
         Self { client, bucket }
+    }
+
+    /// Identifies the backend this store writes to: `(endpoint, bucket)`, with
+    /// `"aws-default"` as the endpoint when the client has no custom endpoint URL.
+    pub fn backend_id(&self) -> (String, String) {
+        let endpoint =
+            endpoint_url(self.client.config()).unwrap_or_else(|| "aws-default".to_string());
+        (endpoint, self.bucket.clone())
     }
 
     /// Fetch an object and its custom metadata (`grovefs-version`, `grovefs-content-type`,

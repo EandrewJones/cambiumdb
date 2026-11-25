@@ -10,6 +10,9 @@ use super::l3::{L3Error, L3Store, PutCondition};
 use super::types::ObjectMeta;
 use super::StoreError;
 use bytes::Bytes;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::OnceCell;
 
 /// Prefix for probe objects; each probe uses fresh keys and deletes them.
 const PROBE_PREFIX: &str = ".grovefs/probe/";
@@ -25,14 +28,37 @@ const CONCURRENT_ROUNDS: usize = 3;
 
 const UNSAFE_BACKEND: &str = "S3 backend does not enforce conditional writes (If-None-Match); refusing to start because concurrent writes could be lost";
 
+/// `(endpoint, bucket)`, from [`L3Store::backend_id`].
+type BackendId = (String, String);
+
+/// Backends (by [`L3Store::backend_id`]) that passed the probe in this process.
+/// A cell is set only on success, so a failed probe runs again next time, and
+/// concurrent callers for one backend wait for a single in-flight probe.
+static VERIFIED: LazyLock<Mutex<HashMap<BackendId, Arc<OnceCell<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// [`probe_conditional_writes`], run at most once per backend per process: the
+/// concurrent check can take seconds on SeaweedFS, and every `Store` calls this.
+pub async fn verify_conditional_writes(l3: &L3Store) -> Result<(), StoreError> {
+    let cell = VERIFIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(l3.backend_id())
+        .or_default()
+        .clone();
+    cell.get_or_try_init(|| probe_conditional_writes(l3))
+        .await
+        .map(|_| ())
+}
+
 /// Verify that the backend enforces `If-None-Match: *`, both for sequential and
-/// concurrent puts to one key.
+/// concurrent puts to one key. Uncached; see [`verify_conditional_writes`].
 ///
 /// Returns [`StoreError::Internal`] when the backend accepts a put it should have
 /// rejected, and [`StoreError::S3`] for any other failure (network, auth, ...)
 /// so that misconfiguration is not reported as an unsafe backend. Probe objects
 /// are deleted whether or not the check passes.
-pub async fn verify_conditional_writes(l3: &L3Store) -> Result<(), StoreError> {
+pub async fn probe_conditional_writes(l3: &L3Store) -> Result<(), StoreError> {
     let key = probe_key();
     let sequential = check_sequential(l3, &key).await;
     cleanup(l3, &key).await;
@@ -88,7 +114,7 @@ async fn check_sequential(l3: &L3Store, key: &str) -> Result<(), StoreError> {
     }
 }
 
-/// Race [`CONCURRENT_PUTS`] create-only puts on one fresh key: exactly one may win.
+/// Race [`CONCURRENT_PUTS`] create-only puts on one fresh key: at most one may win.
 ///
 /// Each put runs in its own task. Polled together in one task (`join_all`) the
 /// requests are signed and sent one after another and reach the server nearly
@@ -113,13 +139,13 @@ async fn check_concurrent(l3: &L3Store, key: &str) -> Result<(), StoreError> {
             Err(e) => return Err(s3_error("concurrent create-only put", e)),
         }
     }
-    match winners {
-        1 => Ok(()),
-        0 => Err(StoreError::S3(format!(
-            "conditional-write probe: none of {CONCURRENT_PUTS} concurrent create-only puts to a new key succeeded"
-        ))),
-        _ => Err(StoreError::Internal(UNSAFE_BACKEND.to_string())),
+    // Zero winners passes: every put was rejected, which is safe (no write was
+    // lost). AWS can reject all racers with 409 ConditionalRequestConflict, which
+    // `put_conditional` already reports as PreconditionFailed.
+    if winners > 1 {
+        return Err(StoreError::Internal(UNSAFE_BACKEND.to_string()));
     }
+    Ok(())
 }
 
 async fn cleanup(l3: &L3Store, key: &str) {

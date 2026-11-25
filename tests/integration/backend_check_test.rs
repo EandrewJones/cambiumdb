@@ -2,7 +2,7 @@
 //! conditional writes, since the commit protocol would silently lose updates.
 
 use crate::common;
-use grovefs::store::backend_check::verify_conditional_writes;
+use grovefs::store::backend_check::{probe_conditional_writes, verify_conditional_writes};
 use grovefs::store::l3::L3Store;
 use grovefs::store::{Store, StoreError};
 
@@ -28,7 +28,7 @@ async fn probe_passes_on_seaweedfs() {
     let bucket = format!("probe-{}", uuid::Uuid::new_v4());
     client.create_bucket().bucket(&bucket).send().await.unwrap();
 
-    verify_conditional_writes(&L3Store::with_client(client.clone(), bucket.clone()))
+    probe_conditional_writes(&L3Store::with_client(client.clone(), bucket.clone()))
         .await
         .expect("SeaweedFS 4.55 enforces conditional writes");
 
@@ -49,13 +49,22 @@ async fn probe_passes_on_seaweedfs() {
 #[tokio::test]
 async fn probe_rejects_localstack_3_0() {
     let localstack = common::start_localstack_3_0().await;
-    assert_unsafe_backend(verify_conditional_writes(&l3(localstack.client().await)).await);
+    assert_unsafe_backend(probe_conditional_writes(&l3(localstack.client().await)).await);
+}
+
+/// Only a passed probe is cached: a failing backend is probed (and refused) every time.
+#[tokio::test]
+async fn failed_probe_is_not_cached() {
+    let localstack = common::start_localstack_3_0().await;
+    let store = l3(localstack.client().await);
+    assert_unsafe_backend(verify_conditional_writes(&store).await);
+    assert_unsafe_backend(verify_conditional_writes(&store).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn probe_rejects_seaweedfs_3_97() {
     let seaweedfs = common::start_seaweedfs("3.97").await;
-    assert_unsafe_backend(verify_conditional_writes(&l3(seaweedfs.client().await)).await);
+    assert_unsafe_backend(probe_conditional_writes(&l3(seaweedfs.client().await)).await);
 }
 
 #[tokio::test]
