@@ -1,0 +1,5 @@
+# Default parallelism for integration tests.
+# Override locally:  RUST_TEST_THREADS=16 cargo test
+# Override in CI:    RUST_TEST_THREADS=4  cargo test
+[env]
+RUST_TEST_THREADS = { value = "8", force = false }

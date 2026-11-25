@@ -1,0 +1,83 @@
+use bytes::Bytes;
+use grovefs::store::l1::L1Cache;
+use grovefs::store::types::{CacheEntry, ObjectMeta};
+
+fn make_entry(path: &str, content: &[u8], version: u64) -> CacheEntry {
+    CacheEntry::new(
+        ObjectMeta {
+            path: path.to_string(),
+            content_type: "text/plain".to_string(),
+            version,
+            updated_at: 1700000000000,
+            size: content.len() as u64,
+        },
+        Bytes::copy_from_slice(content),
+    )
+}
+
+#[tokio::test]
+async fn insert_and_get() {
+    let cache = L1Cache::new(10, 60);
+    let entry = make_entry("test.txt", b"hello", 1);
+
+    cache.insert("test.txt", entry.clone(), 60).await;
+    let result = cache.get("test.txt").await;
+
+    assert!(result.is_some());
+    let got = result.unwrap();
+    assert_eq!(got.content.as_ref(), b"hello");
+    assert_eq!(got.meta.version, 1);
+}
+
+#[tokio::test]
+async fn get_miss_returns_none() {
+    let cache = L1Cache::new(10, 60);
+    let result = cache.get("nonexistent").await;
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn invalidate_removes_entry() {
+    let cache = L1Cache::new(10, 60);
+    let entry = make_entry("test.txt", b"hello", 1);
+
+    cache.insert("test.txt", entry, 60).await;
+    cache.invalidate("test.txt").await;
+
+    let result = cache.get("test.txt").await;
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn ttl_expiry() {
+    // Create cache with 1-second TTL
+    let cache = L1Cache::new(10, 1);
+    let entry = make_entry("test.txt", b"hello", 1);
+
+    cache.insert("test.txt", entry, 1).await;
+
+    // Should exist immediately
+    assert!(cache.get("test.txt").await.is_some());
+
+    // Wait for TTL to expire
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    // Should be gone
+    assert!(cache.get("test.txt").await.is_none());
+}
+
+#[tokio::test]
+async fn overwrites_existing_entry() {
+    let cache = L1Cache::new(10, 60);
+
+    cache
+        .insert("test.txt", make_entry("test.txt", b"v1", 1), 60)
+        .await;
+    cache
+        .insert("test.txt", make_entry("test.txt", b"v2", 2), 60)
+        .await;
+
+    let result = cache.get("test.txt").await.unwrap();
+    assert_eq!(result.content.as_ref(), b"v2");
+    assert_eq!(result.meta.version, 2);
+}

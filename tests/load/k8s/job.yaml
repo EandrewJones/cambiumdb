@@ -1,0 +1,71 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: grovefs-load-test
+  labels:
+    app: grovefs-load-test
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: grovefs-load-test
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: k6
+          image: grafana/k6:0.56.0
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /tests/shared /tests/scenarios
+              cp /scripts/shared/* /tests/shared/
+              cp /scripts/scenarios/* /tests/scenarios/
+
+              echo "=== Running scenario: ${SCENARIO} ==="
+              echo "Target: ${BASE_URL}"
+              echo ""
+
+              k6 run \
+                -e BASE_URL="${BASE_URL}" \
+                -e API_KEY_AGENT="${API_KEY_AGENT}" \
+                -e API_KEY_READER="${API_KEY_READER}" \
+                "/tests/scenarios/${SCENARIO}"
+          env:
+            - name: BASE_URL
+              value: "http://grovefs.grovefs-dev:8080"
+            - name: SCENARIO
+              value: "01_agent_workload.js"
+            - name: API_KEY_AGENT
+              valueFrom:
+                secretKeyRef:
+                  name: grovefs-load-test-keys
+                  key: API_KEY_AGENT
+            - name: API_KEY_READER
+              valueFrom:
+                secretKeyRef:
+                  name: grovefs-load-test-keys
+                  key: API_KEY_READER
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+          volumeMounts:
+            - name: shared-scripts
+              mountPath: /scripts/shared
+              readOnly: true
+            - name: scenario-scripts
+              mountPath: /scripts/scenarios
+              readOnly: true
+      volumes:
+        - name: shared-scripts
+          configMap:
+            name: load-test-shared
+        - name: scenario-scripts
+          configMap:
+            name: load-test-scenarios

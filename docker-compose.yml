@@ -1,0 +1,55 @@
+# Local GroveFS stack: Redis (L2 cache) + SeaweedFS (S3-compatible L3) + GroveFS.
+#
+#   docker compose up --build          # full stack, API on :8080 / gRPC on :50051
+#   docker compose up -d redis s3 s3-init && make dev   # deps only, run grovefs with cargo
+#
+# The dev API key is "dev-key" (see GROVEFS_AUTH_CLIENTS below). Do not reuse
+# these settings outside local development.
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 15
+
+  s3:
+    image: chrislusf/seaweedfs:3.97
+    command: server -s3 -dir=/data -ip.bind=0.0.0.0
+    ports: ["8333:8333"]
+    volumes: [s3-data:/data]
+
+  s3-init:
+    image: amazon/aws-cli:2.27.50
+    depends_on: [s3]
+    environment:
+      AWS_ACCESS_KEY_ID: dev
+      AWS_SECRET_ACCESS_KEY: dev
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until aws --endpoint-url http://s3:8333 s3 ls >/dev/null 2>&1; do sleep 1; done
+        aws --endpoint-url http://s3:8333 s3 mb s3://grovefs || true
+
+  grovefs:
+    build: .
+    depends_on:
+      redis: { condition: service_healthy }
+      s3-init: { condition: service_completed_successfully }
+    ports: ["8080:8080", "50051:50051"]
+    environment:
+      RUST_LOG: info
+      GROVEFS_REDIS_URL: redis://redis:6379
+      GROVEFS_S3_BUCKET: grovefs
+      GROVEFS_S3_REGION: us-east-1
+      GROVEFS_S3_ENDPOINT: http://s3:8333
+      GROVEFS_S3_FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: dev
+      AWS_SECRET_ACCESS_KEY: dev
+      GROVEFS_AUTH_CLIENTS: '[{"name":"dev","key_env":"GROVEFS_DEV_KEY"}]'
+      GROVEFS_DEV_KEY: dev-key
+
+volumes:
+  s3-data:

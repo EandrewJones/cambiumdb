@@ -1,0 +1,445 @@
+use aws_sdk_s3::Client as S3Client;
+use grovefs::auth::policy::{AuthConfig, ClientPolicy};
+use grovefs::auth::AuthLayer;
+use grovefs::config::Config;
+use grovefs::store::Store;
+use grovefs::transport;
+use std::sync::Arc;
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers_modules::localstack::LocalStack;
+use testcontainers_modules::redis::Redis;
+use tokio::sync::OnceCell;
+
+// ---------------------------------------------------------------------------
+// Container cleanup on process exit
+// ---------------------------------------------------------------------------
+
+/// Container IDs registered for cleanup. Accessed from an `atexit` handler,
+/// so we use a `std::sync::Mutex` (not tokio) to be safe outside async context.
+static CONTAINER_IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Register a container ID for cleanup when the process exits.
+fn register_container(id: &str) {
+    CONTAINER_IDS.lock().unwrap().push(id.to_string());
+}
+
+/// Force-remove all registered containers. Called via `atexit`.
+extern "C" fn cleanup_containers() {
+    let ids = CONTAINER_IDS.lock().unwrap();
+    if ids.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("docker")
+        .arg("rm")
+        .arg("-f")
+        .args(ids.iter().map(|s| s.as_str()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// One-time registration of the `atexit` handler.
+static ATEXIT_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+fn ensure_atexit_hook() {
+    ATEXIT_REGISTERED.call_once(|| unsafe {
+        libc::atexit(cleanup_containers);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Container handles (kept alive for the process lifetime)
+// ---------------------------------------------------------------------------
+
+struct TestRedis {
+    #[allow(dead_code)]
+    container: ContainerAsync<Redis>,
+    url: String,
+}
+
+struct TestLocalStack {
+    #[allow(dead_code)]
+    container: ContainerAsync<LocalStack>,
+    s3_client: S3Client,
+}
+
+const TEST_BUCKET: &str = "test-content-store";
+
+/// Shared infrastructure singleton — one Redis + one LocalStack per test binary.
+struct SharedInfra {
+    #[allow(dead_code)]
+    redis: TestRedis,
+    #[allow(dead_code)]
+    localstack: TestLocalStack,
+    /// Base config pointing at the shared containers.
+    config: Config,
+}
+
+static SHARED: OnceCell<SharedInfra> = OnceCell::const_new();
+
+async fn start_redis() -> TestRedis {
+    ensure_atexit_hook();
+    let container = Redis::default().start().await.unwrap();
+    register_container(container.id());
+    let port = container.get_host_port_ipv4(6379).await.unwrap();
+    let url = format!("redis://127.0.0.1:{port}");
+    TestRedis { container, url }
+}
+
+/// Start LocalStack with up to 3 retries to handle transient container failures.
+async fn start_localstack() -> TestLocalStack {
+    let mut last_err = None;
+    for attempt in 1..=3 {
+        let result = LocalStack::default()
+            .with_env_var("SERVICES", "s3")
+            .with_tag("3.0")
+            .start()
+            .await;
+
+        match result {
+            Ok(container) => {
+                register_container(container.id());
+                let port = container.get_host_port_ipv4(4566).await.unwrap();
+                let endpoint_url = format!("http://127.0.0.1:{port}");
+
+                let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                    .endpoint_url(&endpoint_url)
+                    .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                        "test", "test", None, None, "test",
+                    ))
+                    .load()
+                    .await;
+
+                let s3_config = aws_sdk_s3::config::Builder::from(&config)
+                    .force_path_style(true)
+                    .build();
+                let s3_client = S3Client::from_conf(s3_config);
+
+                return TestLocalStack {
+                    container,
+                    s3_client,
+                };
+            }
+            Err(e) => {
+                eprintln!("LocalStack attempt {attempt}/3 failed: {e}");
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+    panic!(
+        "Failed to start LocalStack after 3 attempts: {}",
+        last_err.unwrap()
+    );
+}
+
+/// Get (or initialise) the shared containers. First caller wins; all others wait.
+async fn shared_infra() -> &'static SharedInfra {
+    SHARED
+        .get_or_init(|| async {
+            let redis = start_redis().await;
+            let localstack = start_localstack().await;
+
+            localstack
+                .s3_client
+                .create_bucket()
+                .bucket(TEST_BUCKET)
+                .send()
+                .await
+                .unwrap();
+
+            let config = Config {
+                redis_url: redis.url.clone(),
+                s3_bucket: TEST_BUCKET.to_string(),
+                s3_region: "us-east-1".to_string(),
+                s3_endpoint: None,
+                s3_force_path_style: false,
+                auth_key_source: grovefs::config::AuthKeySource::Env,
+                auth_ssm_prefix: "/grovefs/".to_string(),
+                http_port: 0,
+                grpc_port: 0,
+                l1_max_size_mb: 10,
+                l1_default_ttl_seconds: 10,
+                default_ttl_seconds: 3600,
+                flush_interval_seconds: 5,
+                flush_batch_size: 50,
+                flush_max_concurrent_puts: 8,
+                transport: grovefs::config::TransportMode::Both,
+                metadata_index_enabled: true,
+                auto_compress_text: true,
+                pubsub_enabled: true,
+                dlq_max_size: 1000,
+                max_content_size_bytes: 9 * 1024 * 1024,
+                write_freq_window_seconds: 60,
+                write_freq_hot_threshold: 10,
+                write_freq_hot_ttl_seconds: 120,
+                l1_max_entry_size_bytes: 512 * 1024,
+            };
+
+            SharedInfra {
+                redis,
+                localstack,
+                config,
+            }
+        })
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Per-test service (own Store + HTTP/gRPC servers, shared containers)
+// ---------------------------------------------------------------------------
+
+/// Create a [`Store`] from the shared infra with an optional config override.
+async fn create_store(config: Config, s3_client: &S3Client) -> Arc<Store> {
+    let store = Store::new_with_s3_client(config, s3_client.clone())
+        .await
+        .unwrap();
+    Arc::new(store)
+}
+
+/// Holds server addresses for an integration test.
+pub struct TestService {
+    pub addr: String,
+    pub grpc_addr: String,
+}
+
+/// Start both HTTP and gRPC servers with the given store and auth layer.
+async fn start_http_and_grpc(store: Arc<Store>, auth_layer: AuthLayer) -> (String, String) {
+    // Start HTTP server
+    let app = transport::http::router(store.clone(), auth_layer.clone());
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let addr_str = format!("http://{http_addr}");
+
+    tokio::spawn(async move {
+        axum::serve(http_listener, app).await.unwrap();
+    });
+
+    // Start gRPC server
+    let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_sock_addr = grpc_listener.local_addr().unwrap();
+    let grpc_addr_str = format!("http://{grpc_sock_addr}");
+
+    let grpc_service = transport::grpc::GrpcService::new(store).into_server();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
+
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<transport::grpc::proto::grove_fs_server::GroveFsServer<
+            transport::grpc::GrpcService,
+        >>()
+        .await;
+
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .layer(auth_layer)
+            .add_service(health_service)
+            .add_service(grpc_service)
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    (addr_str, grpc_addr_str)
+}
+
+/// Spin up HTTP and gRPC servers on random ports (no auth), reusing shared containers.
+pub async fn start_service() -> TestService {
+    let infra = shared_infra().await;
+    let store = create_store(infra.config.clone(), &infra.localstack.s3_client).await;
+
+    let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
+    let auth_layer = AuthLayer::new(auth);
+
+    let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
+    TestService { addr, grpc_addr }
+}
+
+/// Same as [`start_service()`] but configures API key authentication.
+pub async fn start_service_with_auth(api_key: &str, client_name: &str) -> TestService {
+    let infra = shared_infra().await;
+    let store = create_store(infra.config.clone(), &infra.localstack.s3_client).await;
+
+    let env_key = format!("AUTH_KEY_{}", client_name.to_uppercase());
+    let auth = AuthConfig::from_vars(vec![(env_key, api_key.to_string())]);
+    let auth_layer = AuthLayer::new(Arc::new(auth));
+
+    let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
+    TestService { addr, grpc_addr }
+}
+
+/// Start a service with a specific set of [`ClientPolicy`] entries.
+///
+/// `keys` is a list of `(env_var_name, raw_key_value)` pairs that the policies reference
+/// via their `key_env` field.
+pub async fn start_service_with_policy(
+    policies: &[ClientPolicy],
+    keys: &[(&str, &str)],
+) -> TestService {
+    let infra = shared_infra().await;
+    let store = create_store(infra.config.clone(), &infra.localstack.s3_client).await;
+
+    let key_map: std::collections::HashMap<String, String> = keys
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let auth =
+        AuthConfig::from_client_policies_with_env(policies, |name| key_map.get(name).cloned());
+    let auth_layer = AuthLayer::new(Arc::new(auth));
+
+    let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
+    TestService { addr, grpc_addr }
+}
+
+/// Spin up a service with a custom max_content_size_bytes for global size limit testing.
+pub async fn start_service_with_max_content_size(max_content_size_bytes: u32) -> TestService {
+    let infra = shared_infra().await;
+    let mut config = infra.config.clone();
+    config.max_content_size_bytes = max_content_size_bytes;
+    let store = create_store(config, &infra.localstack.s3_client).await;
+
+    let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
+    let auth_layer = AuthLayer::new(auth);
+
+    let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
+    TestService { addr, grpc_addr }
+}
+
+/// Start a service with custom write frequency tracker settings (low thresholds for testing).
+pub async fn start_service_with_write_freq(hot_threshold: u32, window_seconds: u64) -> TestService {
+    let infra = shared_infra().await;
+    let mut config = infra.config.clone();
+    config.write_freq_hot_threshold = hot_threshold;
+    config.write_freq_window_seconds = window_seconds;
+    let store = create_store(config, &infra.localstack.s3_client).await;
+
+    let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
+    let auth_layer = AuthLayer::new(auth);
+
+    let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
+    TestService { addr, grpc_addr }
+}
+
+/// Start a service with a custom L1 max entry size (for size admission gate testing).
+pub async fn start_service_with_l1_max_entry_size(max_entry_size_bytes: u32) -> TestService {
+    let infra = shared_infra().await;
+    let mut config = infra.config.clone();
+    config.l1_max_entry_size_bytes = max_entry_size_bytes;
+    let store = create_store(config, &infra.localstack.s3_client).await;
+
+    let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
+    let auth_layer = AuthLayer::new(auth);
+
+    let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
+    TestService { addr, grpc_addr }
+}
+
+/// Get a Redis connection manager for direct tracker testing.
+pub async fn redis_connection() -> redis::aio::ConnectionManager {
+    let infra = shared_infra().await;
+    let client = redis::Client::open(infra.redis.url.as_str()).unwrap();
+    redis::aio::ConnectionManager::new(client).await.unwrap()
+}
+
+pub fn client() -> reqwest::Client {
+    reqwest::Client::new()
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus text exposition format parser
+// ---------------------------------------------------------------------------
+
+/// A parsed Prometheus metric line: `name{label="value",...} 123.45`
+#[derive(Debug)]
+pub struct MetricSample {
+    pub name: String,
+    pub labels: std::collections::HashMap<String, String>,
+    pub value: f64,
+}
+
+/// Parse Prometheus text exposition format into metric samples.
+/// Skips comment lines (`#`) and blank lines.
+pub fn parse_prometheus_text(text: &str) -> Vec<MetricSample> {
+    let mut samples = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(sample) = parse_metric_line(line) {
+            samples.push(sample);
+        }
+    }
+    samples
+}
+
+fn parse_metric_line(line: &str) -> Option<MetricSample> {
+    let (name_and_labels, value_str) = line.rsplit_once(' ')?;
+    let value: f64 = value_str.parse().ok()?;
+
+    if let Some(brace_start) = name_and_labels.find('{') {
+        let name = name_and_labels[..brace_start].to_string();
+        let labels_str = name_and_labels[brace_start + 1..].strip_suffix('}')?;
+        let labels = parse_labels(labels_str);
+        Some(MetricSample {
+            name,
+            labels,
+            value,
+        })
+    } else {
+        Some(MetricSample {
+            name: name_and_labels.to_string(),
+            labels: std::collections::HashMap::new(),
+            value,
+        })
+    }
+}
+
+fn parse_labels(s: &str) -> std::collections::HashMap<String, String> {
+    let mut labels = std::collections::HashMap::new();
+    if s.is_empty() {
+        return labels;
+    }
+    // Simple state-machine parser for key="value" pairs
+    let mut rest = s;
+    while !rest.is_empty() {
+        let eq = match rest.find('=') {
+            Some(i) => i,
+            None => break,
+        };
+        let key = rest[..eq].trim().to_string();
+        rest = &rest[eq + 1..];
+        // Expect opening quote
+        if !rest.starts_with('"') {
+            break;
+        }
+        rest = &rest[1..];
+        // Find closing quote (handle escaped quotes)
+        let mut value = String::new();
+        let mut chars = rest.chars();
+        loop {
+            match chars.next() {
+                Some('\\') => {
+                    if let Some(c) = chars.next() {
+                        value.push(c);
+                    }
+                }
+                Some('"') => break,
+                Some(c) => value.push(c),
+                None => break,
+            }
+        }
+        rest = chars.as_str();
+        labels.insert(key, value);
+        // Skip comma separator
+        rest = rest.trim_start_matches(',');
+    }
+    labels
+}
+
+/// Extract samples matching a metric name prefix.
+pub fn find_metrics<'a>(samples: &'a [MetricSample], name: &str) -> Vec<&'a MetricSample> {
+    samples.iter().filter(|s| s.name == name).collect()
+}

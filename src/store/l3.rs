@@ -1,0 +1,273 @@
+//! **L3 — S3 durable store** (source of truth).
+//!
+//! The slowest tier (~50 ms), but the only one that survives restarts. All other
+//! tiers (L1, L2) are caches that can be fully rebuilt from L3.
+//!
+//! On failure: S3 errors are propagated as `StoreError::S3` and surfaced to the
+//! caller. There is no fallback beyond L3.
+
+use super::types::{Object, ObjectMeta};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::Client;
+use bytes::Bytes;
+use std::collections::HashMap;
+
+#[derive(Debug, thiserror::Error)]
+pub enum L3Error {
+    #[error("S3 SDK error: {0}")]
+    Sdk(#[from] aws_sdk_s3::Error),
+    #[error("byte stream error: {0}")]
+    ByteStream(String),
+}
+
+/// S3-backed durable store — the source of truth for all content.
+///
+/// All other tiers (L1, L2) are caches that can be rebuilt from L3. Metadata such as
+/// version counters and content-type are stored as S3 custom metadata headers because
+/// S3 doesn't natively track version counters or preserve content-type across get/put.
+pub struct L3Store {
+    client: Client,
+    bucket: String,
+}
+
+/// Parse version, content-type, and updated_at from S3 custom metadata headers.
+/// Falls back to `fallback_content_type` (e.g. from the S3 response content-type header)
+/// when the custom header is absent.
+fn parse_s3_metadata(
+    metadata: &HashMap<String, String>,
+    fallback_content_type: Option<&str>,
+) -> (u64, String, i64) {
+    let version: u64 = metadata
+        .get("grovefs-version")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let content_type = metadata
+        .get("grovefs-content-type")
+        .cloned()
+        .or_else(|| fallback_content_type.map(|s| s.to_string()))
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let updated_at: i64 = metadata
+        .get("grovefs-updated-at")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    (version, content_type, updated_at)
+}
+
+impl L3Store {
+    /// Build an S3 client from the default AWS credential chain (env vars, instance
+    /// profile, etc.). `endpoint` points at an S3-compatible store (MinIO, Garage,
+    /// R2, ...); `force_path_style` is needed by most self-hosted ones.
+    pub async fn new(
+        bucket: &str,
+        region: &str,
+        endpoint: Option<&str>,
+        force_path_style: bool,
+    ) -> Self {
+        let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new(region.to_string()))
+            .load()
+            .await;
+        let mut builder = aws_sdk_s3::config::Builder::from(&sdk_config);
+        if let Some(endpoint) = endpoint {
+            builder = builder.endpoint_url(endpoint);
+        }
+        builder = builder.force_path_style(force_path_style);
+        let client = Client::from_conf(builder.build());
+        Self {
+            client,
+            bucket: bucket.to_string(),
+        }
+    }
+
+    /// Create with an existing S3 client (for testing with LocalStack).
+    pub fn with_client(client: Client, bucket: String) -> Self {
+        Self { client, bucket }
+    }
+
+    /// Fetch an object and its custom metadata (`grovefs-version`, `grovefs-content-type`,
+    /// `grovefs-updated-at`). These headers are the only reliable way to recover version
+    /// and content-type since S3 doesn't track them natively.
+    pub async fn get(&self, path: &str) -> Result<Option<Object>, L3Error> {
+        let result = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(path)
+            .send()
+            .await;
+
+        match result {
+            Ok(output) => {
+                let empty = HashMap::new();
+                let metadata = output.metadata().unwrap_or(&empty);
+                let (version, content_type, updated_at) =
+                    parse_s3_metadata(metadata, output.content_type());
+
+                let body = output
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| L3Error::ByteStream(e.to_string()))?
+                    .into_bytes();
+                let size = body.len() as u64;
+
+                Ok(Some(Object {
+                    content: body,
+                    meta: ObjectMeta {
+                        path: path.to_string(),
+                        content_type,
+                        version,
+                        updated_at,
+                        size,
+                    },
+                }))
+            }
+            Err(sdk_err) => {
+                // Check if it's a NoSuchKey error
+                if let aws_sdk_s3::error::SdkError::ServiceError(ref service_err) = sdk_err {
+                    if service_err.err().is_no_such_key() {
+                        return Ok(None);
+                    }
+                }
+                Err(L3Error::Sdk(sdk_err.into()))
+            }
+        }
+    }
+
+    /// Store an object with custom metadata headers (`grovefs-version`, `grovefs-content-type`,
+    /// `grovefs-updated-at`) so they can be recovered on subsequent reads.
+    pub async fn put(&self, path: &str, content: &Bytes, meta: &ObjectMeta) -> Result<(), L3Error> {
+        let mut metadata = HashMap::with_capacity(3);
+        metadata.insert("grovefs-version".to_string(), meta.version.to_string());
+        metadata.insert(
+            "grovefs-content-type".to_string(),
+            meta.content_type.clone(),
+        );
+        metadata.insert(
+            "grovefs-updated-at".to_string(),
+            meta.updated_at.to_string(),
+        );
+
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(path)
+            .body(ByteStream::from(content.clone()))
+            .content_type(&meta.content_type)
+            .set_metadata(Some(metadata))
+            .send()
+            .await
+            .map_err(|e| -> aws_sdk_s3::Error { e.into() })?;
+
+        Ok(())
+    }
+
+    /// Check S3 bucket reachability via HeadBucket.
+    pub async fn health_check(&self) -> Result<(), L3Error> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .map_err(|e| -> aws_sdk_s3::Error { e.into() })?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<(), L3Error> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(path)
+            .send()
+            .await
+            .map_err(|e| -> aws_sdk_s3::Error { e.into() })?;
+
+        Ok(())
+    }
+
+    /// Check if an object exists via S3 HeadObject. Returns metadata if found.
+    pub async fn exists(&self, path: &str) -> Result<Option<ObjectMeta>, L3Error> {
+        let result = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(path)
+            .send()
+            .await;
+
+        match result {
+            Ok(output) => {
+                let empty = HashMap::new();
+                let metadata = output.metadata().unwrap_or(&empty);
+                let (version, content_type, updated_at) =
+                    parse_s3_metadata(metadata, output.content_type());
+                let size = output.content_length().unwrap_or(0) as u64;
+
+                Ok(Some(ObjectMeta {
+                    path: path.to_string(),
+                    content_type,
+                    version,
+                    updated_at,
+                    size,
+                }))
+            }
+            Err(sdk_err) => {
+                // Check if it's a NotFound error
+                if let aws_sdk_s3::error::SdkError::ServiceError(ref service_err) = sdk_err {
+                    if service_err.err().is_not_found() {
+                        return Ok(None);
+                    }
+                }
+                Err(L3Error::Sdk(sdk_err.into()))
+            }
+        }
+    }
+
+    /// List objects by prefix via S3 ListObjectsV2.
+    ///
+    /// `content_type`, `version`, and `updated_at` are zeroed in the returned metadata
+    /// because ListObjectsV2 only returns key + size — not custom metadata. Callers that
+    /// need full metadata must issue individual `get()` or `exists()` calls.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, L3Error> {
+        let mut objects = Vec::new();
+        let mut continuation_token: Option<String> = None;
+
+        loop {
+            let mut req = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(prefix);
+
+            if let Some(token) = continuation_token.take() {
+                req = req.continuation_token(token);
+            }
+
+            let output = req
+                .send()
+                .await
+                .map_err(|e| -> aws_sdk_s3::Error { e.into() })?;
+
+            for obj in output.contents() {
+                let key = obj.key().unwrap_or_default().to_string();
+                let size = obj.size().unwrap_or(0) as u64;
+
+                objects.push(ObjectMeta {
+                    path: key,
+                    content_type: String::new(),
+                    version: 0,
+                    updated_at: 0,
+                    size,
+                });
+            }
+
+            if output.is_truncated() == Some(true) {
+                continuation_token = output.next_continuation_token().map(|s| s.to_string());
+            } else {
+                break;
+            }
+        }
+
+        Ok(objects)
+    }
+}

@@ -1,0 +1,31 @@
+# Self-contained dev overlay: GroveFS + in-cluster Redis and SeaweedFS (S3).
+# Not for production — no persistence guarantees, static dev credentials.
+#   kubectl apply -k deploy/k8s/overlays/dev
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: grovefs-dev
+resources:
+  - namespace.yaml
+  - ../../base
+  - deps.yaml
+images:
+  - name: ghcr.io/example/grovefs
+    newName: grovefs
+    newTag: dev
+replicas:
+  - name: grovefs
+    count: 1
+configMapGenerator:
+  - name: grovefs-config
+    behavior: merge
+    literals:
+      - GROVEFS_S3_ENDPOINT=http://seaweedfs:8333
+      - GROVEFS_S3_FORCE_PATH_STYLE=true
+secretGenerator:
+  - name: grovefs-secrets
+    literals:
+      - GROVEFS_REDIS_URL=redis://redis:6379
+      - GROVEFS_AUTH_CLIENTS=[{"name":"dev","key_env":"GROVEFS_DEV_KEY"}]
+      - GROVEFS_DEV_KEY=dev-key
+      - AWS_ACCESS_KEY_ID=dev
+      - AWS_SECRET_ACCESS_KEY=dev

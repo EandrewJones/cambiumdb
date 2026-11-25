@@ -1,0 +1,23 @@
+[jobs.check]
+command = ["cargo", "check", "--color", "always"]
+need_stdout = false
+
+[jobs.clippy]
+command = ["cargo", "clippy", "--color", "always", "--", "-D", "warnings"]
+need_stdout = false
+
+[jobs.test-unit]
+command = ["cargo", "test", "--color", "always", "--test", "unit"]
+need_stdout = true
+
+[jobs.run]
+command = ["cargo", "run", "--color", "always"]
+need_stdout = true
+allow_hierarchical_backtraces = true
+background = false
+
+[keybindings]
+c = "job:check"
+l = "job:clippy"
+t = "job:test-unit"
+r = "job:run"

@@ -1,0 +1,110 @@
+[package]
+name = "grovefs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Path-addressed object store with a tiered cache over S3-compatible storage"
+readme = "README.md"
+keywords = ["storage", "s3", "cache", "grpc"]
+categories = ["database", "caching", "filesystem"]
+
+[features]
+default = []
+# Sentry error tracking and tracing integration (configured via SENTRY_* env vars).
+sentry = ["dep:sentry"]
+# Resolve client API keys from AWS SSM Parameter Store.
+aws-ssm = ["dep:aws-sdk-ssm"]
+
+[dependencies]
+# Core
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+futures = "0.3"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+
+# HTTP transport
+axum = "0.8"
+utoipa = { version = "5", features = ["axum_extras"] }
+utoipa-axum = "0.2"
+
+# gRPC transport
+tonic = "0.12"
+tonic-health = "0.12"
+prost = "0.13"
+
+# Tower (shared middleware layer for HTTP + gRPC)
+tower = "0.4"
+tower-http = { version = "0.6", features = ["trace"] }
+
+# Redis (L2)
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "tls-rustls", "tokio-rustls-comp"] }
+
+# S3 (L3)
+# default-features disabled to drop the legacy `rustls` feature, which pulls
+# rustls 0.21 + rustls-webpki 0.101 (multiple high-severity advisories).
+# default-https-client gives modern rustls 0.23 with aws-lc-rs.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
+aws-sdk-ssm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-config = "1"
+
+# TLS crypto provider (required by rustls — used by both redis and AWS SDK)
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+
+# In-process cache (L1)
+moka = { version = "0.12", features = ["future"] }
+
+# Configuration
+envy = "0.4"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Pinned to 0.24.3: 0.24.4+ regress histogram counting (some recorded values
+# silently dropped), causing observability_test::histogram_* failures.
+metrics = "=0.24.3"
+metrics-exporter-prometheus = "0.16"
+sentry = { version = "0.47", features = ["tower-axum-matched-path", "tracing", "logs"], optional = true }
+
+# Auth
+async-trait = "0.1"
+sha2 = "0.10"
+hex = "0.4"
+
+# Encoding
+base64 = "0.22"
+
+# Compression
+lz4_flex = "0.13"
+
+# Unique IDs
+uuid = { version = "1", features = ["v4"] }
+rand = "0.10.0"
+
+[build-dependencies]
+tonic-build = "0.12"
+
+[dev-dependencies]
+async-trait = "0.1"
+libc = "0.2"
+reqwest = { version = "0.12", features = ["json"] }
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", features = ["redis", "localstack"] }
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

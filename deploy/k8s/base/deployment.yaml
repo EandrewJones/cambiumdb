@@ -1,0 +1,36 @@
+# GroveFS deployment. Expects a Secret named `grovefs-secrets` holding at least
+# GROVEFS_REDIS_URL, GROVEFS_AUTH_CLIENTS, the API keys those clients name, and
+# S3 credentials (or use workload identity / IRSA instead of static keys).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grovefs
+spec:
+  replicas: 2
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: grovefs
+          image: ghcr.io/example/grovefs:latest
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: grpc, containerPort: 50051 }
+          envFrom:
+            - configMapRef: { name: grovefs-config }
+            - secretRef: { name: grovefs-secrets }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/grpc-health-probe", "-addr=:50051"]
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { memory: 2Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
