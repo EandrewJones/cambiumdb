@@ -11,5 +11,6 @@ mod observability_test;
 mod ops_test;
 mod phase2_test;
 mod read_write_test;
+mod s3_backend_test;
 mod write_behind_test;
 mod write_tracker_test;

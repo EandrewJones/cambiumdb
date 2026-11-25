@@ -5,9 +5,9 @@ use grovefs::config::Config;
 use grovefs::store::Store;
 use grovefs::transport;
 use std::sync::Arc;
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, ImageExt};
-use testcontainers_modules::localstack::LocalStack;
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use testcontainers_modules::redis::Redis;
 use tokio::sync::OnceCell;
 
@@ -58,20 +58,20 @@ struct TestRedis {
     url: String,
 }
 
-struct TestLocalStack {
+struct TestS3 {
     #[allow(dead_code)]
-    container: ContainerAsync<LocalStack>,
-    s3_client: S3Client,
+    container: ContainerAsync<GenericImage>,
+    endpoint_url: String,
 }
 
-const TEST_BUCKET: &str = "test-content-store";
+pub const TEST_BUCKET: &str = "test-content-store";
 
-/// Shared infrastructure singleton — one Redis + one LocalStack per test binary.
+/// Shared infrastructure singleton — one Redis + one SeaweedFS per test binary.
 struct SharedInfra {
     #[allow(dead_code)]
     redis: TestRedis,
     #[allow(dead_code)]
-    localstack: TestLocalStack,
+    s3: TestS3,
     /// Base config pointing at the shared containers.
     config: Config,
 }
@@ -87,50 +87,69 @@ async fn start_redis() -> TestRedis {
     TestRedis { container, url }
 }
 
-/// Start LocalStack with up to 3 retries to handle transient container failures.
-async fn start_localstack() -> TestLocalStack {
+/// Build a path-style S3 client for the test endpoint.
+async fn build_s3_client(endpoint_url: &str) -> S3Client {
+    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_sdk_s3::config::Region::new("us-east-1"))
+        .endpoint_url(endpoint_url)
+        .credentials_provider(aws_sdk_s3::config::Credentials::new(
+            "test", "test", None, None, "test",
+        ))
+        .load()
+        .await;
+
+    let s3_config = aws_sdk_s3::config::Builder::from(&config)
+        .force_path_style(true)
+        .build();
+    S3Client::from_conf(s3_config)
+}
+
+/// Start SeaweedFS (enforces S3 conditional writes, unlike LocalStack 3.0) with up
+/// to 3 retries to handle transient container failures, then create the test bucket.
+async fn start_seaweedfs() -> TestS3 {
     let mut last_err = None;
     for attempt in 1..=3 {
-        let result = LocalStack::default()
-            .with_env_var("SERVICES", "s3")
-            .with_tag("3.0")
+        let result = GenericImage::new("chrislusf/seaweedfs", "3.97")
+            .with_exposed_port(8333.tcp())
+            .with_wait_for(WaitFor::Nothing)
+            .with_cmd(["server", "-s3", "-dir=/data", "-ip.bind=0.0.0.0"])
             .start()
             .await;
 
         match result {
             Ok(container) => {
                 register_container(container.id());
-                let port = container.get_host_port_ipv4(4566).await.unwrap();
+                let port = container.get_host_port_ipv4(8333).await.unwrap();
                 let endpoint_url = format!("http://127.0.0.1:{port}");
 
-                let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                    .region(aws_sdk_s3::config::Region::new("us-east-1"))
-                    .endpoint_url(&endpoint_url)
-                    .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                        "test", "test", None, None, "test",
-                    ))
-                    .load()
-                    .await;
+                let s3_client = build_s3_client(&endpoint_url).await;
 
-                let s3_config = aws_sdk_s3::config::Builder::from(&config)
-                    .force_path_style(true)
-                    .build();
-                let s3_client = S3Client::from_conf(s3_config);
+                // Readiness: retry create_bucket every 500ms for up to 30s.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match s3_client.create_bucket().bucket(TEST_BUCKET).send().await {
+                        Ok(_) => break,
+                        Err(e) if std::time::Instant::now() >= deadline => {
+                            panic!("SeaweedFS not ready within 30s: {e:?}")
+                        }
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+                    }
+                }
 
-                return TestLocalStack {
+                return TestS3 {
                     container,
-                    s3_client,
+                    endpoint_url,
                 };
             }
             Err(e) => {
-                eprintln!("LocalStack attempt {attempt}/3 failed: {e}");
+                eprintln!("SeaweedFS attempt {attempt}/3 failed: {e}");
                 last_err = Some(e);
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         }
     }
     panic!(
-        "Failed to start LocalStack after 3 attempts: {}",
+        "Failed to start SeaweedFS after 3 attempts: {}",
         last_err.unwrap()
     );
 }
@@ -140,15 +159,7 @@ async fn shared_infra() -> &'static SharedInfra {
     SHARED
         .get_or_init(|| async {
             let redis = start_redis().await;
-            let localstack = start_localstack().await;
-
-            localstack
-                .s3_client
-                .create_bucket()
-                .bucket(TEST_BUCKET)
-                .send()
-                .await
-                .unwrap();
+            let s3 = start_seaweedfs().await;
 
             let config = Config {
                 redis_url: redis.url.clone(),
@@ -178,11 +189,7 @@ async fn shared_infra() -> &'static SharedInfra {
                 l1_max_entry_size_bytes: 512 * 1024,
             };
 
-            SharedInfra {
-                redis,
-                localstack,
-                config,
-            }
+            SharedInfra { redis, s3, config }
         })
         .await
 }
@@ -248,7 +255,7 @@ async fn start_http_and_grpc(store: Arc<Store>, auth_layer: AuthLayer) -> (Strin
 /// Spin up HTTP and gRPC servers on random ports (no auth), reusing shared containers.
 pub async fn start_service() -> TestService {
     let infra = shared_infra().await;
-    let store = create_store(infra.config.clone(), &infra.localstack.s3_client).await;
+    let store = create_store(infra.config.clone(), &shared_s3_client().await).await;
 
     let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
     let auth_layer = AuthLayer::new(auth);
@@ -260,7 +267,7 @@ pub async fn start_service() -> TestService {
 /// Same as [`start_service()`] but configures API key authentication.
 pub async fn start_service_with_auth(api_key: &str, client_name: &str) -> TestService {
     let infra = shared_infra().await;
-    let store = create_store(infra.config.clone(), &infra.localstack.s3_client).await;
+    let store = create_store(infra.config.clone(), &shared_s3_client().await).await;
 
     let env_key = format!("AUTH_KEY_{}", client_name.to_uppercase());
     let auth = AuthConfig::from_vars(vec![(env_key, api_key.to_string())]);
@@ -279,7 +286,7 @@ pub async fn start_service_with_policy(
     keys: &[(&str, &str)],
 ) -> TestService {
     let infra = shared_infra().await;
-    let store = create_store(infra.config.clone(), &infra.localstack.s3_client).await;
+    let store = create_store(infra.config.clone(), &shared_s3_client().await).await;
 
     let key_map: std::collections::HashMap<String, String> = keys
         .iter()
@@ -298,7 +305,7 @@ pub async fn start_service_with_max_content_size(max_content_size_bytes: u32) ->
     let infra = shared_infra().await;
     let mut config = infra.config.clone();
     config.max_content_size_bytes = max_content_size_bytes;
-    let store = create_store(config, &infra.localstack.s3_client).await;
+    let store = create_store(config, &shared_s3_client().await).await;
 
     let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
     let auth_layer = AuthLayer::new(auth);
@@ -313,7 +320,7 @@ pub async fn start_service_with_write_freq(hot_threshold: u32, window_seconds: u
     let mut config = infra.config.clone();
     config.write_freq_hot_threshold = hot_threshold;
     config.write_freq_window_seconds = window_seconds;
-    let store = create_store(config, &infra.localstack.s3_client).await;
+    let store = create_store(config, &shared_s3_client().await).await;
 
     let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
     let auth_layer = AuthLayer::new(auth);
@@ -327,13 +334,23 @@ pub async fn start_service_with_l1_max_entry_size(max_entry_size_bytes: u32) -> 
     let infra = shared_infra().await;
     let mut config = infra.config.clone();
     config.l1_max_entry_size_bytes = max_entry_size_bytes;
-    let store = create_store(config, &infra.localstack.s3_client).await;
+    let store = create_store(config, &shared_s3_client().await).await;
 
     let auth = Arc::new(AuthConfig::from_vars(Vec::<(String, String)>::new()));
     let auth_layer = AuthLayer::new(auth);
 
     let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
     TestService { addr, grpc_addr }
+}
+
+/// S3 client for the shared test backend.
+///
+/// Each call builds a fresh client: `#[tokio::test]` gives every test its own
+/// runtime, and a client's pooled connections are driven by tasks on the runtime
+/// that created them, so a client shared across tests fails with "dispatch task
+/// is gone" once the first test's runtime shuts down.
+pub async fn shared_s3_client() -> S3Client {
+    build_s3_client(&shared_infra().await.s3.endpoint_url).await
 }
 
 /// Get a Redis connection manager for direct tracker testing.
