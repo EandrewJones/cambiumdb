@@ -177,3 +177,24 @@ async fn l2_set_recaches_when_content_key_evicted() {
     assert_eq!(got.meta.version, 2);
     assert_eq!(got.content.as_ref(), b"v2");
 }
+
+/// With the content key evicted, the surviving version key still records the
+/// newest version; an older backfill must not land (or rewind that key).
+#[tokio::test]
+async fn l2_set_rejects_older_when_content_key_evicted() {
+    let l2 = common::l2_cache().await;
+    let path = unique_path();
+
+    assert!(l2.set(&path, &entry(&path, "v2", 2), TTL).await.unwrap());
+    let mut conn = common::redis_connection().await;
+    let _: () = redis::cmd("DEL")
+        .arg(format!("gfs:{path}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let stored = l2.set(&path, &entry(&path, "v1", 1), TTL).await.unwrap();
+
+    assert!(!stored, "an older version must not fill an evicted entry");
+    assert!(l2.get(&path).await.unwrap().is_none());
+}

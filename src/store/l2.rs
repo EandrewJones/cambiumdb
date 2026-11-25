@@ -27,10 +27,11 @@ const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Store an entry only if it is newer than the cached version.
 ///
 /// `KEYS[1]` = content key, `KEYS[2]` = version key; `ARGV` = entry bytes,
-/// version, TTL seconds. Returns 1 if stored, 0 if the cached version is the
-/// same or newer and its content is still present. Redis can evict the content
-/// key on its own (e.g. `allkeys-lru`), so a version key without content does
-/// not block a re-cache at the same version. Versions are compared as decimal
+/// version, TTL seconds. Returns 0 (not stored) if the cached version is
+/// newer, or if it is the same and its content is still present; otherwise
+/// stores both keys and returns 1. Redis can evict the content key on its own
+/// (e.g. `allkeys-lru`), so a surviving version key without content allows a
+/// re-cache at the same version, but never an older one. Versions are compared as decimal
 /// strings (longer is larger, then lexicographic) so the full `u64` range
 /// compares exactly — Lua numbers are doubles.
 static SET_IF_NEWER: LazyLock<Script> = LazyLock::new(|| {
@@ -38,9 +39,13 @@ static SET_IF_NEWER: LazyLock<Script> = LazyLock::new(|| {
         r"
 local current = redis.call('GET', KEYS[2])
 local incoming = ARGV[2]
-if current and redis.call('EXISTS', KEYS[1]) == 1
-    and (#current > #incoming or (#current == #incoming and current >= incoming)) then
-    return 0
+if current then
+    if #current > #incoming or (#current == #incoming and current > incoming) then
+        return 0
+    end
+    if current == incoming and redis.call('EXISTS', KEYS[1]) == 1 then
+        return 0
+    end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
 redis.call('SET', KEYS[2], incoming, 'EX', ARGV[3])
