@@ -57,7 +57,7 @@ Batch reads do the same per tier in bulk: L1 lookups, one Redis `MGET`, then bou
 ## Write path
 
 1. Enforce size limits (global, per-client policy, per-request).
-2. Commit to S3 (`store/commit.rs`): `HeadObject` reads the current version and ETag, then `PutObject` writes version + 1 conditioned on `If-Match: <etag>` (or `If-None-Match: *` for a new path). With `if_version`, a mismatched version or a lost race is a conflict (HTTP 409 / gRPC `ABORTED`). Without it, a lost race is retried with jittered backoff up to 8 attempts, then fails as contended (HTTP 503 / gRPC `UNAVAILABLE`).
+2. Commit to S3 (`store/commit.rs`): `HeadObject` reads the current version and ETag, then `PutObject` writes version + 1 conditioned on `If-Match: <etag>` (or `If-None-Match: *` for a new path). With `if_version`, a mismatched version or a lost race is a conflict (HTTP 409 / gRPC `ABORTED`), except that a lost race whose re-read finds the expected version again (the object was deleted, or deleted and rewritten, in between) is reported as contended. Without it, a lost race is retried with jittered backoff up to 8 attempts, then fails as contended (HTTP 503 / gRPC `UNAVAILABLE`).
 3. Only after the commit succeeds: write L1 and L2 with the committed metadata, update the list index, and publish an invalidation for peer instances. Each tier refuses an entry older than or equal to the one it holds; when the write path finds a tier holding a strictly newer version (deleted content, since versions restart at 1 after a delete), it evicts that entry.
 4. Respond with the committed version. **Write-behind** requests are accepted but currently commit synchronously, exactly like write-through.
 

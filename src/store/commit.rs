@@ -7,7 +7,8 @@
 //!
 //! - [`Expect::Version(0)`](Expect::Version) — create only (`If-None-Match: *`).
 //! - [`Expect::Version(v)`](Expect::Version), v > 0 — compare-and-set: commit
-//!   version v + 1 only if the current version is v; otherwise `VersionConflict`.
+//!   version v + 1 only if the current version is v; otherwise `VersionConflict`
+//!   (or `Contended` when a lost put finds version v again; see [`lost_race`]).
 //! - [`Expect::Any`] — unconditional: commit current + 1, retrying lost races up to
 //!   [`MAX_COMMIT_ATTEMPTS`] times with jittered backoff, then `Contended`.
 //!
@@ -57,10 +58,7 @@ pub async fn commit(
         Expect::Version(0) => {
             match attempt(l3, path, content, content_type, 1, PutCondition::IfAbsent).await? {
                 PutOutcome::Committed(meta) => Ok(meta),
-                PutOutcome::Lost { actual } => Err(StoreError::VersionConflict {
-                    expected: 0,
-                    actual,
-                }),
+                PutOutcome::Lost { actual } => Err(lost_race(path, 0, actual)),
             }
         }
         Expect::Version(expected) => {
@@ -72,9 +70,7 @@ pub async fn commit(
             let cond = if_match(path, head)?;
             match attempt(l3, path, content, content_type, expected + 1, cond).await? {
                 PutOutcome::Committed(meta) => Ok(meta),
-                PutOutcome::Lost { actual } => {
-                    Err(StoreError::VersionConflict { expected, actual })
-                }
+                PutOutcome::Lost { actual } => Err(lost_race(path, expected, actual)),
             }
         }
         Expect::Any => {
@@ -97,6 +93,25 @@ pub async fn commit(
                 path: path.to_string(),
             })
         }
+    }
+}
+
+/// The error for a conditional commit whose put lost, given the version the
+/// re-HEAD found.
+///
+/// Usually that is another writer's version: a conflict. But the object can
+/// change and come back to the expected version before the re-HEAD (deleted
+/// for a create-only put; deleted and rewritten up to `expected` for a
+/// compare-and-set), and `VersionConflict { expected: v, actual: v }` would tell
+/// the caller its expectation held when the write was refused. Report that case
+/// as `Contended`, which asks the caller to retry.
+fn lost_race(path: &str, expected: u64, actual: u64) -> StoreError {
+    if actual == expected {
+        StoreError::Contended {
+            path: path.to_string(),
+        }
+    } else {
+        StoreError::VersionConflict { expected, actual }
     }
 }
 
