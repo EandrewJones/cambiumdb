@@ -38,6 +38,7 @@
 
 pub mod cache_sync;
 pub mod circuit_breaker;
+pub mod commit;
 pub mod flush;
 pub mod l1;
 pub mod l2;
@@ -71,6 +72,9 @@ pub enum StoreError {
     VersionConflict { expected: u64, actual: u64 },
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// An unconditional write lost the commit race too many times in a row.
+    #[error("write contention on {path}, retry")]
+    Contended { path: String },
     #[error("redis error: {0}")]
     Redis(#[from] redis::RedisError),
     #[error("s3 error: {0}")]

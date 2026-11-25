@@ -3,6 +3,7 @@ mod common;
 
 mod auth_test;
 mod batch_test;
+mod commit_test;
 mod flush_saturation_test;
 mod grpc_health_test;
 mod grpc_test;
