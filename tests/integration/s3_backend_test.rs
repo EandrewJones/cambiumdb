@@ -50,3 +50,27 @@ async fn s3_backend_enforces_conditional_puts() {
         .await
         .expect("put with matching If-Match succeeds");
 }
+
+/// Concurrent create-only puts to one key must have exactly one winner. SeaweedFS
+/// 3.97 enforced this sequentially but let every concurrent writer through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_backend_enforces_concurrent_create_only() {
+    let client = common::shared_s3_client().await;
+    let key = format!("cond/{}", uuid::Uuid::new_v4());
+
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let client = client.clone();
+        let key = key.clone();
+        handles.push(tokio::spawn(async move {
+            put(&client, &key, Some("*"), None).await.is_ok()
+        }));
+    }
+    let mut winners = 0;
+    for handle in handles {
+        if handle.await.unwrap() {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "exactly one create-only put may succeed");
+}

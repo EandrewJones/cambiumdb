@@ -104,12 +104,13 @@ async fn build_s3_client(endpoint_url: &str) -> S3Client {
     S3Client::from_conf(s3_config)
 }
 
-/// Start SeaweedFS (enforces S3 conditional writes, unlike LocalStack 3.0) with up
+/// Start SeaweedFS (enforces S3 conditional writes, unlike LocalStack 3.0; 4.55+
+/// because 3.97 let concurrent conditional puts all succeed) with up
 /// to 3 retries to handle transient container failures, then create the test bucket.
 async fn start_seaweedfs() -> TestS3 {
     let mut last_err = None;
     for attempt in 1..=3 {
-        let result = GenericImage::new("chrislusf/seaweedfs", "3.97")
+        let result = GenericImage::new("chrislusf/seaweedfs", "4.55")
             .with_exposed_port(8333.tcp())
             .with_wait_for(WaitFor::Nothing)
             .with_cmd(["server", "-s3", "-dir=/data", "-ip.bind=0.0.0.0"])
