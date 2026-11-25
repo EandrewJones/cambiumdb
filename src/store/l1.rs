@@ -15,7 +15,7 @@
 //! L1 is in-process, so it effectively cannot fail. If moka panics
 //! (extremely unlikely), the process crashes.
 
-use super::types::CacheEntry;
+use super::types::{CacheEntry, CacheWrite};
 use moka::future::Cache;
 use moka::ops::compute::{CompResult, Op};
 use moka::Expiry;
@@ -106,14 +106,14 @@ impl L1Cache {
     }
 
     /// Insert an entry unless the cache already holds the same or a newer
-    /// version of the path. Returns whether the entry was stored.
+    /// version of the path, reporting which.
     ///
     /// The check and the put run under moka's per-key lock, so a slow writer
     /// or a stale read-backfill can never replace a newer entry.
     ///
     /// The `_ttl_seconds` parameter is accepted for interface consistency but
     /// not used — the [`L1Expiry`] controls per-entry TTL with jitter.
-    pub async fn insert(&self, path: &str, entry: CacheEntry, _ttl_seconds: u64) -> bool {
+    pub async fn insert(&self, path: &str, entry: CacheEntry, _ttl_seconds: u64) -> CacheWrite {
         let new_version = entry.meta.version;
         let result = self
             .cache
@@ -126,10 +126,13 @@ impl L1Cache {
                 std::future::ready(op)
             })
             .await;
-        matches!(
-            result,
-            CompResult::Inserted(_) | CompResult::ReplacedWith(_)
-        )
+        match result {
+            CompResult::Inserted(_) | CompResult::ReplacedWith(_) => CacheWrite::Stored,
+            CompResult::Unchanged(current) if current.value().meta.version > new_version => {
+                CacheWrite::NewerCached
+            }
+            _ => CacheWrite::SameVersion,
+        }
     }
 
     /// Remove a single entry from the cache (e.g. on write or cross-instance

@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use grovefs::store::l1::L1Cache;
-use grovefs::store::types::{CacheEntry, ObjectMeta};
+use grovefs::store::types::{CacheEntry, CacheWrite, ObjectMeta};
 
 fn make_entry(path: &str, content: &[u8], version: u64) -> CacheEntry {
     CacheEntry::new(
@@ -86,16 +86,27 @@ async fn overwrites_existing_entry() {
 async fn l1_insert_ignores_older_version() {
     let cache = L1Cache::new(10, 60);
 
-    assert!(
+    assert_eq!(
         cache
             .insert("test.txt", make_entry("test.txt", b"v2", 2), 60)
-            .await
+            .await,
+        CacheWrite::Stored
+    );
+    assert_eq!(
+        cache
+            .insert("test.txt", make_entry("test.txt", b"v2", 2), 60)
+            .await,
+        CacheWrite::SameVersion
     );
     let stored = cache
         .insert("test.txt", make_entry("test.txt", b"v1", 1), 60)
         .await;
 
-    assert!(!stored, "an older version must not replace a newer one");
+    assert_eq!(
+        stored,
+        CacheWrite::NewerCached,
+        "an older version must not replace a newer one"
+    );
     let result = cache.get("test.txt").await.unwrap();
     assert_eq!(result.content.as_ref(), b"v2");
     assert_eq!(result.meta.version, 2);
@@ -113,7 +124,11 @@ async fn l1_insert_after_invalidate_accepts_version_1() {
         .insert("test.txt", make_entry("test.txt", b"fresh", 1), 60)
         .await;
 
-    assert!(stored, "a delete resets the path; v1 must be accepted");
+    assert_eq!(
+        stored,
+        CacheWrite::Stored,
+        "a delete resets the path; v1 must be accepted"
+    );
     let result = cache.get("test.txt").await.unwrap();
     assert_eq!(result.content.as_ref(), b"fresh");
     assert_eq!(result.meta.version, 1);

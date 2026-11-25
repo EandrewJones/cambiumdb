@@ -10,7 +10,7 @@
 //! eventually expire.
 
 use super::circuit_breaker::CircuitBreaker;
-use super::types::ObjectMeta;
+use super::types::{CacheWrite, ObjectMeta};
 use redis::aio::ConnectionManager;
 use redis::Script;
 use std::sync::LazyLock;
@@ -26,19 +26,27 @@ const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Index an entry only if it is newer than the indexed version.
 ///
 /// `KEYS[1]` = prefix sorted set, `KEYS[2]` = metadata key; `ARGV` = path,
-/// `updated_at` score, metadata JSON, version, TTL seconds. Returns 1 if
-/// stored, 0 if the indexed version is the same or newer. Unparseable
-/// metadata is overwritten. The version is read from the stored JSON, so it
-/// is compared as a Lua number (a double: exact up to 2^53).
+/// `updated_at` score, metadata JSON, version, TTL seconds. Returns -1 (not
+/// stored) if the indexed version is newer, 0 (not stored) if it is the same,
+/// otherwise stores and returns 1. The version guard applies only while the
+/// path is still a member of the prefix set: that set can expire before the
+/// metadata key, and a store must then be allowed to re-list the path.
+/// Unparseable metadata is overwritten. The version is read from the stored
+/// JSON, so it is compared as a Lua number (a double: exact up to 2^53).
 static INDEX_SET_IF_NEWER: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
 local current = redis.call('GET', KEYS[2])
-if current then
+if current and redis.call('ZSCORE', KEYS[1], ARGV[1]) then
     local ok, meta = pcall(cjson.decode, current)
-    if ok and type(meta) == 'table' and type(meta.version) == 'number'
-        and meta.version >= tonumber(ARGV[4]) then
-        return 0
+    if ok and type(meta) == 'table' and type(meta.version) == 'number' then
+        local incoming = tonumber(ARGV[4])
+        if meta.version > incoming then
+            return -1
+        end
+        if meta.version == incoming then
+            return 0
+        end
     end
 end
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
@@ -84,8 +92,8 @@ impl MetadataIndex {
     }
 
     /// Add/update a metadata entry in the Redis index, unless the index already
-    /// holds the same or a newer version of the path. Returns whether the entry
-    /// was stored (`Ok(false)` also when the circuit breaker is open).
+    /// holds the same or a newer version of the path. Returns
+    /// [`CacheWrite::Skipped`] when the circuit breaker is open.
     ///
     /// Uses sorted set (by updated_at) for prefix listing + a JSON string key
     /// for metadata lookup. The version compare and all writes run in one Lua
@@ -95,15 +103,15 @@ impl MetadataIndex {
         path: &str,
         meta: &ObjectMeta,
         ttl_seconds: u64,
-    ) -> Result<bool, redis::RedisError> {
+    ) -> Result<CacheWrite, redis::RedisError> {
         if !self.circuit_breaker.allow_request() {
-            return Ok(false);
+            return Ok(CacheWrite::Skipped);
         }
 
         let prefix = Self::extract_prefix(path);
         let meta_json = serde_json::to_string(meta).unwrap_or_default();
 
-        let result: Result<bool, redis::RedisError> = INDEX_SET_IF_NEWER
+        let result: Result<i64, redis::RedisError> = INDEX_SET_IF_NEWER
             .key(Self::index_key(prefix))
             .key(Self::meta_key(path))
             .arg(path)
@@ -119,7 +127,7 @@ impl MetadataIndex {
             Err(_) => self.circuit_breaker.record_failure(),
         }
 
-        result
+        CacheWrite::from_script_reply(result?)
     }
 
     /// Remove a path from the metadata index. Removing the metadata key lets

@@ -92,6 +92,38 @@ const FLAG_COMPRESSED: u8 = 0x01;
 /// Magic byte to distinguish new format (with flags) from legacy format.
 const FORMAT_MAGIC: u8 = 0xFF;
 
+/// Outcome of a version-guarded cache write (L1, L2 or the metadata index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheWrite {
+    /// The entry was stored.
+    Stored,
+    /// Not stored: the tier already holds this version.
+    SameVersion,
+    /// Not stored: the tier holds a strictly newer version. After a commit this
+    /// means the tier is stale (S3 restarts at version 1 after a delete), so the
+    /// write path evicts the entry.
+    NewerCached,
+    /// Not attempted: the tier's circuit breaker is open.
+    Skipped,
+}
+
+impl CacheWrite {
+    /// Map a version-guarded Lua script's reply: 1 stored, 0 same version,
+    /// -1 newer version cached.
+    pub(crate) fn from_script_reply(reply: i64) -> Result<Self, redis::RedisError> {
+        match reply {
+            1 => Ok(Self::Stored),
+            0 => Ok(Self::SameVersion),
+            -1 => Ok(Self::NewerCached),
+            other => Err(redis::RedisError::from((
+                redis::ErrorKind::TypeError,
+                "unexpected cache script reply",
+                other.to_string(),
+            ))),
+        }
+    }
+}
+
 /// A cache entry serialized for Redis (L2).
 ///
 /// Binary format v2: [magic: 0xFF][flags: u8][meta_len: u32][meta_json: bytes][content: bytes]

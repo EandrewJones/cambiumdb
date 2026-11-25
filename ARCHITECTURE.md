@@ -58,7 +58,7 @@ Batch reads do the same per tier in bulk: L1 lookups, one Redis `MGET`, then bou
 
 1. Enforce size limits (global, per-client policy, per-request).
 2. Commit to S3 (`store/commit.rs`): `HeadObject` reads the current version and ETag, then `PutObject` writes version + 1 conditioned on `If-Match: <etag>` (or `If-None-Match: *` for a new path). With `if_version`, a mismatched version or a lost race is a conflict (HTTP 409 / gRPC `ABORTED`). Without it, a lost race is retried with jittered backoff up to 8 attempts, then fails as contended (HTTP 503 / gRPC `UNAVAILABLE`).
-3. Only after the commit succeeds: write L1 and L2 with the committed metadata, update the list index, and publish an invalidation for peer instances.
+3. Only after the commit succeeds: write L1 and L2 with the committed metadata, update the list index, and publish an invalidation for peer instances. Each tier refuses an entry older than or equal to the one it holds; when the write path finds a tier holding a strictly newer version (deleted content, since versions restart at 1 after a delete), it evicts that entry.
 4. Respond with the committed version. **Write-behind** requests are accepted but currently commit synchronously, exactly like write-through.
 
 The flush worker (batching by count or interval, dedup by path, retry with backoff, a Redis DLQ behind `/admin/dlq` and `/admin/dlq/retry`) is still constructed and `/admin/drain` still stops it, but no write enqueues to it.

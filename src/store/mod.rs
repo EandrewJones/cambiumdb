@@ -65,7 +65,7 @@ use metadata_index::MetadataIndex;
 use serde::Serialize;
 use std::sync::{Arc, Once};
 use tokio::sync::{mpsc, Mutex, Semaphore};
-use types::{CacheEntry, Object, ObjectMeta, ReadOpts, WriteMode, WriteOpts};
+use types::{CacheEntry, CacheWrite, Object, ObjectMeta, ReadOpts, WriteMode, WriteOpts};
 use write_tracker::{WriteFrequencyTracker, WriteProfile, WriteTrackerConfig};
 
 #[derive(Debug, thiserror::Error)]
@@ -275,14 +275,15 @@ impl Store {
 
     /// Insert into L1. The insert is skipped when L1 already holds the same or
     /// a newer version, so a slow writer or stale backfill cannot regress it.
-    async fn l1_insert(&self, path: &str, entry: CacheEntry) {
-        if !self
+    async fn l1_insert(&self, path: &str, entry: CacheEntry) -> CacheWrite {
+        let outcome = self
             .l1
             .insert(path, entry, self.config.l1_default_ttl_seconds)
-            .await
-        {
-            tracing::debug!(path, "L1 entry not stored (same or newer version cached)");
+            .await;
+        if outcome != CacheWrite::Stored {
+            tracing::debug!(path, ?outcome, "L1 entry not stored");
         }
+        outcome
     }
 
     /// Write to L2. The write is skipped when L2 already holds the same or a
@@ -292,14 +293,12 @@ impl Store {
         path: &str,
         entry: &CacheEntry,
         ttl: u64,
-    ) -> Result<(), redis::RedisError> {
-        if !self.l2.set(path, entry, ttl).await? {
-            tracing::debug!(
-                path,
-                "L2 entry not stored (same or newer version cached, or breaker open)"
-            );
+    ) -> Result<CacheWrite, redis::RedisError> {
+        let outcome = self.l2.set(path, entry, ttl).await?;
+        if outcome != CacheWrite::Stored {
+            tracing::debug!(path, ?outcome, "L2 entry not stored");
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// Update the metadata index. The update is skipped when the index already
@@ -309,14 +308,12 @@ impl Store {
         path: &str,
         meta: &ObjectMeta,
         ttl: u64,
-    ) -> Result<(), redis::RedisError> {
-        if !self.metadata_index.index_set(path, meta, ttl).await? {
-            tracing::debug!(
-                path,
-                "metadata index entry not stored (same or newer version indexed, or breaker open)"
-            );
+    ) -> Result<CacheWrite, redis::RedisError> {
+        let outcome = self.metadata_index.index_set(path, meta, ttl).await?;
+        if outcome != CacheWrite::Stored {
+            tracing::debug!(path, ?outcome, "metadata index entry not stored");
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// Read content from the cache hierarchy: L1 → L2 → L3.
@@ -431,12 +428,26 @@ impl Store {
             CacheEntry::new(meta.clone(), content)
         };
 
+        // A tier that refuses this write because it holds a *newer* version is
+        // stale: S3 just committed `meta.version`, and versions restart at 1
+        // after a delete, so a higher cached version is deleted content (left by
+        // a delete that could not clear the cache, or a read that backfilled
+        // after it). Evict it rather than serve it until its TTL. Reads and
+        // warms keep the plain refusal: they may be the stale party.
+        //
         // L1 insert + pubsub + L2 TTL depend on write frequency profile.
         // Hot paths skip L1 and pubsub to prevent noisy neighbors from
         // evicting stable content and flooding the invalidation channel.
         match write_profile {
             WriteProfile::Normal if self.l1_admits(&entry) => {
-                self.l1_insert(path, entry.clone()).await;
+                if self.l1_insert(path, entry.clone()).await == CacheWrite::NewerCached {
+                    tracing::info!(
+                        path,
+                        version = meta.version,
+                        "evicting L1 entry newer than the committed version"
+                    );
+                    self.l1.invalidate(path).await;
+                }
             }
             WriteProfile::Normal => {
                 // Entry too large for L1 — skip to avoid evicting smaller stable entries
@@ -453,14 +464,36 @@ impl Store {
                 .unwrap_or(self.config.default_ttl_seconds),
             WriteProfile::Hot => self.write_tracker.hot_ttl_seconds(),
         };
-        if let Err(e) = self.l2_set(path, &entry, ttl).await {
-            tracing::warn!(path, error = %e, "L2 write failed");
+        match self.l2_set(path, &entry, ttl).await {
+            Ok(CacheWrite::NewerCached) => {
+                tracing::info!(
+                    path,
+                    version = meta.version,
+                    "evicting L2 entry newer than the committed version"
+                );
+                if let Err(e) = self.l2.delete(path).await {
+                    tracing::warn!(path, error = %e, "L2 eviction failed");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(path, error = %e, "L2 write failed"),
         }
 
         // Update metadata index
         if self.config.metadata_index_enabled {
-            if let Err(e) = self.index_set(path, &meta, ttl).await {
-                tracing::warn!(path, error = %e, "metadata index update failed");
+            match self.index_set(path, &meta, ttl).await {
+                Ok(CacheWrite::NewerCached) => {
+                    tracing::info!(
+                        path,
+                        version = meta.version,
+                        "evicting index entry newer than the committed version"
+                    );
+                    if let Err(e) = self.metadata_index.index_delete(path).await {
+                        tracing::warn!(path, error = %e, "metadata index eviction failed");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(path, error = %e, "metadata index update failed"),
             }
         }
 
@@ -484,8 +517,20 @@ impl Store {
     }
 
     /// Delete content from all cache tiers (L1, L2, L3).
+    ///
+    /// S3 is deleted first, so a reader whose L3 GET races the delete is more
+    /// likely to have finished its backfill before the caches are cleared (it
+    /// can still lose the race; the next write evicts what it leaves). The
+    /// caches are cleared even if the S3 delete fails, since its outcome may be
+    /// unknown.
     #[tracing::instrument(skip(self))]
     pub async fn delete(&self, path: &str) -> Result<(), StoreError> {
+        let l3_result = self
+            .l3
+            .delete(path)
+            .await
+            .map_err(|e| StoreError::S3(e.to_string()));
+
         self.l1.invalidate(path).await;
 
         if let Err(e) = self.l2.delete(path).await {
@@ -504,12 +549,7 @@ impl Store {
             sync.publish(&self.instance_id, path).await;
         }
 
-        self.l3
-            .delete(path)
-            .await
-            .map_err(|e| StoreError::S3(e.to_string()))?;
-
-        Ok(())
+        l3_result
     }
 
     /// Check if content exists. Checks L1, then L2, then L3.

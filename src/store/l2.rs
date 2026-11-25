@@ -10,7 +10,7 @@
 //! hammering a down Redis with requests.
 
 use super::circuit_breaker::CircuitBreaker;
-use super::types::CacheEntry;
+use super::types::{CacheEntry, CacheWrite};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, Script};
 use std::sync::LazyLock;
@@ -27,13 +27,13 @@ const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Store an entry only if it is newer than the cached version.
 ///
 /// `KEYS[1]` = content key, `KEYS[2]` = version key; `ARGV` = entry bytes,
-/// version, TTL seconds. Returns 0 (not stored) if the cached version is
-/// newer, or if it is the same and its content is still present; otherwise
-/// stores both keys and returns 1. Redis can evict the content key on its own
-/// (e.g. `allkeys-lru`), so a surviving version key without content allows a
-/// re-cache at the same version, but never an older one. Versions are compared as decimal
-/// strings (longer is larger, then lexicographic) so the full `u64` range
-/// compares exactly — Lua numbers are doubles.
+/// version, TTL seconds. Returns -1 (not stored) if the cached version is
+/// newer, 0 (not stored) if it is the same and its content is still present;
+/// otherwise stores both keys and returns 1. Redis can evict the content key
+/// on its own (e.g. `allkeys-lru`), so a surviving version key without content
+/// allows a re-cache at the same version, but never an older one. Versions are
+/// compared as decimal strings (longer is larger, then lexicographic) so the
+/// full `u64` range compares exactly — Lua numbers are doubles.
 static SET_IF_NEWER: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
@@ -41,7 +41,7 @@ local current = redis.call('GET', KEYS[2])
 local incoming = ARGV[2]
 if current then
     if #current > #incoming or (#current == #incoming and current > incoming) then
-        return 0
+        return -1
     end
     if current == incoming and redis.call('EXISTS', KEYS[1]) == 1 then
         return 0
@@ -134,8 +134,7 @@ impl L2Cache {
 
     /// Write a cache entry to Redis with a TTL, plus its companion version key,
     /// unless Redis already holds the same or a newer version of the path.
-    /// Returns whether the entry was stored (`Ok(false)` also when the circuit
-    /// breaker is open).
+    /// Returns [`CacheWrite::Skipped`] when the circuit breaker is open.
     ///
     /// The compare and both writes run in one Lua script, so a slow writer or
     /// a stale read-backfill can never replace a newer entry.
@@ -144,13 +143,13 @@ impl L2Cache {
         path: &str,
         entry: &CacheEntry,
         ttl_seconds: u64,
-    ) -> Result<bool, redis::RedisError> {
+    ) -> Result<CacheWrite, redis::RedisError> {
         if !self.circuit_breaker.allow_request() {
             tracing::debug!(path, "L2 circuit breaker open, skipping set");
-            return Ok(false);
+            return Ok(CacheWrite::Skipped);
         }
 
-        let result: Result<bool, redis::RedisError> = SET_IF_NEWER
+        let result: Result<i64, redis::RedisError> = SET_IF_NEWER
             .key(Self::key(path))
             .key(Self::version_key(path))
             .arg(entry.to_bytes())
@@ -164,7 +163,7 @@ impl L2Cache {
             Err(_) => self.circuit_breaker.record_failure(),
         }
 
-        result
+        CacheWrite::from_script_reply(result?)
     }
 
     /// Delete a cache entry and its version key from Redis. Removing the
