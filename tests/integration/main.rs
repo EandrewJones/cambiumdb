@@ -2,6 +2,7 @@
 mod common;
 
 mod auth_test;
+mod backend_check_test;
 mod batch_test;
 mod cache_monotonic_test;
 mod commit_test;

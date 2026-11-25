@@ -8,6 +8,7 @@ use std::sync::Arc;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers_modules::localstack::LocalStack;
 use testcontainers_modules::redis::Redis;
 use tokio::sync::OnceCell;
 
@@ -58,10 +59,19 @@ struct TestRedis {
     url: String,
 }
 
-struct TestS3 {
+/// An S3 backend container. Dropping it stops the container.
+pub struct TestS3<I: testcontainers::Image = GenericImage> {
     #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    container: ContainerAsync<I>,
     endpoint_url: String,
+}
+
+impl<I: testcontainers::Image> TestS3<I> {
+    /// A fresh path-style client for this backend (see [`shared_s3_client`] for
+    /// why clients are never cached).
+    pub async fn client(&self) -> S3Client {
+        build_s3_client(&self.endpoint_url).await
+    }
 }
 
 pub const TEST_BUCKET: &str = "test-content-store";
@@ -104,13 +114,32 @@ async fn build_s3_client(endpoint_url: &str) -> S3Client {
     S3Client::from_conf(s3_config)
 }
 
-/// Start SeaweedFS (enforces S3 conditional writes, unlike LocalStack 3.0; 4.55+
-/// because 3.97 let concurrent conditional puts all succeed) with up
-/// to 3 retries to handle transient container failures, then create the test bucket.
-async fn start_seaweedfs() -> TestS3 {
+/// SeaweedFS tag for the shared backend: enforces S3 conditional writes, unlike
+/// LocalStack 3.0; 4.55+ because 3.97 let concurrent conditional puts all succeed.
+const SEAWEEDFS_TAG: &str = "4.55";
+
+/// Create the test bucket, retrying every 500ms for up to 30s while the backend starts.
+async fn create_test_bucket(endpoint_url: &str, backend: &str) {
+    let s3_client = build_s3_client(endpoint_url).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match s3_client.create_bucket().bucket(TEST_BUCKET).send().await {
+            Ok(_) => break,
+            Err(e) if std::time::Instant::now() >= deadline => {
+                panic!("{backend} not ready within 30s: {e:?}")
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
+    }
+}
+
+/// Start SeaweedFS at image `tag` with up to 3 retries to handle transient
+/// container failures, then create the test bucket.
+pub async fn start_seaweedfs(tag: &str) -> TestS3 {
+    ensure_atexit_hook();
     let mut last_err = None;
     for attempt in 1..=3 {
-        let result = GenericImage::new("chrislusf/seaweedfs", "4.55")
+        let result = GenericImage::new("chrislusf/seaweedfs", tag)
             .with_exposed_port(8333.tcp())
             .with_wait_for(WaitFor::Nothing)
             .with_cmd(["server", "-s3", "-dir=/data", "-ip.bind=0.0.0.0"])
@@ -122,21 +151,7 @@ async fn start_seaweedfs() -> TestS3 {
                 register_container(container.id());
                 let port = container.get_host_port_ipv4(8333).await.unwrap();
                 let endpoint_url = format!("http://127.0.0.1:{port}");
-
-                let s3_client = build_s3_client(&endpoint_url).await;
-
-                // Readiness: retry create_bucket every 500ms for up to 30s.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                loop {
-                    match s3_client.create_bucket().bucket(TEST_BUCKET).send().await {
-                        Ok(_) => break,
-                        Err(e) if std::time::Instant::now() >= deadline => {
-                            panic!("SeaweedFS not ready within 30s: {e:?}")
-                        }
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-                    }
-                }
-
+                create_test_bucket(&endpoint_url, "SeaweedFS").await;
                 return TestS3 {
                     container,
                     endpoint_url,
@@ -155,12 +170,32 @@ async fn start_seaweedfs() -> TestS3 {
     );
 }
 
+/// Start LocalStack 3.0 (S3 only) with the test bucket. It silently ignores
+/// conditional writes, so it is only a negative case for the backend probe.
+pub async fn start_localstack_3_0() -> TestS3<LocalStack> {
+    ensure_atexit_hook();
+    let container = LocalStack::default()
+        .with_tag("3.0")
+        .with_env_var("SERVICES", "s3")
+        .start()
+        .await
+        .unwrap();
+    register_container(container.id());
+    let port = container.get_host_port_ipv4(4566).await.unwrap();
+    let endpoint_url = format!("http://127.0.0.1:{port}");
+    create_test_bucket(&endpoint_url, "LocalStack").await;
+    TestS3 {
+        container,
+        endpoint_url,
+    }
+}
+
 /// Get (or initialise) the shared containers. First caller wins; all others wait.
 async fn shared_infra() -> &'static SharedInfra {
     SHARED
         .get_or_init(|| async {
             let redis = start_redis().await;
-            let s3 = start_seaweedfs().await;
+            let s3 = start_seaweedfs(SEAWEEDFS_TAG).await;
 
             let config = Config {
                 redis_url: redis.url.clone(),
@@ -342,6 +377,11 @@ pub async fn start_service_with_l1_max_entry_size(max_entry_size_bytes: u32) -> 
 
     let (addr, grpc_addr) = start_http_and_grpc(store, auth_layer).await;
     TestService { addr, grpc_addr }
+}
+
+/// Base [`Config`] pointing at the shared containers.
+pub async fn base_config() -> Config {
+    shared_infra().await.config.clone()
 }
 
 /// S3 client for the shared test backend.

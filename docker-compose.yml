@@ -15,7 +15,7 @@ services:
       retries: 15
 
   s3:
-    image: chrislusf/seaweedfs:3.97
+    image: chrislusf/seaweedfs:4.55
     command: server -s3 -dir=/data -ip.bind=0.0.0.0
     ports: ["8333:8333"]
     volumes: [s3-data:/data]

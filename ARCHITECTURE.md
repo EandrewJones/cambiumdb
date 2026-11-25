@@ -28,6 +28,7 @@ Everything is an **object at a path** (`a/b/c.md`). GroveFS never interprets pat
 | `store/l2.rs` | Redis cache (entries plus a companion version key), behind a circuit breaker |
 | `store/l3.rs` | S3 source of truth; metadata in `grovefs-*` object metadata |
 | `store/commit.rs` | Commit protocol: S3 conditional puts assign versions and make writes durable |
+| `store/backend_check.rs` | Startup probe: refuse to run on an S3 backend that does not enforce conditional writes |
 | `store/flush.rs` | Write-behind worker: batching, dedup by path, retry, Redis DLQ (currently idle: write-behind is synchronous) |
 | `store/cache_sync.rs` | Redis pub/sub so peer instances evict stale L1 entries |
 | `store/metadata_index.rs` | Redis sorted-set index so `list()` avoids `ListObjectsV2` |
@@ -62,6 +63,8 @@ Batch reads do the same per tier in bulk: L1 lookups, one Redis `MGET`, then bou
 
 The flush worker (batching by count or interval, dedup by path, retry with backoff, a Redis DLQ behind `/admin/dlq` and `/admin/dlq/retry`) is still constructed and `/admin/drain` still stops it, but no write enqueues to it.
 
+On startup, `store/backend_check.rs` probes the bucket under `.grovefs/probe/` (a repeated create-only put must be rejected, and exactly one of several concurrent ones may succeed) and refuses to start if S3 does not enforce conditional writes, since every commit relies on them.
+
 If Redis fails repeatedly, the circuit breaker opens: reads go straight to S3, and writes still commit to S3 (versions are unaffected) until a half-open probe succeeds.
 
 ## Authentication
@@ -87,5 +90,5 @@ These are real gaps in the current design, not just missing features.
 ## Testing
 
 - `tests/unit`: pure logic (types, L1, circuit breaker, auth, config, flush dedup).
-- `tests/integration`: the full service against Redis and LocalStack S3 via testcontainers, over both HTTP and gRPC.
+- `tests/integration`: the full service against Redis and SeaweedFS 4.55 via testcontainers, over both HTTP and gRPC. LocalStack 3.0 and SeaweedFS 3.97 are started only as negative cases for the startup probe (the first ignores conditional writes, the second does not enforce them under concurrency).
 - `tests/load`: k6 scenarios (agent-style small-file sessions, hot reads, Redis failure, consistency, noisy neighbours).

@@ -50,6 +50,8 @@ const COMMIT_ID_KEY: &str = "grovefs-commit-id";
 /// All other tiers (L1, L2) are caches that can be rebuilt from L3. Metadata such as
 /// version counters and content-type are stored as S3 custom metadata headers because
 /// S3 doesn't natively track version counters or preserve content-type across get/put.
+/// Cloning is cheap: the SDK client is reference-counted.
+#[derive(Clone)]
 pub struct L3Store {
     client: Client,
     bucket: String,
@@ -125,7 +127,7 @@ impl L3Store {
         }
     }
 
-    /// Create with an existing S3 client (for testing with LocalStack).
+    /// Create with an existing S3 client (e.g. tests pointing at a container).
     pub fn with_client(client: Client, bucket: String) -> Self {
         Self { client, bucket }
     }

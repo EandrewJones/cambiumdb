@@ -40,6 +40,7 @@
 //! - `Semaphore` — limits the number of concurrent L3 (S3) requests to avoid
 //!   overwhelming the network.
 
+pub mod backend_check;
 pub mod cache_sync;
 pub mod circuit_breaker;
 pub mod commit;
@@ -152,6 +153,10 @@ impl Store {
     }
 
     async fn new_with_l3(config: Config, l3: Arc<L3Store>) -> Result<Self, StoreError> {
+        // Writes are only safe if S3 enforces conditional puts; check before
+        // connecting anything else or spawning workers.
+        backend_check::verify_conditional_writes(&l3).await?;
+
         let l1 = L1Cache::new(config.l1_max_size_mb, config.l1_default_ttl_seconds);
         let l2 = L2Cache::new(&config.redis_url)
             .await

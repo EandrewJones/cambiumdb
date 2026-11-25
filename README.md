@@ -11,7 +11,7 @@ A path-addressed object store written in Rust. Clients read and write objects at
 - **Caller-controlled caching:** TTL, size limit, write mode and cache bypass are per-request parameters. GroveFS never interprets paths or content.
 - **Optimistic concurrency:** every write commits through an S3 conditional put, so `if_version` conditional writes are atomic and per-path versions are durable and monotonic (they live in S3, not Redis). See [known limitations](ARCHITECTURE.md#known-limitations) for the remaining caveats.
 - **Operational safety:** Redis circuit breaker with S3 fallback, pub/sub L1 invalidation across instances, hot-path detection.
-- **Bring your own bucket:** AWS S3, or any S3-compatible store (SeaweedFS, Garage, MinIO, R2, ...) via `GROVEFS_S3_ENDPOINT`.
+- **Bring your own bucket:** AWS S3, or an S3-compatible store via `GROVEFS_S3_ENDPOINT`, provided it enforces conditional writes. GroveFS checks this at startup and refuses to run on a store that does not (see [Configuration](#configuration)).
 - **Observability:** `tracing` logs and Prometheus metrics at `/metrics`. Sentry is an optional cargo feature.
 
 ## Quick start
@@ -70,6 +70,15 @@ All settings are `GROVEFS_`-prefixed environment variables; see [`src/config.rs`
 
 S3 credentials come from the standard AWS credential chain (`AWS_ACCESS_KEY_ID`, instance roles, workload identity, ...).
 
+### Supported S3 backends
+
+Every write commits through an S3 conditional put (`If-None-Match` / `If-Match`), so the backend must enforce those preconditions atomically, even under concurrent writes. A backend that accepts the headers but ignores them would silently lose updates.
+
+- **AWS S3**
+- **SeaweedFS ≥ 4.55**: verified, including under concurrent writes. SeaweedFS 3.97 fails: it rejects a second conditional put but lets concurrent ones all succeed.
+
+Any other S3-compatible store must pass the startup check. On startup GroveFS writes probe objects under `.grovefs/probe/`, checks that a repeated create-only put is rejected and that exactly one of several concurrent create-only puts succeeds, then deletes them. If the backend fails, GroveFS refuses to start with `S3 backend does not enforce conditional writes`.
+
 ### Authentication
 
 Clients authenticate with `Authorization: Bearer <key>`. Each client policy names where its key lives and what it may touch:
@@ -113,7 +122,7 @@ Load tests (k6) live in [`tests/load`](tests/load).
 
 The current service is a solid cache over S3, but on its own it is not a new contribution. The direction under evaluation is **correct multi-writer access to path-addressed state**:
 
-1. **S3 as the commit point.** Move versioning and conditional writes onto S3 conditional writes so they are atomic and durable, and fix the [known limitations](ARCHITECTURE.md#known-limitations).
+1. **S3 as the commit point (done).** Versions and conditional writes now commit through S3 conditional puts, so they are atomic and durable, and GroveFS refuses to start on a backend that does not enforce them. Remaining caveats are listed under [known limitations](ARCHITECTURE.md#known-limitations).
 2. **Operations with preconditions.** Writes state what they expect (one or more paths and versions); failed preconditions return structured conflict records instead of silently overwriting. An append-only op log in the bucket gives history and audit.
 3. **Offline clients and sync.** Clients apply operations optimistically and reconcile with the server, in the style of Bayou and Replicache.
 
