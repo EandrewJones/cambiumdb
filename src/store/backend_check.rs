@@ -44,11 +44,16 @@ static VERIFIED: LazyLock<Mutex<HashMap<BackendId, Arc<OnceCell<()>>>>> =
 
 /// [`probe_conditional_writes`], run at most once per backend per process: the
 /// concurrent check can take seconds on SeaweedFS, and every `Store` calls this.
+/// A backend that cannot be identified is probed every time.
 pub async fn verify_conditional_writes(l3: &L3Store) -> Result<(), StoreError> {
+    let Some(backend) = l3.backend_id() else {
+        tracing::warn!("cannot identify the S3 backend; probing conditional writes uncached");
+        return probe_conditional_writes(l3).await;
+    };
     let cell = VERIFIED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(l3.backend_id())
+        .entry(backend)
         .or_default()
         .clone();
     cell.get_or_try_init(|| probe_conditional_writes(l3))

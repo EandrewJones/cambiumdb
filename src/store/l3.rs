@@ -97,21 +97,45 @@ fn build_put_metadata(meta: &ObjectMeta) -> HashMap<String, String> {
 
 /// True for the two ways S3 reports a lost conditional write: HTTP 412, or HTTP 409
 /// `ConditionalRequestConflict` (concurrent conditional writes to one key).
-fn is_precondition_failure(status: u16, code: Option<&str>) -> bool {
+pub fn is_precondition_failure(status: u16, code: Option<&str>) -> bool {
     status == 412 || (status == 409 && code == Some("ConditionalRequestConflict"))
 }
 
-/// The client's custom endpoint URL, if one is set.
+/// A client's endpoint, as read from its config's `Debug` output by
+/// [`configured_endpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfiguredEndpoint {
+    /// No custom endpoint: the SDK resolves AWS's own.
+    Default,
+    /// A custom endpoint URL.
+    Custom(String),
+    /// The output mentions an endpoint URL in a form this parser does not know
+    /// (an SDK change), so the endpoint is unknown.
+    Unrecognised,
+}
+
+/// Read the custom endpoint URL from an S3 client config's `Debug` output.
 ///
-/// The SDK has no getter for it (it lives in a crate-private config layer), so it
-/// is read from the config's `Debug` output, where a set endpoint appears as
-/// `EndpointUrl("<url>")`. A unit test pins this format against real clients.
-fn endpoint_url(config: &aws_sdk_s3::Config) -> Option<String> {
-    const MARKER: &str = "Set(EndpointUrl(\"";
-    let debug = format!("{config:?}");
-    let start = debug.find(MARKER)? + MARKER.len();
-    let len = debug[start..].find('"')?;
-    Some(debug[start..start + len].to_string())
+/// The SDK has no getter for it (it lives in a crate-private config layer). A
+/// set endpoint appears as `Set(EndpointUrl("<url>"))` and an unset one as
+/// `ExplicitlyUnset("aws_types::endpoint_config::EndpointUrl")`; any other
+/// mention of `EndpointUrl` is [`ConfiguredEndpoint::Unrecognised`] rather than
+/// a guess. Unit tests pin this format against real clients.
+pub fn configured_endpoint(config_debug: &str) -> ConfiguredEndpoint {
+    const SET: &str = "Set(EndpointUrl(\"";
+    const UNSET: &str = "ExplicitlyUnset(\"aws_types::endpoint_config::EndpointUrl\")";
+    if let Some(found) = config_debug.find(SET) {
+        let start = found + SET.len();
+        return match config_debug[start..].find("\")") {
+            Some(len) => ConfiguredEndpoint::Custom(config_debug[start..start + len].to_string()),
+            None => ConfiguredEndpoint::Unrecognised,
+        };
+    }
+    if config_debug.replace(UNSET, "").contains("EndpointUrl") {
+        ConfiguredEndpoint::Unrecognised
+    } else {
+        ConfiguredEndpoint::Default
+    }
 }
 
 impl L3Store {
@@ -147,10 +171,14 @@ impl L3Store {
 
     /// Identifies the backend this store writes to: `(endpoint, bucket)`, with
     /// `"aws-default"` as the endpoint when the client has no custom endpoint URL.
-    pub fn backend_id(&self) -> (String, String) {
-        let endpoint =
-            endpoint_url(self.client.config()).unwrap_or_else(|| "aws-default".to_string());
-        (endpoint, self.bucket.clone())
+    /// `None` when the endpoint cannot be read (see [`configured_endpoint`]).
+    pub fn backend_id(&self) -> Option<(String, String)> {
+        let endpoint = match configured_endpoint(&format!("{:?}", self.client.config())) {
+            ConfiguredEndpoint::Default => "aws-default".to_string(),
+            ConfiguredEndpoint::Custom(url) => url,
+            ConfiguredEndpoint::Unrecognised => return None,
+        };
+        Some((endpoint, self.bucket.clone()))
     }
 
     /// Fetch an object and its custom metadata (`grovefs-version`, `grovefs-content-type`,
