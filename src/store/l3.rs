@@ -18,6 +18,26 @@ pub enum L3Error {
     Sdk(#[from] aws_sdk_s3::Error),
     #[error("byte stream error: {0}")]
     ByteStream(String),
+    /// A conditional write lost: the object already exists (`IfAbsent`) or its ETag
+    /// no longer matches (`IfMatch`).
+    #[error("S3 precondition failed")]
+    PreconditionFailed,
+}
+
+/// Precondition for [`L3Store::put_conditional`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutCondition {
+    /// `If-None-Match: *` — succeed only if the key does not exist.
+    IfAbsent,
+    /// `If-Match: <etag>` — succeed only if the current ETag equals this value.
+    IfMatch(String),
+}
+
+/// Result of [`L3Store::head`]: object metadata plus the ETag used for `IfMatch`.
+#[derive(Debug, Clone)]
+pub struct L3Head {
+    pub meta: ObjectMeta,
+    pub etag: String,
 }
 
 /// S3-backed durable store — the source of truth for all content.
@@ -51,6 +71,27 @@ fn parse_s3_metadata(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     (version, content_type, updated_at)
+}
+
+/// Custom metadata headers written with every object.
+fn build_put_metadata(meta: &ObjectMeta) -> HashMap<String, String> {
+    let mut metadata = HashMap::with_capacity(3);
+    metadata.insert("grovefs-version".to_string(), meta.version.to_string());
+    metadata.insert(
+        "grovefs-content-type".to_string(),
+        meta.content_type.clone(),
+    );
+    metadata.insert(
+        "grovefs-updated-at".to_string(),
+        meta.updated_at.to_string(),
+    );
+    metadata
+}
+
+/// True for the two ways S3 reports a lost conditional write: HTTP 412, or HTTP 409
+/// `ConditionalRequestConflict` (concurrent conditional writes to one key).
+fn is_precondition_failure(status: u16, code: Option<&str>) -> bool {
+    status == 412 || (status == 409 && code == Some("ConditionalRequestConflict"))
 }
 
 impl L3Store {
@@ -137,16 +178,7 @@ impl L3Store {
     /// Store an object with custom metadata headers (`grovefs-version`, `grovefs-content-type`,
     /// `grovefs-updated-at`) so they can be recovered on subsequent reads.
     pub async fn put(&self, path: &str, content: &Bytes, meta: &ObjectMeta) -> Result<(), L3Error> {
-        let mut metadata = HashMap::with_capacity(3);
-        metadata.insert("grovefs-version".to_string(), meta.version.to_string());
-        metadata.insert(
-            "grovefs-content-type".to_string(),
-            meta.content_type.clone(),
-        );
-        metadata.insert(
-            "grovefs-updated-at".to_string(),
-            meta.updated_at.to_string(),
-        );
+        let metadata = build_put_metadata(meta);
 
         self.client
             .put_object()
@@ -160,6 +192,82 @@ impl L3Store {
             .map_err(|e| -> aws_sdk_s3::Error { e.into() })?;
 
         Ok(())
+    }
+
+    /// Write an object only if `cond` holds, returning the new ETag. A lost race
+    /// surfaces as [`L3Error::PreconditionFailed`]. This is the commit point for writes.
+    pub async fn put_conditional(
+        &self,
+        path: &str,
+        content: &Bytes,
+        meta: &ObjectMeta,
+        cond: PutCondition,
+    ) -> Result<String, L3Error> {
+        let mut req = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(path)
+            .body(ByteStream::from(content.clone()))
+            .content_type(&meta.content_type)
+            .set_metadata(Some(build_put_metadata(meta)));
+        req = match cond {
+            PutCondition::IfAbsent => req.if_none_match("*"),
+            PutCondition::IfMatch(etag) => req.if_match(etag),
+        };
+
+        match req.send().await {
+            Ok(output) => Ok(output.e_tag().unwrap_or_default().to_string()),
+            Err(sdk_err) => {
+                if let aws_sdk_s3::error::SdkError::ServiceError(ref service_err) = sdk_err {
+                    let status = service_err.raw().status().as_u16();
+                    let code = aws_sdk_s3::error::ProvideErrorMetadata::code(service_err.err());
+                    if is_precondition_failure(status, code) {
+                        return Err(L3Error::PreconditionFailed);
+                    }
+                }
+                Err(L3Error::Sdk(sdk_err.into()))
+            }
+        }
+    }
+
+    /// HeadObject returning metadata plus the ETag, or `None` if the key is absent.
+    pub async fn head(&self, path: &str) -> Result<Option<L3Head>, L3Error> {
+        let result = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(path)
+            .send()
+            .await;
+
+        match result {
+            Ok(output) => {
+                let empty = HashMap::new();
+                let metadata = output.metadata().unwrap_or(&empty);
+                let (version, content_type, updated_at) =
+                    parse_s3_metadata(metadata, output.content_type());
+                let size = output.content_length().unwrap_or(0) as u64;
+                Ok(Some(L3Head {
+                    meta: ObjectMeta {
+                        path: path.to_string(),
+                        content_type,
+                        version,
+                        updated_at,
+                        size,
+                    },
+                    etag: output.e_tag().unwrap_or_default().to_string(),
+                }))
+            }
+            Err(sdk_err) => {
+                if let aws_sdk_s3::error::SdkError::ServiceError(ref service_err) = sdk_err {
+                    if service_err.err().is_not_found() {
+                        return Ok(None);
+                    }
+                }
+                Err(L3Error::Sdk(sdk_err.into()))
+            }
+        }
     }
 
     /// Check S3 bucket reachability via HeadBucket.

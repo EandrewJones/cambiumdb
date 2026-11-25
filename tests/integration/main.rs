@@ -7,6 +7,7 @@ mod flush_saturation_test;
 mod grpc_health_test;
 mod grpc_test;
 mod improvements_test;
+mod l3_conditional_test;
 mod observability_test;
 mod ops_test;
 mod phase2_test;
