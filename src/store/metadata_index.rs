@@ -12,6 +12,8 @@
 use super::circuit_breaker::CircuitBreaker;
 use super::types::ObjectMeta;
 use redis::aio::ConnectionManager;
+use redis::Script;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Key prefix namespaces all GroveFS keys in Redis.
@@ -20,6 +22,32 @@ const KEY_PREFIX: &str = "gfs:";
 const CB_FAILURE_THRESHOLD: u64 = 5;
 /// How long the circuit stays open before allowing a probe request through.
 const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Index an entry only if it is newer than the indexed version.
+///
+/// `KEYS[1]` = prefix sorted set, `KEYS[2]` = metadata key; `ARGV` = path,
+/// `updated_at` score, metadata JSON, version, TTL seconds. Returns 1 if
+/// stored, 0 if the indexed version is the same or newer. Unparseable
+/// metadata is overwritten. The version is read from the stored JSON, so it
+/// is compared as a Lua number (a double: exact up to 2^53).
+static INDEX_SET_IF_NEWER: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local current = redis.call('GET', KEYS[2])
+if current then
+    local ok, meta = pcall(cjson.decode, current)
+    if ok and type(meta) == 'table' and type(meta.version) == 'number'
+        and meta.version >= tonumber(ARGV[4]) then
+        return 0
+    end
+end
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[5])
+return 1
+",
+    )
+});
 
 /// Redis-backed filesystem structure index for fast `list()` operations.
 ///
@@ -55,55 +83,48 @@ impl MetadataIndex {
         }
     }
 
-    /// Add/update a metadata entry in the Redis index.
-    /// Uses sorted set (by updated_at) for prefix listing + hash for metadata lookup.
+    /// Add/update a metadata entry in the Redis index, unless the index already
+    /// holds the same or a newer version of the path. Returns whether the entry
+    /// was stored (`Ok(false)` also when the circuit breaker is open).
+    ///
+    /// Uses sorted set (by updated_at) for prefix listing + a JSON string key
+    /// for metadata lookup. The version compare and all writes run in one Lua
+    /// script, so a slow writer or stale warm can never regress the index.
     pub async fn index_set(
         &self,
         path: &str,
         meta: &ObjectMeta,
         ttl_seconds: u64,
-    ) -> Result<(), redis::RedisError> {
+    ) -> Result<bool, redis::RedisError> {
         if !self.circuit_breaker.allow_request() {
-            return Ok(());
+            return Ok(false);
         }
 
         let prefix = Self::extract_prefix(path);
-        let idx_key = Self::index_key(prefix);
-        let meta_key = Self::meta_key(path);
-
         let meta_json = serde_json::to_string(meta).unwrap_or_default();
 
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            // Add to sorted set with updated_at as score
-            .cmd("ZADD")
-            .arg(&idx_key)
-            .arg(meta.updated_at as f64)
+        let result: Result<bool, redis::RedisError> = INDEX_SET_IF_NEWER
+            .key(Self::index_key(prefix))
+            .key(Self::meta_key(path))
             .arg(path)
-            .ignore()
-            .cmd("EXPIRE")
-            .arg(&idx_key)
+            .arg(meta.updated_at as f64)
+            .arg(meta_json)
+            .arg(meta.version)
             .arg(ttl_seconds)
-            .ignore()
-            // Store metadata JSON
-            .cmd("SET")
-            .arg(&meta_key)
-            .arg(&meta_json)
-            .arg("EX")
-            .arg(ttl_seconds)
-            .ignore();
-
-        let result: Result<(), redis::RedisError> = pipe.query_async(&mut self.conn.clone()).await;
+            .invoke_async(&mut self.conn.clone())
+            .await;
 
         match &result {
-            Ok(()) => self.circuit_breaker.record_success(),
+            Ok(_) => self.circuit_breaker.record_success(),
             Err(_) => self.circuit_breaker.record_failure(),
         }
 
         result
     }
 
-    /// Remove a path from the metadata index.
+    /// Remove a path from the metadata index. Removing the metadata key lets
+    /// the next [`index_set`](Self::index_set) store any version — including
+    /// version 1 after a delete.
     pub async fn index_delete(&self, path: &str) -> Result<(), redis::RedisError> {
         if !self.circuit_breaker.allow_request() {
             return Ok(());

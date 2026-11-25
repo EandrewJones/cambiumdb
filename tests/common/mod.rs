@@ -361,6 +361,14 @@ pub async fn redis_connection() -> redis::aio::ConnectionManager {
     redis::aio::ConnectionManager::new(client).await.unwrap()
 }
 
+/// Build an [`L2Cache`](grovefs::store::l2::L2Cache) on the shared Redis, for
+/// driving the cache tier directly.
+pub async fn l2_cache() -> grovefs::store::l2::L2Cache {
+    grovefs::store::l2::L2Cache::new(&shared_infra().await.redis.url)
+        .await
+        .unwrap()
+}
+
 pub fn client() -> reqwest::Client {
     reqwest::Client::new()
 }

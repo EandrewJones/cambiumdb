@@ -17,6 +17,7 @@
 
 use super::types::CacheEntry;
 use moka::future::Cache;
+use moka::ops::compute::{CompResult, Op};
 use moka::Expiry;
 use rand::RngExt;
 use std::time::{Duration, Instant};
@@ -104,16 +105,36 @@ impl L1Cache {
         self.cache.get(path).await
     }
 
-    /// Insert an entry into the cache.
+    /// Insert an entry unless the cache already holds the same or a newer
+    /// version of the path. Returns whether the entry was stored.
+    ///
+    /// The check and the put run under moka's per-key lock, so a slow writer
+    /// or a stale read-backfill can never replace a newer entry.
     ///
     /// The `_ttl_seconds` parameter is accepted for interface consistency but
     /// not used — the [`L1Expiry`] controls per-entry TTL with jitter.
-    pub async fn insert(&self, path: &str, entry: CacheEntry, _ttl_seconds: u64) {
-        self.cache.insert(path.to_string(), entry).await;
+    pub async fn insert(&self, path: &str, entry: CacheEntry, _ttl_seconds: u64) -> bool {
+        let new_version = entry.meta.version;
+        let result = self
+            .cache
+            .entry(path.to_string())
+            .and_compute_with(|existing| {
+                let op = match existing {
+                    Some(current) if current.value().meta.version >= new_version => Op::Nop,
+                    _ => Op::Put(entry),
+                };
+                std::future::ready(op)
+            })
+            .await;
+        matches!(
+            result,
+            CompResult::Inserted(_) | CompResult::ReplacedWith(_)
+        )
     }
 
     /// Remove a single entry from the cache (e.g. on write or cross-instance
-    /// invalidation).
+    /// invalidation). With the entry gone, the next [`insert`](Self::insert)
+    /// is accepted at any version — including version 1 after a delete.
     pub async fn invalidate(&self, path: &str) {
         self.cache.invalidate(path).await;
     }

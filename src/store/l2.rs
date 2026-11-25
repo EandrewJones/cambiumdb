@@ -12,7 +12,8 @@
 use super::circuit_breaker::CircuitBreaker;
 use super::types::CacheEntry;
 use redis::aio::ConnectionManager;
-use redis::AsyncCommands;
+use redis::{AsyncCommands, Script};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Key prefix namespaces all GroveFS keys in Redis to avoid collisions
@@ -22,6 +23,28 @@ const KEY_PREFIX: &str = "gfs:";
 const CB_FAILURE_THRESHOLD: u64 = 5;
 /// How long the circuit stays open before allowing a probe request through.
 const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Store an entry only if it is newer than the cached version.
+///
+/// `KEYS[1]` = content key, `KEYS[2]` = version key; `ARGV` = entry bytes,
+/// version, TTL seconds. Returns 1 if stored, 0 if the cached version is the
+/// same or newer. Versions are compared as decimal strings (longer is larger,
+/// then lexicographic) so the full `u64` range compares exactly — Lua numbers
+/// are doubles.
+static SET_IF_NEWER: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local current = redis.call('GET', KEYS[2])
+local incoming = ARGV[2]
+if current and (#current > #incoming or (#current == #incoming and current >= incoming)) then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+redis.call('SET', KEYS[2], incoming, 'EX', ARGV[3])
+return 1
+",
+    )
+});
 
 /// Redis-backed shared cache, protected by a circuit breaker.
 ///
@@ -101,46 +124,44 @@ impl L2Cache {
         }
     }
 
-    /// Write a cache entry to Redis with a TTL, plus its companion version key.
-    /// Both writes are pipelined atomically.
+    /// Write a cache entry to Redis with a TTL, plus its companion version key,
+    /// unless Redis already holds the same or a newer version of the path.
+    /// Returns whether the entry was stored (`Ok(false)` also when the circuit
+    /// breaker is open).
+    ///
+    /// The compare and both writes run in one Lua script, so a slow writer or
+    /// a stale read-backfill can never replace a newer entry.
     pub async fn set(
         &self,
         path: &str,
         entry: &CacheEntry,
         ttl_seconds: u64,
-    ) -> Result<(), redis::RedisError> {
+    ) -> Result<bool, redis::RedisError> {
         if !self.circuit_breaker.allow_request() {
             tracing::debug!(path, "L2 circuit breaker open, skipping set");
-            return Ok(());
+            return Ok(false);
         }
 
-        let bytes = entry.to_bytes();
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .cmd("SET")
-            .arg(Self::key(path))
-            .arg(bytes)
-            .arg("EX")
-            .arg(ttl_seconds)
-            .ignore()
-            .cmd("SET")
-            .arg(Self::version_key(path))
+        let result: Result<bool, redis::RedisError> = SET_IF_NEWER
+            .key(Self::key(path))
+            .key(Self::version_key(path))
+            .arg(entry.to_bytes())
             .arg(entry.meta.version)
-            .arg("EX")
             .arg(ttl_seconds)
-            .ignore();
-
-        let result: Result<(), redis::RedisError> = pipe.query_async(&mut self.conn.clone()).await;
+            .invoke_async(&mut self.conn.clone())
+            .await;
 
         match &result {
-            Ok(()) => self.circuit_breaker.record_success(),
+            Ok(_) => self.circuit_breaker.record_success(),
             Err(_) => self.circuit_breaker.record_failure(),
         }
 
         result
     }
 
-    /// Delete a cache entry and its version key from Redis.
+    /// Delete a cache entry and its version key from Redis. Removing the
+    /// version key lets the next [`set`](Self::set) store any version —
+    /// including version 1 after a delete.
     pub async fn delete(&self, path: &str) -> Result<(), redis::RedisError> {
         if !self.circuit_breaker.allow_request() {
             tracing::debug!(path, "L2 circuit breaker open, skipping delete");

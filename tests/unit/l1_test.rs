@@ -81,3 +81,40 @@ async fn overwrites_existing_entry() {
     assert_eq!(result.content.as_ref(), b"v2");
     assert_eq!(result.meta.version, 2);
 }
+
+#[tokio::test]
+async fn l1_insert_ignores_older_version() {
+    let cache = L1Cache::new(10, 60);
+
+    assert!(
+        cache
+            .insert("test.txt", make_entry("test.txt", b"v2", 2), 60)
+            .await
+    );
+    let stored = cache
+        .insert("test.txt", make_entry("test.txt", b"v1", 1), 60)
+        .await;
+
+    assert!(!stored, "an older version must not replace a newer one");
+    let result = cache.get("test.txt").await.unwrap();
+    assert_eq!(result.content.as_ref(), b"v2");
+    assert_eq!(result.meta.version, 2);
+}
+
+#[tokio::test]
+async fn l1_insert_after_invalidate_accepts_version_1() {
+    let cache = L1Cache::new(10, 60);
+
+    cache
+        .insert("test.txt", make_entry("test.txt", b"v3", 3), 60)
+        .await;
+    cache.invalidate("test.txt").await;
+    let stored = cache
+        .insert("test.txt", make_entry("test.txt", b"fresh", 1), 60)
+        .await;
+
+    assert!(stored, "a delete resets the path; v1 must be accepted");
+    let result = cache.get("test.txt").await.unwrap();
+    assert_eq!(result.content.as_ref(), b"fresh");
+    assert_eq!(result.meta.version, 1);
+}

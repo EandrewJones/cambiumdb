@@ -268,6 +268,52 @@ impl Store {
         entry.content.len() <= self.config.l1_max_entry_size_bytes as usize
     }
 
+    /// Insert into L1. The insert is skipped when L1 already holds the same or
+    /// a newer version, so a slow writer or stale backfill cannot regress it.
+    async fn l1_insert(&self, path: &str, entry: CacheEntry) {
+        if !self
+            .l1
+            .insert(path, entry, self.config.l1_default_ttl_seconds)
+            .await
+        {
+            tracing::debug!(path, "L1 entry not stored (same or newer version cached)");
+        }
+    }
+
+    /// Write to L2. The write is skipped when L2 already holds the same or a
+    /// newer version (or its circuit breaker is open).
+    async fn l2_set(
+        &self,
+        path: &str,
+        entry: &CacheEntry,
+        ttl: u64,
+    ) -> Result<(), redis::RedisError> {
+        if !self.l2.set(path, entry, ttl).await? {
+            tracing::debug!(
+                path,
+                "L2 entry not stored (same or newer version cached, or breaker open)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Update the metadata index. The update is skipped when the index already
+    /// holds the same or a newer version (or its circuit breaker is open).
+    async fn index_set(
+        &self,
+        path: &str,
+        meta: &ObjectMeta,
+        ttl: u64,
+    ) -> Result<(), redis::RedisError> {
+        if !self.metadata_index.index_set(path, meta, ttl).await? {
+            tracing::debug!(
+                path,
+                "metadata index entry not stored (same or newer version indexed, or breaker open)"
+            );
+        }
+        Ok(())
+    }
+
     /// Read content from the cache hierarchy: L1 → L2 → L3.
     #[tracing::instrument(skip(self, opts))]
     pub async fn read(&self, path: &str, opts: &ReadOpts) -> Result<Object, StoreError> {
@@ -282,9 +328,7 @@ impl Store {
                 Ok(Some(entry)) => {
                     observability::record_read("l2", "hit");
                     if self.l1_admits(&entry) {
-                        self.l1
-                            .insert(path, entry.clone(), self.config.l1_default_ttl_seconds)
-                            .await;
+                        self.l1_insert(path, entry.clone()).await;
                     }
                     return Ok(entry.into_content_object());
                 }
@@ -318,14 +362,12 @@ impl Store {
         let entry = CacheEntry::new(obj.meta.clone(), obj.content.clone());
 
         let ttl = self.config.default_ttl_seconds;
-        if let Err(e) = self.l2.set(path, &entry, ttl).await {
+        if let Err(e) = self.l2_set(path, &entry, ttl).await {
             tracing::warn!(path, error = %e, "L2 backfill failed");
         }
 
         if self.l1_admits(&entry) {
-            self.l1
-                .insert(path, entry, self.config.l1_default_ttl_seconds)
-                .await;
+            self.l1_insert(path, entry).await;
         }
 
         Ok(obj)
@@ -389,9 +431,7 @@ impl Store {
         // evicting stable content and flooding the invalidation channel.
         match write_profile {
             WriteProfile::Normal if self.l1_admits(&entry) => {
-                self.l1
-                    .insert(path, entry.clone(), self.config.l1_default_ttl_seconds)
-                    .await;
+                self.l1_insert(path, entry.clone()).await;
             }
             WriteProfile::Normal => {
                 // Entry too large for L1 — skip to avoid evicting smaller stable entries
@@ -408,13 +448,13 @@ impl Store {
                 .unwrap_or(self.config.default_ttl_seconds),
             WriteProfile::Hot => self.write_tracker.hot_ttl_seconds(),
         };
-        if let Err(e) = self.l2.set(path, &entry, ttl).await {
+        if let Err(e) = self.l2_set(path, &entry, ttl).await {
             tracing::warn!(path, error = %e, "L2 write failed");
         }
 
         // Update metadata index
         if self.config.metadata_index_enabled {
-            if let Err(e) = self.metadata_index.index_set(path, &meta, ttl).await {
+            if let Err(e) = self.index_set(path, &meta, ttl).await {
                 tracing::warn!(path, error = %e, "metadata index update failed");
             }
         }
@@ -480,9 +520,7 @@ impl Store {
         match self.l2.get(path).await {
             Ok(Some(entry)) => {
                 if self.l1_admits(&entry) {
-                    self.l1
-                        .insert(path, entry.clone(), self.config.l1_default_ttl_seconds)
-                        .await;
+                    self.l1_insert(path, entry.clone()).await;
                 }
                 return Ok(Some(entry.meta));
             }
@@ -583,21 +621,19 @@ impl Store {
                             let entry = CacheEntry::new(obj.meta.clone(), obj.content.clone());
                             let ttl = self.config.default_ttl_seconds;
 
-                            if let Err(e) = self.l2.set(&path, &entry, ttl).await {
+                            if let Err(e) = self.l2_set(&path, &entry, ttl).await {
                                 tracing::warn!(path = %path, error = %e, "L2 warm failed");
                             }
 
                             // Update metadata index on warm
                             if self.config.metadata_index_enabled {
-                                if let Err(e) = self.metadata_index.index_set(&path, &obj.meta, ttl).await {
+                                if let Err(e) = self.index_set(&path, &obj.meta, ttl).await {
                                     tracing::warn!(path = %path, error = %e, "metadata index warm failed");
                                 }
                             }
 
                             if self.l1_admits(&entry) {
-                                self.l1
-                                    .insert(&path, entry, self.config.l1_default_ttl_seconds)
-                                    .await;
+                                self.l1_insert(&path, entry).await;
                             }
                         }
                         Ok(None) => {
@@ -662,13 +698,7 @@ impl Store {
                     for (idx_pos, &result_idx) in pending_indices.iter().enumerate() {
                         if let Some(entry) = l2_results[idx_pos].clone() {
                             if self.l1_admits(&entry) {
-                                self.l1
-                                    .insert(
-                                        &paths[result_idx],
-                                        entry.clone(),
-                                        self.config.l1_default_ttl_seconds,
-                                    )
-                                    .await;
+                                self.l1_insert(&paths[result_idx], entry.clone()).await;
                             }
                             results[result_idx].1 = Some(entry.into_content_object());
                         } else {
@@ -707,13 +737,11 @@ impl Store {
                         let entry = CacheEntry::new(obj.meta.clone(), obj.content.clone());
 
                         let ttl = self.config.default_ttl_seconds;
-                        if let Err(e) = self.l2.set(&paths[idx], &entry, ttl).await {
+                        if let Err(e) = self.l2_set(&paths[idx], &entry, ttl).await {
                             tracing::warn!(path = %paths[idx], error = %e, "L2 backfill failed");
                         }
                         if self.l1_admits(&entry) {
-                            self.l1
-                                .insert(&paths[idx], entry, self.config.l1_default_ttl_seconds)
-                                .await;
+                            self.l1_insert(&paths[idx], entry).await;
                         }
 
                         results[idx].1 = Some(obj);
