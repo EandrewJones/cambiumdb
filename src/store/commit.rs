@@ -10,6 +10,10 @@
 //!   version v + 1 only if the current version is v; otherwise `VersionConflict`.
 //! - [`Expect::Any`] — unconditional: commit current + 1, retrying lost races up to
 //!   [`MAX_COMMIT_ATTEMPTS`] times with jittered backoff, then `Contended`.
+//!
+//! Each put attempt carries a unique `grovefs-commit-id`, so when the SDK resends a
+//! put that already committed and gets a 412, we recognise our own write instead of
+//! reporting a false conflict or committing twice.
 
 use super::l3::{L3Error, L3Head, L3Store, PutCondition};
 use super::types::{now_ms, ObjectMeta};
@@ -17,6 +21,7 @@ use super::StoreError;
 use bytes::Bytes;
 use rand::RngExt;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// What the caller expects the path's current version to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +51,12 @@ pub async fn commit(
 ) -> Result<ObjectMeta, StoreError> {
     match expect {
         Expect::Version(0) => {
-            let meta = new_meta(path, content, content_type, 1);
-            match put(l3, path, content, &meta, PutCondition::IfAbsent).await? {
-                true => Ok(meta),
-                false => Err(conflict(l3, path, 0).await?),
+            match attempt(l3, path, content, content_type, 1, PutCondition::IfAbsent).await? {
+                PutOutcome::Committed(meta) => Ok(meta),
+                PutOutcome::Lost { actual } => Err(StoreError::VersionConflict {
+                    expected: 0,
+                    actual,
+                }),
             }
         }
         Expect::Version(expected) => {
@@ -58,23 +65,26 @@ pub async fn commit(
             let Some(head) = head.filter(|_| actual == expected) else {
                 return Err(StoreError::VersionConflict { expected, actual });
             };
-            let meta = new_meta(path, content, content_type, expected + 1);
-            match put(l3, path, content, &meta, if_match(path, head)?).await? {
-                true => Ok(meta),
-                false => Err(conflict(l3, path, expected).await?),
+            let cond = if_match(path, head)?;
+            match attempt(l3, path, content, content_type, expected + 1, cond).await? {
+                PutOutcome::Committed(meta) => Ok(meta),
+                PutOutcome::Lost { actual } => {
+                    Err(StoreError::VersionConflict { expected, actual })
+                }
             }
         }
         Expect::Any => {
-            for attempt in 1..=MAX_COMMIT_ATTEMPTS {
+            for n in 1..=MAX_COMMIT_ATTEMPTS {
                 let (version, cond) = match head(l3, path).await? {
                     None => (1, PutCondition::IfAbsent),
                     Some(h) => (h.meta.version + 1, if_match(path, h)?),
                 };
-                let meta = new_meta(path, content, content_type, version);
-                if put(l3, path, content, &meta, cond).await? {
+                if let PutOutcome::Committed(meta) =
+                    attempt(l3, path, content, content_type, version, cond).await?
+                {
                     return Ok(meta);
                 }
-                if attempt < MAX_COMMIT_ATTEMPTS {
+                if n < MAX_COMMIT_ATTEMPTS {
                     let ms = rand::rng().random_range(BACKOFF_MIN_MS..=BACKOFF_MAX_MS);
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
@@ -86,6 +96,57 @@ pub async fn commit(
     }
 }
 
+/// Result of one conditional put attempt.
+#[derive(Debug)]
+pub enum PutOutcome {
+    /// The object now holds this attempt's write.
+    Committed(ObjectMeta),
+    /// Another writer won; `actual` is the current version (0 if absent).
+    Lost { actual: u64 },
+}
+
+/// One conditional put under a fresh commit id. A precondition failure is resolved
+/// with [`resolve_precondition_failure`], so an SDK retry of a put that already
+/// committed still counts as committed.
+async fn attempt(
+    l3: &L3Store,
+    path: &str,
+    content: &Bytes,
+    content_type: &str,
+    version: u64,
+    cond: PutCondition,
+) -> Result<PutOutcome, StoreError> {
+    let attempt_id = Uuid::new_v4().to_string();
+    let meta = new_meta(path, content, content_type, version);
+    match l3
+        .put_conditional(path, content, &meta, cond, &attempt_id)
+        .await
+    {
+        Ok(_) => Ok(PutOutcome::Committed(meta)),
+        Err(L3Error::PreconditionFailed) => {
+            resolve_precondition_failure(l3, path, &attempt_id).await
+        }
+        Err(e) => Err(StoreError::S3(e.to_string())),
+    }
+}
+
+/// After a precondition failure, re-HEAD: if the object carries `attempt_id`, the
+/// write is ours (its response was lost and the SDK's resend got the 412);
+/// otherwise another writer won and the conflict reports the winner's version.
+pub async fn resolve_precondition_failure(
+    l3: &L3Store,
+    path: &str,
+    attempt_id: &str,
+) -> Result<PutOutcome, StoreError> {
+    Ok(match head(l3, path).await? {
+        Some(h) if h.commit_id.as_deref() == Some(attempt_id) => PutOutcome::Committed(h.meta),
+        Some(h) => PutOutcome::Lost {
+            actual: h.meta.version,
+        },
+        None => PutOutcome::Lost { actual: 0 },
+    })
+}
+
 fn new_meta(path: &str, content: &Bytes, content_type: &str, version: u64) -> ObjectMeta {
     ObjectMeta {
         path: path.to_string(),
@@ -93,21 +154,6 @@ fn new_meta(path: &str, content: &Bytes, content_type: &str, version: u64) -> Ob
         version,
         updated_at: now_ms(),
         size: content.len() as u64,
-    }
-}
-
-/// Conditional put. `Ok(false)` means the precondition failed (another writer won).
-async fn put(
-    l3: &L3Store,
-    path: &str,
-    content: &Bytes,
-    meta: &ObjectMeta,
-    cond: PutCondition,
-) -> Result<bool, StoreError> {
-    match l3.put_conditional(path, content, meta, cond).await {
-        Ok(_) => Ok(true),
-        Err(L3Error::PreconditionFailed) => Ok(false),
-        Err(e) => Err(StoreError::S3(e.to_string())),
     }
 }
 
@@ -126,10 +172,4 @@ fn if_match(path: &str, head: L3Head) -> Result<PutCondition, StoreError> {
         )));
     }
     Ok(PutCondition::IfMatch(head.etag))
-}
-
-/// After a lost race, re-HEAD so the conflict reports the winner's version.
-async fn conflict(l3: &L3Store, path: &str, expected: u64) -> Result<StoreError, StoreError> {
-    let actual = head(l3, path).await?.map_or(0, |h| h.meta.version);
-    Ok(StoreError::VersionConflict { expected, actual })
 }

@@ -2,8 +2,9 @@
 
 use crate::common;
 use bytes::Bytes;
-use grovefs::store::commit::{commit, Expect};
-use grovefs::store::l3::L3Store;
+use grovefs::store::commit::{commit, resolve_precondition_failure, Expect, PutOutcome};
+use grovefs::store::l3::{L3Store, PutCondition};
+use grovefs::store::types::ObjectMeta;
 use grovefs::store::StoreError;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -184,4 +185,47 @@ async fn conditional_on_missing_path_reports_actual_zero() {
         "got {result:?}"
     );
     assert!(l3.head(&path).await.unwrap().is_none());
+}
+
+/// Simulates an SDK resend after a lost response: the object already carries attempt
+/// "A", so resolving a precondition failure for "A" is success; for "B" it is a loss.
+#[tokio::test]
+async fn precondition_failure_on_own_commit_resolves_as_committed() {
+    let l3 = store().await;
+    let path = unique_path();
+    let meta = ObjectMeta {
+        path: path.clone(),
+        content_type: "text/plain".to_string(),
+        version: 4,
+        updated_at: 1_700_000_000,
+        size: 3,
+    };
+    l3.put_conditional(
+        &path,
+        &Bytes::from_static(b"abc"),
+        &meta,
+        PutCondition::IfAbsent,
+        "A",
+    )
+    .await
+    .unwrap();
+
+    match resolve_precondition_failure(&l3, &path, "A").await.unwrap() {
+        PutOutcome::Committed(m) => {
+            assert_eq!(m.version, 4);
+            assert_eq!(m.size, 3);
+            assert_eq!(m.path, path);
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+    assert!(matches!(
+        resolve_precondition_failure(&l3, &path, "B").await.unwrap(),
+        PutOutcome::Lost { actual: 4 }
+    ));
+    assert!(matches!(
+        resolve_precondition_failure(&l3, &unique_path(), "A")
+            .await
+            .unwrap(),
+        PutOutcome::Lost { actual: 0 }
+    ));
 }

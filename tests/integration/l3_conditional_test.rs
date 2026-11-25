@@ -33,13 +33,25 @@ async fn put_conditional_if_absent_creates_once() {
     let body = Bytes::from_static(b"one");
 
     let etag = l3
-        .put_conditional(&path, &body, &meta(&path, 1), PutCondition::IfAbsent)
+        .put_conditional(
+            &path,
+            &body,
+            &meta(&path, 1),
+            PutCondition::IfAbsent,
+            "test",
+        )
         .await
         .expect("first create succeeds");
     assert!(!etag.is_empty());
 
     let second = l3
-        .put_conditional(&path, &body, &meta(&path, 1), PutCondition::IfAbsent)
+        .put_conditional(
+            &path,
+            &body,
+            &meta(&path, 1),
+            PutCondition::IfAbsent,
+            "test",
+        )
         .await;
     assert!(matches!(second, Err(L3Error::PreconditionFailed)));
 }
@@ -49,9 +61,15 @@ async fn put_conditional_if_match_rejects_stale_etag() {
     let l3 = store().await;
     let path = unique_path();
     let body = Bytes::from_static(b"one");
-    l3.put_conditional(&path, &body, &meta(&path, 1), PutCondition::IfAbsent)
-        .await
-        .unwrap();
+    l3.put_conditional(
+        &path,
+        &body,
+        &meta(&path, 1),
+        PutCondition::IfAbsent,
+        "test",
+    )
+    .await
+    .unwrap();
 
     let result = l3
         .put_conditional(
@@ -59,6 +77,7 @@ async fn put_conditional_if_match_rejects_stale_etag() {
             &Bytes::from_static(b"two"),
             &meta(&path, 2),
             PutCondition::IfMatch("\"deadbeefdeadbeefdeadbeefdeadbeef\"".to_string()),
+            "test",
         )
         .await;
     assert!(matches!(result, Err(L3Error::PreconditionFailed)));
@@ -73,6 +92,7 @@ async fn put_conditional_if_match_accepts_current_etag() {
         &Bytes::from_static(b"one"),
         &meta(&path, 1),
         PutCondition::IfAbsent,
+        "test",
     )
     .await
     .unwrap();
@@ -84,6 +104,7 @@ async fn put_conditional_if_match_accepts_current_etag() {
             &Bytes::from_static(b"two!"),
             &meta(&path, 2),
             PutCondition::IfMatch(e1.clone()),
+            "test",
         )
         .await
         .expect("current etag accepted");
@@ -99,4 +120,22 @@ async fn put_conditional_if_match_accepts_current_etag() {
 async fn head_missing_returns_none() {
     let l3 = store().await;
     assert!(l3.head(&unique_path()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn head_exposes_commit_id() {
+    let l3 = store().await;
+    let path = unique_path();
+    l3.put_conditional(
+        &path,
+        &Bytes::from_static(b"one"),
+        &meta(&path, 1),
+        PutCondition::IfAbsent,
+        "commit-abc",
+    )
+    .await
+    .unwrap();
+
+    let head = l3.head(&path).await.unwrap().expect("exists");
+    assert_eq!(head.commit_id.as_deref(), Some("commit-abc"));
 }

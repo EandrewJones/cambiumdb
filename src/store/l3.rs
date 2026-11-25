@@ -38,7 +38,12 @@ pub enum PutCondition {
 pub struct L3Head {
     pub meta: ObjectMeta,
     pub etag: String,
+    /// The `grovefs-commit-id` of the put that wrote this object, if any.
+    pub commit_id: Option<String>,
 }
+
+/// S3 metadata key holding the id of the commit attempt that wrote the object.
+const COMMIT_ID_KEY: &str = "grovefs-commit-id";
 
 /// S3-backed durable store — the source of truth for all content.
 ///
@@ -196,13 +201,18 @@ impl L3Store {
 
     /// Write an object only if `cond` holds, returning the new ETag. A lost race
     /// surfaces as [`L3Error::PreconditionFailed`]. This is the commit point for writes.
+    /// `commit_id` is stored as `grovefs-commit-id` so a writer can recognise its own
+    /// write after an ambiguous outcome (see [`L3Head::commit_id`]).
     pub async fn put_conditional(
         &self,
         path: &str,
         content: &Bytes,
         meta: &ObjectMeta,
         cond: PutCondition,
+        commit_id: &str,
     ) -> Result<String, L3Error> {
+        let mut metadata = build_put_metadata(meta);
+        metadata.insert(COMMIT_ID_KEY.to_string(), commit_id.to_string());
         let mut req = self
             .client
             .put_object()
@@ -210,7 +220,7 @@ impl L3Store {
             .key(path)
             .body(ByteStream::from(content.clone()))
             .content_type(&meta.content_type)
-            .set_metadata(Some(build_put_metadata(meta)));
+            .set_metadata(Some(metadata));
         req = match cond {
             PutCondition::IfAbsent => req.if_none_match("*"),
             PutCondition::IfMatch(etag) => req.if_match(etag),
@@ -257,6 +267,7 @@ impl L3Store {
                         size,
                     },
                     etag: output.e_tag().unwrap_or_default().to_string(),
+                    commit_id: metadata.get(COMMIT_ID_KEY).cloned(),
                 }))
             }
             Err(sdk_err) => {
