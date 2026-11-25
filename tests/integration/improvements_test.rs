@@ -19,6 +19,36 @@ async fn dlq_status_empty_on_fresh_service() {
     assert_eq!(body["entries"].as_array().unwrap().len(), 0);
 }
 
+/// DLQ retry is disabled: replaying an entry would be an unconditional put of a
+/// version that cannot be compared with S3's, so it could overwrite an
+/// acknowledged write. Listing the DLQ keeps working.
+#[tokio::test]
+async fn dlq_retry_is_disabled() {
+    let svc = common::start_service().await;
+    let client = common::client();
+
+    let resp = client
+        .post(format!("{}/admin/dlq/retry", svc.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 501);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"],
+        "DLQ retry disabled until the write-behind redesign; entries are preserved (see /admin/dlq)"
+    );
+
+    let resp = client
+        .get(format!("{}/admin/dlq", svc.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["count"].is_u64());
+}
+
 #[tokio::test]
 async fn write_behind_drain_keeps_dlq_empty() {
     let svc = common::start_service().await;

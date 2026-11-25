@@ -9,14 +9,14 @@
 //!
 //! Each S3 put is retried up to 3 times with linear backoff (100 ms × attempt).
 //! After exhausting retries, the entry is pushed to a Redis-backed dead-letter
-//! queue so it can be inspected and retried later via the `/admin/dlq/retry`
-//! endpoint.
+//! queue so it can be inspected via the `/admin/dlq` endpoint.
 //!
 //! ## DLQ safety net
 //!
 //! The DLQ is a Redis list capped at `dlq_max_size` entries (RPUSH + LTRIM).
-//! Retry is conditional: before replaying, the DLQ admin checks if S3 already
-//! has a newer version (via HEAD), skipping stale entries.
+//! Replaying entries is disabled (see [`DLQ_RETRY_DISABLED`]): an entry's
+//! version predates the S3 commit protocol and cannot be compared with S3's,
+//! so a replay could overwrite an acknowledged write. Entries are kept.
 
 use super::l3::L3Store;
 use super::types::ObjectMeta;
@@ -32,6 +32,14 @@ use tokio::time::interval;
 
 /// Redis key for the dead-letter queue.
 const DLQ_KEY: &str = "gfs:dlq";
+
+/// Why `/admin/dlq/retry` answers 501. Replaying an entry was an unconditional
+/// put of the entry's own version, which (assigned by Redis `INCR` before the
+/// S3 commit protocol) cannot be compared with versions derived from S3, so it
+/// could silently overwrite an acknowledged write. Until write-behind is
+/// redesigned on top of conditional commits, entries are only listed.
+pub const DLQ_RETRY_DISABLED: &str =
+    "DLQ retry disabled until the write-behind redesign; entries are preserved (see /admin/dlq)";
 
 /// A unit of work queued for asynchronous S3 writes in write-behind mode.
 #[derive(Debug, Clone)]
@@ -85,16 +93,6 @@ impl From<&FlushEntry> for DlqEntry {
             path: entry.path.clone(),
             content: entry.content.to_vec(),
             meta: entry.meta.clone(),
-        }
-    }
-}
-
-impl From<DlqEntry> for FlushEntry {
-    fn from(entry: DlqEntry) -> Self {
-        Self {
-            path: entry.path,
-            content: Bytes::from(entry.content),
-            meta: entry.meta,
         }
     }
 }
@@ -328,12 +326,11 @@ impl FlushWorker {
 /// DLQ admin operations — separate from FlushWorker so they can be called from HTTP handlers.
 pub struct DlqAdmin {
     conn: ConnectionManager,
-    l3: Arc<L3Store>,
 }
 
 impl DlqAdmin {
-    pub fn new(conn: ConnectionManager, l3: Arc<L3Store>) -> Self {
-        Self { conn, l3 }
+    pub fn new(conn: ConnectionManager) -> Self {
+        Self { conn }
     }
 
     /// Get the number of entries in the DLQ.
@@ -364,82 +361,6 @@ impl DlqAdmin {
             })
             .collect())
     }
-
-    /// Retry all DLQ entries: pop each, attempt S3 write, re-enqueue on failure.
-    /// Uses conditional writes: HEAD first to check if a newer version already exists.
-    pub async fn retry_all(&self) -> Result<DlqRetryResult, redis::RedisError> {
-        let mut retried = 0u64;
-        let mut failed = 0u64;
-        let mut skipped = 0u64;
-
-        loop {
-            let entry_str: Option<String> = self.conn.clone().lpop(DLQ_KEY, None).await?;
-            let Some(entry_str) = entry_str else {
-                break;
-            };
-
-            let dlq_entry = match serde_json::from_str::<DlqEntry>(&entry_str) {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(error = %e, "corrupt DLQ entry, discarding");
-                    failed += 1;
-                    continue;
-                }
-            };
-
-            // Check if S3 already has a newer version
-            match self.l3.exists(&dlq_entry.path).await {
-                Ok(Some(existing)) if existing.version >= dlq_entry.meta.version => {
-                    tracing::info!(
-                        path = %dlq_entry.path,
-                        dlq_version = dlq_entry.meta.version,
-                        s3_version = existing.version,
-                        "DLQ entry stale, discarding"
-                    );
-                    skipped += 1;
-                    continue;
-                }
-                _ => {}
-            }
-
-            let flush_entry = FlushEntry::from(dlq_entry);
-            match self
-                .l3
-                .put(&flush_entry.path, &flush_entry.content, &flush_entry.meta)
-                .await
-            {
-                Ok(()) => {
-                    retried += 1;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %flush_entry.path,
-                        error = %e,
-                        "DLQ retry failed, re-enqueuing"
-                    );
-                    // Re-enqueue at the end
-                    let re_serialized =
-                        serde_json::to_string(&DlqEntry::from(&flush_entry)).unwrap_or_default();
-                    let _: Result<(), _> = self
-                        .conn
-                        .clone()
-                        .rpush::<_, _, ()>(DLQ_KEY, &re_serialized)
-                        .await;
-                    failed += 1;
-                }
-            }
-        }
-
-        // Update gauge
-        let new_len: usize = self.conn.clone().llen(DLQ_KEY).await.unwrap_or(0);
-        metrics::gauge!("grovefs_dlq_size").set(new_len as f64);
-
-        Ok(DlqRetryResult {
-            retried,
-            failed,
-            skipped,
-        })
-    }
 }
 
 /// Summary info about a DLQ entry (no content bytes).
@@ -450,12 +371,4 @@ pub struct DlqInfo {
     pub size: u64,
     pub content_type: String,
     pub updated_at: i64,
-}
-
-/// Result of a DLQ retry operation.
-#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
-pub struct DlqRetryResult {
-    pub retried: u64,
-    pub failed: u64,
-    pub skipped: u64,
 }

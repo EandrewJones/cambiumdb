@@ -50,7 +50,9 @@ curl 'localhost:8080/v1/objects?prefix=notes/' -H 'Authorization: Bearer dev-key
 | `GET` | `/v1/objects?prefix=` | List objects under a prefix |
 | `POST` | `/v1/batch/read`, `/v1/batch/write` | Batch operations |
 | `POST` | `/v1/cache/invalidate`, `/v1/cache/warm` | Cache management |
-| `GET` / `POST` | `/admin/dlq`, `/admin/dlq/retry`, `/admin/drain` | Operations |
+| `GET` | `/admin/dlq` | List the write-behind dead-letter queue |
+| `POST` | `/admin/dlq/retry` | Disabled: returns `501` until the write-behind redesign; entries are preserved |
+| `POST` | `/admin/drain` | Drain the write-behind worker |
 | `GET` | `/health`, `/metrics` | Unauthenticated probes |
 
 The authoritative reference is the OpenAPI document served at `/api-docs/openapi.json`. The gRPC service is `grovefs.v1.GroveFs` in [`proto/grovefs/v1/grovefs.proto`](proto/grovefs/v1/grovefs.proto).

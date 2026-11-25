@@ -175,7 +175,7 @@ impl Store {
 
         let handle = tokio::spawn(worker.run());
 
-        let dlq_admin = Some(DlqAdmin::new(redis_conn.clone(), l3.clone()));
+        let dlq_admin = Some(DlqAdmin::new(redis_conn.clone()));
 
         let instance_id = uuid::Uuid::new_v4().to_string();
 

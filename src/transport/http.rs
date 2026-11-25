@@ -31,7 +31,7 @@ use tower_http::trace::TraceLayer;
 use crate::auth::policy::{ClientContext, ClientPolicy};
 use crate::auth::AuthLayer;
 use crate::observability;
-use crate::store::flush::DlqInfo;
+use crate::store::flush::{DlqInfo, DLQ_RETRY_DISABLED};
 use crate::store::types::{ReadOpts, WriteMode, WriteOpts};
 use crate::store::{HealthStatus, Store, StoreError};
 
@@ -148,13 +148,6 @@ struct BatchWriteResult {
 struct DlqStatusResponse {
     count: usize,
     entries: Vec<DlqInfo>,
-}
-
-#[derive(Serialize, ToSchema)]
-struct DlqRetryResponse {
-    retried: u64,
-    failed: u64,
-    skipped: u64,
 }
 
 // --- OpenAPI definition ---
@@ -714,26 +707,18 @@ async fn dlq_status(State(state): State<AppState>) -> Result<Json<DlqStatusRespo
     path = "/admin/dlq/retry",
     tag = "admin",
     responses(
-        (status = 200, description = "DLQ retry result", body = DlqRetryResponse),
-        (status = 500, description = "Internal error", body = ErrorResponse),
+        (status = 501, description = "DLQ retry is disabled; entries are preserved", body = ErrorResponse),
     )
 )]
-async fn dlq_retry(State(state): State<AppState>) -> Result<Json<DlqRetryResponse>, AppError> {
-    let dlq = state
-        .store
-        .dlq_admin()
-        .ok_or_else(|| AppError(StoreError::Internal("DLQ not available".to_string())))?;
-
-    let result = dlq
-        .retry_all()
-        .await
-        .map_err(|e| AppError(StoreError::Internal(format!("DLQ retry error: {e}"))))?;
-
-    Ok(Json(DlqRetryResponse {
-        retried: result.retried,
-        failed: result.failed,
-        skipped: result.skipped,
-    }))
+/// Disabled: see [`DLQ_RETRY_DISABLED`]. Kept as a route so callers get a clear
+/// answer instead of a 404.
+async fn dlq_retry() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(ErrorResponse {
+            error: DLQ_RETRY_DISABLED.to_string(),
+        }),
+    )
 }
 
 #[cfg(feature = "sentry")]
