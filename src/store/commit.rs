@@ -8,7 +8,7 @@
 //! - [`Expect::Version(0)`](Expect::Version) — create only (`If-None-Match: *`).
 //! - [`Expect::Version(v)`](Expect::Version), v > 0 — compare-and-set: commit
 //!   version v + 1 only if the current version is v; otherwise `VersionConflict`
-//!   (or `Contended` when a lost put finds version v again; see [`lost_race`]).
+//!   (or `Contended` when a lost put finds version v again; see `lost_race`).
 //! - [`Expect::Any`] — unconditional: commit current + 1, retrying lost races up to
 //!   [`MAX_COMMIT_ATTEMPTS`] times with jittered backoff, then `Contended`.
 //!

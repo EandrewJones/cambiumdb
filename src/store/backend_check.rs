@@ -166,7 +166,7 @@ pub async fn check_sequential(l3: &L3Store, key: &str) -> Result<(), StoreError>
     }
 }
 
-/// On a fresh `key`: create it, then race [`CONCURRENT_PUTS`] puts with
+/// On a fresh `key`: create it, then race `CONCURRENT_PUTS` puts with
 /// `If-Match` on its ETag. At most one may win.
 pub async fn check_concurrent_if_match(l3: &L3Store, key: &str) -> Result<(), StoreError> {
     let etag = create(l3, key).await?;
