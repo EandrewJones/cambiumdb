@@ -25,8 +25,7 @@
 //! With round-robin routing and no sticky sessions, each instance sees ~1/N
 //! of writes for any path. Per-instance counters create false negatives that
 //! scale with instance count. The Redis counter gives cluster-wide accuracy
-//! at the cost of one `INCR` per write — which replaces the `GET` (version
-//! check) we eliminate for writes without `if_version`.
+//! at the cost of one `INCR` per write.
 //!
 //! # Cooldown
 //!

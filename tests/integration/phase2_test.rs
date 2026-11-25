@@ -1,11 +1,11 @@
 use super::common;
 
 // ---------------------------------------------------------------------------
-// Version INCR tests
+// Version tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_write_without_if_version_uses_incr() {
+async fn test_unconditional_writes_increment_versions() {
     let svc = common::start_service().await;
     let client = common::client();
 
@@ -133,35 +133,52 @@ async fn test_version_incr_monotonic_under_concurrent_writes() {
     }
 }
 
+/// Versions come from S3, so losing every Redis key for a path (as after a
+/// Redis flush or failover) must not reset its version.
+///
+/// Deletes this path's keys rather than running `FLUSHALL`: the Redis
+/// container is shared by every test in the binary, and wiping it would break
+/// concurrently running tests (write-frequency counters, DLQ, metadata index).
 #[tokio::test]
-async fn test_incr_version_key_has_ttl() {
-    let conn = common::redis_connection().await;
+async fn version_survives_redis_flush() {
+    let mut conn = common::redis_connection().await;
     let svc = common::start_service().await;
     let client = common::client();
 
-    let path = format!("p2-vttl/{}/file.txt", uuid::Uuid::new_v4());
+    let path = format!("p2-vflush/{}/file.txt", uuid::Uuid::new_v4());
+    let put = |body: &'static str| {
+        client
+            .put(format!("{}/v1/objects/{path}", svc.addr))
+            .header("content-type", "text/plain")
+            .body(body)
+            .send()
+    };
 
-    let resp = client
-        .put(format!("{}/v1/objects/{path}", svc.addr))
-        .header("content-type", "text/plain")
-        .body("check ttl")
-        .send()
+    for (body, expected) in [("one", 1), ("two", 2)] {
+        let resp = put(body).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["version"], expected);
+    }
+
+    // Drop every Redis key named after this path (the cached entry and its
+    // `gfs:v:` version key) — the old version source.
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("*{path}*"))
+        .query_async(&mut conn)
         .await
         .unwrap();
+    assert!(!keys.is_empty(), "expected Redis keys for {path}");
+    let _: () = redis::cmd("DEL")
+        .arg(&keys)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let resp = put("three").await.unwrap();
     assert_eq!(resp.status(), 200);
-
-    // Check the version key has a TTL
-    let version_key = format!("gfs:v:{path}");
-    let ttl: i64 = redis::cmd("TTL")
-        .arg(&version_key)
-        .query_async(&mut conn.clone())
-        .await
-        .unwrap();
-
-    assert!(
-        ttl > 0,
-        "version key should have a TTL, got {ttl} (-1 = no expiry, -2 = key missing)"
-    );
+    let json: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(json, serde_json::json!({ "version": 3 }));
 }
 
 // ---------------------------------------------------------------------------

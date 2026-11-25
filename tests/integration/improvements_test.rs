@@ -35,7 +35,7 @@ async fn write_behind_drain_keeps_dlq_empty() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // Drain to flush pending writes
+    // Drain (write-behind is synchronous, so nothing is pending)
     let resp = client
         .post(format!("{}/admin/drain", svc.addr))
         .send()

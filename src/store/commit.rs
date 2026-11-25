@@ -13,7 +13,11 @@
 //!
 //! Each put attempt carries a unique `grovefs-commit-id`, so when the SDK resends a
 //! put that already committed and gets a 412, we recognise our own write instead of
-//! reporting a false conflict or committing twice.
+//! reporting a false conflict or committing twice — but only while the object
+//! still carries our id. If another writer commits in between, a write whose
+//! response was lost may still be reported as a conflict, `Contended` or an S3
+//! error, or (for [`Expect::Any`]) be committed twice; an S3 error from a commit
+//! is indeterminate — the write may have committed.
 
 use super::l3::{L3Error, L3Head, L3Store, PutCondition};
 use super::types::{now_ms, ObjectMeta};

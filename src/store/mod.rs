@@ -14,16 +14,20 @@
 //!
 //! ## Write modes
 //!
-//! - **Write-through** (default): L1 + L2 + L3 are written synchronously before
-//!   the response is sent. Strongest durability.
-//! - **Write-behind**: L1 + L2 are written immediately; the S3 write is
-//!   buffered and flushed asynchronously by the [`flush::FlushWorker`]. Lower
-//!   latency, but a crash before flush loses the S3 copy (L2 still has it).
+//! Every write commits to S3 first through [`commit::commit`], a conditional
+//! put that assigns the version; L1, L2, the metadata index and pub/sub are
+//! updated only after the commit succeeds.
+//!
+//! - **Write-through** (default): the commit above.
+//! - **Write-behind**: accepted, but currently synchronous — it commits exactly
+//!   like write-through. The [`flush::FlushWorker`] is still constructed (and
+//!   drained on shutdown), but nothing enqueues to it.
 //!
 //! ## Graceful degradation
 //!
 //! L2 (Redis) failures are **logged and skipped**, not propagated. Reads fall
-//! through to L3; writes lose the L2 cache entry but still reach S3. A
+//! through to L3; writes lose the L2 cache entry but still commit to S3, and
+//! versions are unaffected because they live in S3. A
 //! [`CircuitBreaker`](circuit_breaker::CircuitBreaker) prevents hammering a down Redis.
 //!
 //! ## Concurrency primitives (for non-Rust readers)
@@ -51,13 +55,14 @@ use crate::config::Config;
 use crate::observability;
 use bytes::Bytes;
 use cache_sync::CacheSync;
+use commit::{commit, Expect};
 use flush::{DlqAdmin, FlushEntry, FlushWorker};
 use l1::L1Cache;
 use l2::L2Cache;
 use l3::L3Store;
 use metadata_index::MetadataIndex;
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use types::{CacheEntry, Object, ObjectMeta, ReadOpts, WriteMode, WriteOpts};
 use write_tracker::{WriteFrequencyTracker, WriteProfile, WriteTrackerConfig};
@@ -326,7 +331,8 @@ impl Store {
         Ok(obj)
     }
 
-    /// Write content through all cache tiers.
+    /// Commit content to S3 (honouring `opts.if_version`), then update the
+    /// caches. Returns the committed version.
     #[tracing::instrument(skip(self, content, opts))]
     pub async fn write(
         &self,
@@ -343,6 +349,22 @@ impl Store {
             }
         }
 
+        // S3 is the commit point: the version is assigned, and the write made
+        // durable, by a conditional put. Nothing is cached until it succeeds.
+        if opts.write_mode == WriteMode::WriteBehind {
+            static WRITE_BEHIND_NOTICE: Once = Once::new();
+            WRITE_BEHIND_NOTICE.call_once(|| {
+                tracing::info!(
+                    "write-behind is currently synchronous: writes commit to S3 before responding"
+                );
+            });
+        }
+        let expect = match opts.if_version {
+            Some(v) => Expect::Version(v),
+            None => Expect::Any,
+        };
+        let meta = commit(&self.l3, path, &content, &opts.content_type, expect).await?;
+
         // Classify write frequency: Hot paths skip L1 insert + pubsub to
         // prevent noisy neighbors from evicting stable content and flooding
         // the invalidation channel. See docs/write-frequency-detection.md.
@@ -352,62 +374,14 @@ impl Store {
             WriteProfile::Hot => "hot",
         });
 
-        // Version handling: two paths based on whether optimistic concurrency
-        // is requested.
-        //
-        // Without if_version (common case): INCR the version key atomically.
-        //   Saves 1 Redis GET per write — INCR returns the new value directly.
-        //
-        // With if_version (rare): GET the current version, check for conflict,
-        //   then SET the new version in the L2 pipeline as before.
-        let (new_version, version_already_incremented) = match opts.if_version {
-            Some(expected) => {
-                let current_version = match self.l2.get_version(path).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(path, error = %e, "failed to get version from L2, defaulting to 0");
-                        0
-                    }
-                };
-                if current_version != expected {
-                    return Err(StoreError::VersionConflict {
-                        expected,
-                        actual: current_version,
-                    });
-                }
-                (current_version + 1, false)
-            }
-            None => {
-                let ttl = match write_profile {
-                    WriteProfile::Normal => self.config.default_ttl_seconds,
-                    WriteProfile::Hot => self.write_tracker.hot_ttl_seconds(),
-                };
-                let version = match self.l2.incr_version(path, ttl).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(path, error = %e, "failed to INCR version, defaulting to 1");
-                        1
-                    }
-                };
-                (version, true)
-            }
-        };
-        let meta = ObjectMeta {
-            path: path.to_string(),
-            content_type: opts.content_type.clone(),
-            version: new_version,
-            updated_at: types::now_ms(),
-            size: content.len() as u64,
-        };
-
         // Apply compression for compressible content types
         let should_compress =
             self.config.auto_compress_text && types::is_compressible(&opts.content_type);
 
         let entry = if should_compress {
-            CacheEntry::new_compressed(meta.clone(), content.clone())
+            CacheEntry::new_compressed(meta.clone(), content)
         } else {
-            CacheEntry::new(meta.clone(), content.clone())
+            CacheEntry::new(meta.clone(), content)
         };
 
         // L1 insert + pubsub + L2 TTL depend on write frequency profile.
@@ -434,13 +408,7 @@ impl Store {
                 .unwrap_or(self.config.default_ttl_seconds),
             WriteProfile::Hot => self.write_tracker.hot_ttl_seconds(),
         };
-        // When version was already incremented via INCR, only write the
-        // content entry — the version key is already set with correct TTL.
-        let l2_result = match version_already_incremented {
-            true => self.l2.set_content_only(path, &entry, ttl).await,
-            false => self.l2.set(path, &entry, ttl).await,
-        };
-        if let Err(e) = l2_result {
+        if let Err(e) = self.l2.set(path, &entry, ttl).await {
             tracing::warn!(path, error = %e, "L2 write failed");
         }
 
@@ -462,65 +430,12 @@ impl Store {
             }
         }
 
-        let write_mode_label = match opts.write_mode {
+        observability::record_write(match opts.write_mode {
             WriteMode::WriteThrough => "through",
             WriteMode::WriteBehind => "behind",
-        };
+        });
 
-        match opts.write_mode {
-            WriteMode::WriteThrough => {
-                self.l3
-                    .put(path, &content, &meta)
-                    .await
-                    .map_err(|e| StoreError::S3(e.to_string()))?;
-            }
-            WriteMode::WriteBehind => {
-                // Clone sender outside lock to avoid holding Mutex across .await
-                let sender = self.flush_sender.lock().await.clone();
-                if let Some(sender) = sender {
-                    let flush_entry = FlushEntry {
-                        path: path.to_string(),
-                        content,
-                        meta,
-                    };
-                    // Use try_send to avoid blocking the caller when the
-                    // channel is full. On overflow, fall back to a synchronous
-                    // S3 write — the caller pays the latency, but doesn't
-                    // block indefinitely waiting for channel capacity.
-                    match sender.try_send(flush_entry) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(flush_entry)) => {
-                            tracing::warn!(
-                                path,
-                                "flush channel full, falling back to write-through"
-                            );
-                            observability::record_flush_overflow();
-                            self.l3
-                                .put(path, &flush_entry.content, &flush_entry.meta)
-                                .await
-                                .map_err(|e| StoreError::S3(e.to_string()))?;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(flush_entry)) => {
-                            // Flush worker shut down — write directly to S3
-                            self.l3
-                                .put(path, &flush_entry.content, &flush_entry.meta)
-                                .await
-                                .map_err(|e| StoreError::S3(e.to_string()))?;
-                        }
-                    }
-                } else {
-                    // Flush worker is shut down — write directly to S3
-                    self.l3
-                        .put(path, &content, &meta)
-                        .await
-                        .map_err(|e| StoreError::S3(e.to_string()))?;
-                }
-            }
-        }
-
-        observability::record_write(write_mode_label);
-
-        Ok(new_version)
+        Ok(meta.version)
     }
 
     /// Delete content from all cache tiers (L1, L2, L3).

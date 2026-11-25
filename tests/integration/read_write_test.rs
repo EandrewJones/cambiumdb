@@ -324,3 +324,57 @@ async fn overwrite_updates_content_type() {
         "application/json"
     );
 }
+
+#[tokio::test]
+async fn concurrent_http_conditional_writes_one_winner() {
+    let svc = common::start_service().await;
+    let client = common::client();
+    let url = format!(
+        "{}/v1/objects/rw-cas/{}/file.txt",
+        svc.addr,
+        uuid::Uuid::new_v4()
+    );
+
+    let resp = client
+        .put(&url)
+        .header("content-type", "text/plain")
+        .body("v1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["version"], 1);
+
+    let handles: Vec<_> = (0..10)
+        .map(|i| {
+            let client = client.clone();
+            let url = url.clone();
+            tokio::spawn(async move {
+                let resp = client
+                    .put(&url)
+                    .header("content-type", "text/plain")
+                    .header("x-if-version", "1")
+                    .body(format!("writer {i}"))
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let body: serde_json::Value = resp.json().await.unwrap();
+                (status, body)
+            })
+        })
+        .collect();
+
+    let mut winners = Vec::new();
+    let mut conflicts = 0;
+    for handle in handles {
+        match handle.await.unwrap() {
+            (200, body) => winners.push(body),
+            (409, _) => conflicts += 1,
+            (status, body) => panic!("unexpected status {status}: {body}"),
+        }
+    }
+    assert_eq!(winners, vec![serde_json::json!({ "version": 2 })]);
+    assert_eq!(conflicts, 9);
+}

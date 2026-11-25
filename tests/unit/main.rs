@@ -1,6 +1,7 @@
 mod auth_test;
 mod config_test;
 mod flush_test;
+mod http_error_test;
 mod l1_test;
 mod l2_test;
 mod tls_test;

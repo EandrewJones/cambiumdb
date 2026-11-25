@@ -7,10 +7,10 @@ A path-addressed object store written in Rust. Clients read and write objects at
 ## Features
 
 - **Filesystem-like API:** read, write, delete, exists, list by prefix, batch read/write; identical over HTTP (axum, OpenAPI at `/api-docs/openapi.json`) and gRPC (tonic, server-streaming batch reads).
-- **Three tiers:** in-process LRU (moka) → Redis → S3. Reads fall through and backfill; writes go write-through or write-behind.
+- **Three tiers:** in-process LRU (moka) → Redis → S3. Reads fall through and backfill; writes commit to S3 before caching (write-behind is accepted but currently synchronous).
 - **Caller-controlled caching:** TTL, size limit, write mode and cache bypass are per-request parameters. GroveFS never interprets paths or content.
-- **Optimistic concurrency:** monotonic per-path versions and `if_version` conditional writes (with caveats, see [known limitations](ARCHITECTURE.md#known-limitations)).
-- **Operational safety:** Redis circuit breaker with S3 fallback, write-behind batching with a dead-letter queue, pub/sub L1 invalidation across instances, hot-path detection.
+- **Optimistic concurrency:** every write commits through an S3 conditional put, so `if_version` conditional writes are atomic and per-path versions are durable and monotonic (they live in S3, not Redis). See [known limitations](ARCHITECTURE.md#known-limitations) for the remaining caveats.
+- **Operational safety:** Redis circuit breaker with S3 fallback, pub/sub L1 invalidation across instances, hot-path detection.
 - **Bring your own bucket:** AWS S3, or any S3-compatible store (SeaweedFS, Garage, MinIO, R2, ...) via `GROVEFS_S3_ENDPOINT`.
 - **Observability:** `tracing` logs and Prometheus metrics at `/metrics`. Sentry is an optional cargo feature.
 

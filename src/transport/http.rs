@@ -820,6 +820,7 @@ impl IntoResponse for AppError {
                 format!("version conflict: expected {expected}, got {actual}"),
             ),
             StoreError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+            StoreError::Contended { .. } => (StatusCode::SERVICE_UNAVAILABLE, self.0.to_string()),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("internal error: {}", self.0),

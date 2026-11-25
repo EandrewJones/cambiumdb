@@ -63,8 +63,8 @@ impl L2Cache {
         format!("{KEY_PREFIX}{path}")
     }
 
-    /// Build the Redis key for a lightweight version counter: `"gfs:v:<path>"`.
-    /// Stored separately so `get_version()` avoids deserializing the full entry.
+    /// Build the Redis key for the cached entry's version: `"gfs:v:<path>"`.
+    /// A cache-side companion only; versions are assigned by the S3 commit.
     fn version_key(path: &str) -> String {
         format!("{KEY_PREFIX}v:{path}")
     }
@@ -101,9 +101,8 @@ impl L2Cache {
         }
     }
 
-    /// Write a cache entry to Redis with a TTL. Also writes a separate lightweight
-    /// version key so `get_version()` doesn't need to deserialize the full entry.
-    /// Both writes are pipelined for atomicity.
+    /// Write a cache entry to Redis with a TTL, plus its companion version key.
+    /// Both writes are pipelined atomically.
     pub async fn set(
         &self,
         path: &str,
@@ -160,97 +159,6 @@ impl L2Cache {
         }
 
         result
-    }
-
-    /// Write only the content entry to Redis (no version key update).
-    ///
-    /// Used when the version key was already updated via [`incr_version`],
-    /// avoiding a redundant SET on the version key.
-    pub async fn set_content_only(
-        &self,
-        path: &str,
-        entry: &CacheEntry,
-        ttl_seconds: u64,
-    ) -> Result<(), redis::RedisError> {
-        if !self.circuit_breaker.allow_request() {
-            tracing::debug!(path, "L2 circuit breaker open, skipping set_content_only");
-            return Ok(());
-        }
-
-        let bytes = entry.to_bytes();
-        let result: Result<(), redis::RedisError> = redis::cmd("SET")
-            .arg(Self::key(path))
-            .arg(bytes)
-            .arg("EX")
-            .arg(ttl_seconds)
-            .query_async(&mut self.conn.clone())
-            .await;
-
-        match &result {
-            Ok(()) => self.circuit_breaker.record_success(),
-            Err(_) => self.circuit_breaker.record_failure(),
-        }
-
-        result
-    }
-
-    /// Atomically increment the version counter for a path and return the
-    /// new value. Uses `INCR` + `EXPIRE` in a pipeline.
-    ///
-    /// Redis `INCR` on a non-existent key returns 1 (treats missing as 0),
-    /// matching the existing behavior where `get_version` returns 0 and we
-    /// compute `0 + 1 = 1`.
-    pub async fn incr_version(
-        &self,
-        path: &str,
-        ttl_seconds: u64,
-    ) -> Result<u64, redis::RedisError> {
-        if !self.circuit_breaker.allow_request() {
-            return Ok(1);
-        }
-
-        let key = Self::version_key(path);
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .incr(&key, 1u64)
-            .expire(&key, ttl_seconds as i64)
-            .ignore();
-
-        let result: Result<(u64,), redis::RedisError> =
-            pipe.query_async(&mut self.conn.clone()).await;
-
-        match result {
-            Ok((version,)) => {
-                self.circuit_breaker.record_success();
-                Ok(version)
-            }
-            Err(e) => {
-                self.circuit_breaker.record_failure();
-                Err(e)
-            }
-        }
-    }
-
-    /// Get the current version for a path from the lightweight version key.
-    /// Returns 0 if not found.
-    pub async fn get_version(&self, path: &str) -> Result<u64, redis::RedisError> {
-        if !self.circuit_breaker.allow_request() {
-            return Ok(0);
-        }
-
-        let result: Result<Option<u64>, redis::RedisError> =
-            self.conn.clone().get(Self::version_key(path)).await;
-
-        match result {
-            Ok(v) => {
-                self.circuit_breaker.record_success();
-                Ok(v.unwrap_or(0))
-            }
-            Err(e) => {
-                self.circuit_breaker.record_failure();
-                Err(e)
-            }
-        }
     }
 
     /// Ping Redis to check connectivity.

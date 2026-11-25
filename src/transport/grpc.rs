@@ -499,6 +499,7 @@ fn store_err_to_status(err: StoreError) -> Status {
             "version conflict: expected {expected}, got {actual}"
         )),
         StoreError::Forbidden(msg) => Status::permission_denied(msg),
+        StoreError::Contended { .. } => Status::unavailable(err.to_string()),
         _ => Status::internal(err.to_string()),
     }
 }
