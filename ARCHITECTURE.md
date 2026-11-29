@@ -73,7 +73,7 @@ If Redis fails repeatedly, the circuit breaker opens: reads go straight to S3, a
 
 Every body GroveFS writes to S3 is framed (`store/frame.rs`): the 4-byte magic `GFS\x01`, then a 16-byte nonce (a fresh UUIDv4 per put), then the content, with the S3 metadata marker `grovefs-format: 1`. The frame exists because the commit fences on `If-Match`, which compares ETags, and an ETag is a hash of the body: without the nonce, two writes of identical content would have identical ETags, so several same-content compare-and-set writers holding one ETag could all succeed (a same-content double commit), and an `X -> Y -> X` history would make the first `X`'s ETag current again (content ABA). With the nonce, every write has a unique ETag. The frame is invisible to callers: reads return the content without it, and every reported size is the content size.
 
-An object without the `grovefs-format` marker is unframed and is read as-is, even if its body happens to start with the magic; there is no migration step, and it becomes framed on its next write. An object marked framed whose body is not a valid frame is an error (`CorruptFrame`), never truncated content. ListObjectsV2 returns no metadata, so listings that fall back to S3 report every size as framed: an unframed legacy object shows 20 bytes short there until it is rewritten.
+An object without the `grovefs-format` marker is unframed and is read as-is, even if its body happens to start with the magic; there is no migration step, and it becomes framed on its next write. An object marked framed whose body is not a valid frame is an error (`CorruptFrame`), never truncated content, and so is any `grovefs-format` value other than `1`: a format this build does not know fails closed on reads, heads and existence checks. ListObjectsV2 returns no metadata, so listings that fall back to S3 report every size as framed: an unframed legacy object shows 20 bytes short there until it is rewritten.
 
 The bucket is GroveFS-private: other tools must read and write through the GroveFS API, since raw objects carry the frame.
 
@@ -90,7 +90,7 @@ These are real gaps in the current design, not just missing features.
 3. **Redis is required.** There is no single-node mode without Redis.
 4. **Delete resets a path's version (ABA).** Deleting a path removes its S3 object, so the next write starts again at version 1, and a conditional write based on a version read before the delete can succeed against the recreated object.
 5. **Lost S3 responses are ambiguous.** A write whose S3 response is lost may be reported as a conflict, a `Contended`/S3 error, or (for unconditional writes) committed twice if another writer commits in between; S3 errors from a write are indeterminate — the write may have committed.
-6. **Contended writes are slow on SeaweedFS.** On SeaweedFS 4.55, losing conditional writes under contention take about 1–5 s to fail, so heavily contended paths see high write latency.
+6. **Contended writes between instances are slow on SeaweedFS.** Within one process, same-path writers queue on the per-path lock instead of racing. Between instances they still race at S3, and on SeaweedFS 4.55 a losing conditional write takes about 1–5 s to fail, so paths contended across instances see high write latency.
 
 ## Observability
 

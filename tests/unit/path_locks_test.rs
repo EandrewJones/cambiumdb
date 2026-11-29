@@ -64,3 +64,26 @@ async fn cancelled_waiter_does_not_leak() {
     assert!(locks.is_empty());
     assert_eq!(locks.len(), 0);
 }
+
+/// The holder releases (waking the waiter) and the waiter is then cancelled
+/// before it runs again: its in-flight acquire must still clean up the entry.
+/// The default current-thread runtime does not poll the waiter between the
+/// `drop` and the `abort`, as no `.await` separates them.
+#[tokio::test]
+async fn release_then_abort_unpolled_waiter_does_not_leak() {
+    let locks = Arc::new(PathLocks::default());
+    let guard = locks.lock("a").await;
+
+    let l = locks.clone();
+    let waiter = tokio::spawn(async move {
+        let _g = l.lock("a").await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "waiter is parked on the lock");
+
+    drop(guard);
+    waiter.abort();
+    let _ = waiter.await;
+
+    assert!(locks.is_empty());
+}

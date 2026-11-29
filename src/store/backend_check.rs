@@ -105,10 +105,11 @@ async fn put(l3: &L3Store, key: &str, cond: PutCondition, version: u64) -> Resul
         size: 0,
     };
     let commit_id = uuid::Uuid::new_v4().to_string();
-    // A body unique to this put: the ETag is the body's MD5, so identical bodies
-    // would leave the ETag unchanged and every If-Match racer would rightly win.
-    // Non-empty also matters: LocalStack 3.0 answers an empty conditional put
-    // with a 500, which would be reported as an S3 error, not an unsafe backend.
+    // `L3Store` frames every body with a fresh nonce, so each probe put already
+    // has a unique, non-empty stored body (and so a unique ETag) whatever we
+    // pass here. Using the commit id keeps the content distinct as well.
+    // (Non-empty matters on LocalStack 3.0, which answers an empty conditional
+    // put with a 500.)
     let body = Bytes::from(commit_id.clone());
     l3.put_conditional(key, &body, &meta, cond, &commit_id)
         .await

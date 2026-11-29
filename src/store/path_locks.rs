@@ -51,6 +51,10 @@ impl PathLocks {
             guard: None,
             mutex: Some(mutex.clone()),
         };
+        // If this future is cancelled while waiting, the in-flight
+        // `lock_owned` future (which holds its own Arc clone) is dropped
+        // before the local `pending`. `PathGuard::drop` then sees the exact
+        // strong count and removes the entry. Cleanup relies on that order.
         pending.guard = Some(mutex.lock_owned().await);
         pending
     }
