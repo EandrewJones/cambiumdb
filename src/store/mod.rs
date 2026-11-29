@@ -419,6 +419,27 @@ impl Store {
             commit(&self.l3, path, &content, &opts.content_type, expect).await?
         };
 
+        self.cache_committed(path, &meta, content, opts).await;
+
+        observability::record_write(match opts.write_mode {
+            WriteMode::WriteThrough => "through",
+            WriteMode::WriteBehind => "behind",
+        });
+
+        Ok(meta.version)
+    }
+
+    /// Update L1, L2, the metadata index and pub/sub after `meta` was
+    /// committed to S3. Part of [`write`](Self::write); public only so tests
+    /// can replay a late post-commit update.
+    #[doc(hidden)]
+    pub async fn cache_committed(
+        &self,
+        path: &str,
+        meta: &ObjectMeta,
+        content: Bytes,
+        opts: &WriteOpts,
+    ) {
         // Classify write frequency: Hot paths skip L1 insert + pubsub to
         // prevent noisy neighbors from evicting stable content and flooding
         // the invalidation channel. See docs/write-frequency-detection.md.
@@ -438,12 +459,21 @@ impl Store {
             CacheEntry::new(meta.clone(), content)
         };
 
-        // A tier that refuses this write because it holds a *newer* version is
-        // stale: S3 just committed `meta.version`, and versions restart at 1
-        // after a delete, so a higher cached version is deleted content (left by
-        // a delete that could not clear the cache, or a read that backfilled
-        // after it). Evict it rather than serve it until its TTL. Reads and
-        // warms keep the plain refusal: they may be the stale party.
+        // A tier that refuses this write because it holds a *newer* version
+        // may be right (a later commit cached first) or stale (deleted
+        // content: versions restart at 1 after a delete). `evict_and_recache`
+        // asks S3, and evicts only if S3 still holds `meta.version`. The HEAD
+        // is shared by the tiers and only issued on a refusal. Reads and warms
+        // keep the plain refusal: they may be the stale party.
+        let s3_version = tokio::sync::OnceCell::new();
+        let head_s3 = || async {
+            s3_version
+                .get_or_try_init(|| async {
+                    self.l3.head(path).await.map(|h| h.map(|h| h.meta.version))
+                })
+                .await
+                .copied()
+        };
         //
         // L1 insert + pubsub + L2 TTL depend on write frequency profile.
         // Hot paths skip L1 and pubsub to prevent noisy neighbors from
@@ -457,10 +487,8 @@ impl Store {
                     || async {
                         Ok::<_, std::convert::Infallible>(self.l1_insert(path, entry.clone()).await)
                     },
-                    || async {
-                        self.l1.invalidate(path).await;
-                        Ok(())
-                    },
+                    head_s3,
+                    |cached| async move { Ok(self.l1.invalidate_if_version(path, cached).await) },
                 )
                 .await;
             }
@@ -484,7 +512,8 @@ impl Store {
             path,
             meta.version,
             || self.l2_set(path, &entry, ttl),
-            || self.l2.delete(path),
+            head_s3,
+            |cached| self.l2.delete_if_version(path, cached),
         )
         .await;
 
@@ -494,8 +523,9 @@ impl Store {
                 "metadata index",
                 path,
                 meta.version,
-                || self.index_set(path, &meta, ttl),
-                || self.metadata_index.index_delete(path),
+                || self.index_set(path, meta, ttl),
+                head_s3,
+                |cached| self.metadata_index.index_delete_if_version(path, cached),
             )
             .await;
         }
@@ -510,13 +540,6 @@ impl Store {
                 observability::record_write_freq_pubsub_skip();
             }
         }
-
-        observability::record_write(match opts.write_mode {
-            WriteMode::WriteThrough => "through",
-            WriteMode::WriteBehind => "behind",
-        });
-
-        Ok(meta.version)
     }
 
     /// Delete content from all cache tiers (L1, L2, L3).
@@ -834,26 +857,66 @@ impl Store {
     }
 }
 
-/// Apply a post-commit cache write to one tier. If the tier refuses it because
-/// it holds a newer version, that entry is stale (deleted content), so evict
-/// it and write once more. A second refusal means a concurrent stale writer:
-/// log, evict again and leave the tier empty. Never loops.
-async fn evict_and_recache<E, SF, EF>(
+/// Apply a post-commit cache write of `version` to one tier.
+///
+/// If the tier refuses it with [`CacheWrite::NewerCached`], the newer entry is
+/// either legitimate (a later commit, or a backfill of one, cached first: the
+/// updates arrived out of order) or stale (deleted content, since S3 restarts
+/// at version 1 after a delete). `s3_version` (a HEAD) tells them apart:
+///
+/// - S3 no longer holds `version` (a later commit, or a delete), or the HEAD
+///   fails: leave the tier alone. Whoever moved S3 on updates the caches.
+/// - S3 still holds `version`: the cached entry is stale. Remove it with
+///   `evict_if_version(cached)`, a compare-and-delete that only removes the
+///   exact entry that refused us, then set once more. A second refusal means
+///   another entry landed in between; it is left in place. Never loops.
+///
+/// Public only so its branches can be tested with stub tiers.
+#[doc(hidden)]
+pub async fn evict_and_recache<E, HE, SF, HF, EF>(
     tier: &'static str,
     path: &str,
     version: u64,
     set: impl Fn() -> SF,
-    evict: impl Fn() -> EF,
+    s3_version: impl FnOnce() -> HF,
+    evict_if_version: impl FnOnce(u64) -> EF,
 ) where
     E: std::fmt::Display,
+    HE: std::fmt::Display,
     SF: std::future::Future<Output = Result<CacheWrite, E>>,
-    EF: std::future::Future<Output = Result<(), E>>,
+    HF: std::future::Future<Output = Result<Option<u64>, HE>>,
+    EF: std::future::Future<Output = Result<bool, E>>,
 {
-    match set().await {
-        Ok(CacheWrite::NewerCached) => {}
+    let cached = match set().await {
+        Ok(CacheWrite::NewerCached { cached }) => cached,
         Ok(_) => return,
         Err(e) => {
             tracing::warn!(path, tier, error = %e, "cache write failed");
+            return;
+        }
+    };
+    match s3_version().await {
+        Ok(Some(current)) if current == version => {}
+        Ok(current) => {
+            tracing::debug!(
+                path,
+                tier,
+                version,
+                cached,
+                s3_version = ?current,
+                "tier holds a newer entry and S3 has moved on; leaving it"
+            );
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(
+                path,
+                tier,
+                version,
+                cached,
+                error = %e,
+                "could not check S3 for a tier holding a newer entry; leaving it"
+            );
             return;
         }
     }
@@ -861,24 +924,21 @@ async fn evict_and_recache<E, SF, EF>(
         path,
         tier,
         version,
-        "evicting entry newer than the committed version"
+        cached,
+        "evicting stale entry newer than the committed version"
     );
-    if let Err(e) = evict().await {
+    if let Err(e) = evict_if_version(cached).await {
         tracing::warn!(path, tier, error = %e, "cache eviction failed");
         return;
     }
     match set().await {
-        Ok(CacheWrite::NewerCached) => {
-            tracing::warn!(
-                path,
-                tier,
-                version,
-                "tier refused the committed version again after eviction; leaving it empty"
-            );
-            if let Err(e) = evict().await {
-                tracing::warn!(path, tier, error = %e, "cache eviction failed");
-            }
-        }
+        Ok(CacheWrite::NewerCached { cached }) => tracing::warn!(
+            path,
+            tier,
+            version,
+            cached,
+            "tier refused the committed version again after eviction; leaving it"
+        ),
         Ok(_) => {}
         Err(e) => tracing::warn!(path, tier, error = %e, "cache re-cache failed"),
     }

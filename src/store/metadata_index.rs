@@ -26,9 +26,10 @@ const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Index an entry only if it is newer than the indexed version.
 ///
 /// `KEYS[1]` = prefix sorted set, `KEYS[2]` = metadata key; `ARGV` = path,
-/// `updated_at` score, metadata JSON, version, TTL seconds. Returns -1 (not
-/// stored) if the indexed version is newer, 0 (not stored) if it is the same,
-/// otherwise stores and returns 1. The version guard applies only while the
+/// `updated_at` score, metadata JSON, version, TTL seconds. Returns
+/// `{code, cached}`: code -1 (not stored) if the indexed version is newer, with
+/// `cached` that version as a decimal string; 0 (not stored) if it is the
+/// same; otherwise stores and returns 1. The version guard applies only while the
 /// path is still a member of the prefix set: that set can expire before the
 /// metadata key, and a store must then be allowed to re-list the path.
 /// Unparseable metadata is overwritten. The version is read from the stored
@@ -42,17 +43,42 @@ if current and redis.call('ZSCORE', KEYS[1], ARGV[1]) then
     if ok and type(meta) == 'table' and type(meta.version) == 'number' then
         local incoming = tonumber(ARGV[4])
         if meta.version > incoming then
-            return -1
+            return {-1, string.format('%.0f', meta.version)}
         end
         if meta.version == incoming then
-            return 0
+            return {0, ''}
         end
     end
 end
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
 redis.call('EXPIRE', KEYS[1], ARGV[5])
 redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[5])
-return 1
+return {1, ''}
+",
+    )
+});
+
+/// Remove a path from the index only if it still holds the given version.
+///
+/// `KEYS[1]` = prefix sorted set, `KEYS[2]` = metadata key; `ARGV` = path,
+/// version as a decimal string. If the stored metadata's version equals it,
+/// removes the path from the set and deletes the metadata key, returning 1;
+/// otherwise returns 0 and changes nothing.
+static INDEX_DELETE_IF_VERSION: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local current = redis.call('GET', KEYS[2])
+if not current then
+    return 0
+end
+local ok, meta = pcall(cjson.decode, current)
+if ok and type(meta) == 'table' and type(meta.version) == 'number'
+    and string.format('%.0f', meta.version) == ARGV[2] then
+    redis.call('ZREM', KEYS[1], ARGV[1])
+    redis.call('DEL', KEYS[2])
+    return 1
+end
+return 0
 ",
     )
 });
@@ -111,7 +137,7 @@ impl MetadataIndex {
         let prefix = Self::extract_prefix(path);
         let meta_json = serde_json::to_string(meta).unwrap_or_default();
 
-        let result: Result<i64, redis::RedisError> = INDEX_SET_IF_NEWER
+        let result: Result<(i64, String), redis::RedisError> = INDEX_SET_IF_NEWER
             .key(Self::index_key(prefix))
             .key(Self::meta_key(path))
             .arg(path)
@@ -160,6 +186,34 @@ impl MetadataIndex {
         }
 
         result
+    }
+
+    /// Remove a path from the index only if the index still holds `version`
+    /// for it (a compare-and-delete). Returns whether it removed the path;
+    /// `false` when the circuit breaker is open.
+    pub async fn index_delete_if_version(
+        &self,
+        path: &str,
+        version: u64,
+    ) -> Result<bool, redis::RedisError> {
+        if !self.circuit_breaker.allow_request() {
+            return Ok(false);
+        }
+
+        let result: Result<i64, redis::RedisError> = INDEX_DELETE_IF_VERSION
+            .key(Self::index_key(Self::extract_prefix(path)))
+            .key(Self::meta_key(path))
+            .arg(path)
+            .arg(version)
+            .invoke_async(&mut self.conn.clone())
+            .await;
+
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(),
+            Err(_) => self.circuit_breaker.record_failure(),
+        }
+
+        Ok(result? == 1)
     }
 
     /// List objects by prefix from the metadata index.

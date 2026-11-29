@@ -129,7 +129,9 @@ impl L1Cache {
         match result {
             CompResult::Inserted(_) | CompResult::ReplacedWith(_) => CacheWrite::Stored,
             CompResult::Unchanged(current) if current.value().meta.version > new_version => {
-                CacheWrite::NewerCached
+                CacheWrite::NewerCached {
+                    cached: current.value().meta.version,
+                }
             }
             _ => CacheWrite::SameVersion,
         }
@@ -140,6 +142,23 @@ impl L1Cache {
     /// is accepted at any version — including version 1 after a delete.
     pub async fn invalidate(&self, path: &str) {
         self.cache.invalidate(path).await;
+    }
+
+    /// Remove the entry only if it still holds `version` (a compare-and-delete
+    /// under moka's per-key lock). Returns whether it removed an entry.
+    pub async fn invalidate_if_version(&self, path: &str, version: u64) -> bool {
+        let result = self
+            .cache
+            .entry(path.to_string())
+            .and_compute_with(|existing| {
+                let op = match existing {
+                    Some(current) if current.value().meta.version == version => Op::Remove,
+                    _ => Op::Nop,
+                };
+                std::future::ready(op)
+            })
+            .await;
+        matches!(result, CompResult::Removed(_))
     }
 
     pub fn default_ttl_seconds(&self) -> u64 {

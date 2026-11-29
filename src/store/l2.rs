@@ -27,9 +27,10 @@ const CB_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Store an entry only if it is newer than the cached version.
 ///
 /// `KEYS[1]` = content key, `KEYS[2]` = version key; `ARGV` = entry bytes,
-/// version, TTL seconds. Returns -1 (not stored) if the cached version is
-/// newer, 0 (not stored) if it is the same and its content is still present;
-/// otherwise stores both keys and returns 1. Redis can evict the content key
+/// version, TTL seconds. Returns `{code, cached}`: code -1 (not stored) if the
+/// cached version is newer, with `cached` that version; 0 (not stored) if it
+/// is the same and its content is still present; otherwise stores both keys
+/// and returns 1. Redis can evict the content key
 /// on its own (e.g. `allkeys-lru`), so a surviving version key without content
 /// allows a re-cache at the same version, but never an older one. Versions are
 /// compared as decimal strings (longer is larger, then lexicographic) so the
@@ -41,15 +42,32 @@ local current = redis.call('GET', KEYS[2])
 local incoming = ARGV[2]
 if current then
     if #current > #incoming or (#current == #incoming and current > incoming) then
-        return -1
+        return {-1, current}
     end
     if current == incoming and redis.call('EXISTS', KEYS[1]) == 1 then
-        return 0
+        return {0, ''}
     end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
 redis.call('SET', KEYS[2], incoming, 'EX', ARGV[3])
-return 1
+return {1, ''}
+",
+    )
+});
+
+/// Delete an entry only if it still holds the given version.
+///
+/// `KEYS[1]` = content key, `KEYS[2]` = version key; `ARGV[1]` = version as a
+/// decimal string. Deletes both keys and returns 1 if the version key equals
+/// it, otherwise returns 0 and changes nothing.
+static DELETE_IF_VERSION: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return 1
+end
+return 0
 ",
     )
 });
@@ -149,7 +167,7 @@ impl L2Cache {
             return Ok(CacheWrite::Skipped);
         }
 
-        let result: Result<i64, redis::RedisError> = SET_IF_NEWER
+        let result: Result<(i64, String), redis::RedisError> = SET_IF_NEWER
             .key(Self::key(path))
             .key(Self::version_key(path))
             .arg(entry.to_bytes())
@@ -187,6 +205,34 @@ impl L2Cache {
         }
 
         result
+    }
+
+    /// Delete the entry and its version key only if Redis still holds
+    /// `version` for the path (a compare-and-delete). Returns whether it
+    /// deleted; `false` when the circuit breaker is open.
+    pub async fn delete_if_version(
+        &self,
+        path: &str,
+        version: u64,
+    ) -> Result<bool, redis::RedisError> {
+        if !self.circuit_breaker.allow_request() {
+            tracing::debug!(path, "L2 circuit breaker open, skipping delete_if_version");
+            return Ok(false);
+        }
+
+        let result: Result<i64, redis::RedisError> = DELETE_IF_VERSION
+            .key(Self::key(path))
+            .key(Self::version_key(path))
+            .arg(version)
+            .invoke_async(&mut self.conn.clone())
+            .await;
+
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(),
+            Err(_) => self.circuit_breaker.record_failure(),
+        }
+
+        Ok(result? == 1)
     }
 
     /// Ping Redis to check connectivity.

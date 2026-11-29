@@ -41,7 +41,7 @@ async fn l2_set_ignores_older_version() {
 
     assert_eq!(
         stored,
-        CacheWrite::NewerCached,
+        CacheWrite::NewerCached { cached: 2 },
         "an older version must not replace a newer one"
     );
     let got = l2.get(&path).await.unwrap().expect("entry cached");
@@ -118,7 +118,7 @@ async fn index_set_ignores_older_version() {
 
     assert_eq!(
         stored,
-        CacheWrite::NewerCached,
+        CacheWrite::NewerCached { cached: 2 },
         "an older version must not replace a newer one"
     );
     let listed = index.index_list(&prefix).await.unwrap().expect("indexed");
@@ -240,7 +240,7 @@ async fn l2_set_rejects_older_when_content_key_evicted() {
 
     assert_eq!(
         stored,
-        CacheWrite::NewerCached,
+        CacheWrite::NewerCached { cached: 2 },
         "an older version must not fill an evicted entry"
     );
     assert!(l2.get(&path).await.unwrap().is_none());
@@ -367,4 +367,184 @@ async fn write_evicts_cached_newer_version() {
 
     let cached = l2.get(&path).await.unwrap().expect("L2 holds the write");
     assert_eq!(cached.meta.version, 4);
+}
+
+async fn direct_store() -> grovefs::store::Store {
+    grovefs::store::Store::new_with_s3_client(
+        common::base_config().await,
+        common::shared_s3_client().await,
+    )
+    .await
+    .unwrap()
+}
+
+/// Out-of-order post-commit updates: writer A commits v1, writer B commits v2
+/// and caches it, then A's late cache update for v1 arrives. The newer entry is
+/// legitimate (S3 holds v2), so the tiers must keep it, not evict and re-cache v1.
+#[tokio::test]
+async fn write_does_not_clobber_legitimately_newer_cache() {
+    let store = direct_store().await;
+    let path = unique_path();
+    let prefix = path.split('/').next().unwrap().to_string() + "/";
+    let opts = grovefs::store::types::WriteOpts::default();
+
+    assert_eq!(
+        store
+            .write(&path, Bytes::from_static(b"v1"), &opts)
+            .await
+            .unwrap(),
+        1
+    );
+    let v1_meta = store.exists(&path).await.unwrap().expect("v1 exists");
+    assert_eq!(v1_meta.version, 1);
+    assert_eq!(
+        store
+            .write(&path, Bytes::from_static(b"v2"), &opts)
+            .await
+            .unwrap(),
+        2
+    );
+
+    // A's late post-commit update for v1, exactly as `Store::write` runs it.
+    store
+        .cache_committed(&path, &v1_meta, Bytes::from_static(b"v1"), &opts)
+        .await;
+
+    let l2 = common::l2_cache().await;
+    let cached = l2.get(&path).await.unwrap().expect("L2 holds an entry");
+    assert_eq!(cached.meta.version, 2, "L2 regressed to the late v1");
+    assert_eq!(cached.content.as_ref(), b"v2");
+
+    let index = MetadataIndex::new(common::redis_connection().await);
+    let listed = index.index_list(&prefix).await.unwrap().expect("indexed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].version, 2, "the index regressed to the late v1");
+
+    // L1 is checked first, so this read shows what L1 holds (or L2 if empty).
+    let got = store
+        .read(&path, &grovefs::store::types::ReadOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(got.meta.version, 2, "L1 regressed to the late v1");
+    assert_eq!(got.content.as_ref(), b"v2");
+}
+
+#[tokio::test]
+async fn l2_delete_if_version_deletes_only_matching_version() {
+    let l2 = common::l2_cache().await;
+    let path = unique_path();
+    l2.set(&path, &entry(&path, "v5", 5), TTL).await.unwrap();
+
+    assert!(!l2.delete_if_version(&path, 4).await.unwrap());
+    let kept = l2
+        .get(&path)
+        .await
+        .unwrap()
+        .expect("different version kept");
+    assert_eq!(kept.meta.version, 5);
+
+    assert!(l2.delete_if_version(&path, 5).await.unwrap());
+    assert!(l2.get(&path).await.unwrap().is_none());
+    // The version key went too: any version may be stored again.
+    assert_eq!(
+        l2.set(&path, &entry(&path, "v1", 1), TTL).await.unwrap(),
+        CacheWrite::Stored
+    );
+}
+
+#[tokio::test]
+async fn index_delete_if_version_deletes_only_matching_version() {
+    let index = MetadataIndex::new(common::redis_connection().await);
+    let path = unique_path();
+    let prefix = path.split('/').next().unwrap().to_string() + "/";
+    index
+        .index_set(&path, &meta(&path, 5, 2), TTL)
+        .await
+        .unwrap();
+
+    assert!(!index.index_delete_if_version(&path, 4).await.unwrap());
+    let listed = index.index_list(&prefix).await.unwrap().expect("kept");
+    assert_eq!(listed[0].version, 5);
+
+    assert!(index.index_delete_if_version(&path, 5).await.unwrap());
+    assert!(index.index_list(&prefix).await.unwrap().is_none());
+    assert_eq!(
+        index
+            .index_set(&path, &meta(&path, 1, 2), TTL)
+            .await
+            .unwrap(),
+        CacheWrite::Stored
+    );
+}
+
+#[tokio::test]
+async fn refusals_report_the_cached_version() {
+    let l2 = common::l2_cache().await;
+    let index = MetadataIndex::new(common::redis_connection().await);
+    let path = unique_path();
+    l2.set(&path, &entry(&path, "v7", 7), TTL).await.unwrap();
+    index
+        .index_set(&path, &meta(&path, 7, 2), TTL)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        l2.set(&path, &entry(&path, "v3", 3), TTL).await.unwrap(),
+        CacheWrite::NewerCached { cached: 7 }
+    );
+    assert_eq!(
+        index
+            .index_set(&path, &meta(&path, 3, 2), TTL)
+            .await
+            .unwrap(),
+        CacheWrite::NewerCached { cached: 7 }
+    );
+}
+
+/// Stale leftovers of a deleted v5 in every tier of one store, L1 included
+/// (planted through the post-commit seam). S3 is at v3, so the next write
+/// commits v4: each tier refuses it, the HEAD shows S3 holds v4, and each tier
+/// compare-and-deletes v5 and re-caches v4.
+#[tokio::test]
+async fn write_recaches_over_stale_newer_entry_in_every_tier() {
+    let store = direct_store().await;
+    let path = unique_path();
+    let prefix = path.split('/').next().unwrap().to_string() + "/";
+    let opts = grovefs::store::types::WriteOpts::default();
+
+    for version in 1..=3u64 {
+        let body = Bytes::from(format!("v{version}"));
+        assert_eq!(store.write(&path, body, &opts).await.unwrap(), version);
+    }
+    let stale_meta = ObjectMeta {
+        content_type: "application/octet-stream".to_string(),
+        ..meta(&path, 5, 7)
+    };
+    store
+        .cache_committed(&path, &stale_meta, Bytes::from_static(b"deleted"), &opts)
+        .await;
+    let read_opts = grovefs::store::types::ReadOpts::default();
+    assert_eq!(
+        store.read(&path, &read_opts).await.unwrap().meta.version,
+        5,
+        "stale v5 planted in L1"
+    );
+
+    assert_eq!(
+        store
+            .write(&path, Bytes::from_static(b"v4"), &opts)
+            .await
+            .unwrap(),
+        4
+    );
+
+    let got = store.read(&path, &read_opts).await.unwrap();
+    assert_eq!(got.meta.version, 4, "L1 still serves the stale v5");
+    assert_eq!(got.content.as_ref(), b"v4");
+    let l2 = common::l2_cache().await;
+    assert_eq!(l2.get(&path).await.unwrap().unwrap().meta.version, 4);
+    let index = MetadataIndex::new(common::redis_connection().await);
+    let listed = index.index_list(&prefix).await.unwrap().expect("indexed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].version, 4);
 }

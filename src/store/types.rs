@@ -99,27 +99,39 @@ pub enum CacheWrite {
     Stored,
     /// Not stored: the tier already holds this version.
     SameVersion,
-    /// Not stored: the tier holds a strictly newer version. After a commit this
-    /// means the tier is stale (S3 restarts at version 1 after a delete), so the
-    /// write path evicts the entry.
-    NewerCached,
+    /// Not stored: the tier holds the strictly newer version `cached`. That
+    /// entry may be legitimate (a later commit cached first, or a reader
+    /// backfilled it) or stale (deleted content: S3 restarts at version 1 after
+    /// a delete). The write path tells them apart by a HEAD on S3: only when S3
+    /// still holds the version just committed does it remove the entry, by a
+    /// compare-and-delete on `cached`, and re-cache once.
+    NewerCached { cached: u64 },
     /// Not attempted: the tier's circuit breaker is open.
     Skipped,
 }
 
 impl CacheWrite {
-    /// Map a version-guarded Lua script's reply: 1 stored, 0 same version,
-    /// -1 newer version cached.
-    pub(crate) fn from_script_reply(reply: i64) -> Result<Self, redis::RedisError> {
-        match reply {
-            1 => Ok(Self::Stored),
-            0 => Ok(Self::SameVersion),
-            -1 => Ok(Self::NewerCached),
-            other => Err(redis::RedisError::from((
+    /// Map a version-guarded Lua script's reply `{code, cached}`: code 1
+    /// stored, 0 same version, -1 newer version cached, where `cached` is the
+    /// tier's version as a decimal string (only read for -1).
+    pub(crate) fn from_script_reply(
+        (code, cached): (i64, String),
+    ) -> Result<Self, redis::RedisError> {
+        let unexpected = |detail: String| {
+            redis::RedisError::from((
                 redis::ErrorKind::TypeError,
                 "unexpected cache script reply",
-                other.to_string(),
-            ))),
+                detail,
+            ))
+        };
+        match code {
+            1 => Ok(Self::Stored),
+            0 => Ok(Self::SameVersion),
+            -1 => cached
+                .parse()
+                .map(|cached| Self::NewerCached { cached })
+                .map_err(|_| unexpected(format!("cached version {cached:?}"))),
+            other => Err(unexpected(other.to_string())),
         }
     }
 }

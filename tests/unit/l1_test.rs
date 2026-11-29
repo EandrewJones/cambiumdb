@@ -104,7 +104,7 @@ async fn l1_insert_ignores_older_version() {
 
     assert_eq!(
         stored,
-        CacheWrite::NewerCached,
+        CacheWrite::NewerCached { cached: 2 },
         "an older version must not replace a newer one"
     );
     let result = cache.get("test.txt").await.unwrap();
@@ -132,4 +132,20 @@ async fn l1_insert_after_invalidate_accepts_version_1() {
     let result = cache.get("test.txt").await.unwrap();
     assert_eq!(result.content.as_ref(), b"fresh");
     assert_eq!(result.meta.version, 1);
+}
+
+#[tokio::test]
+async fn invalidate_if_version_removes_only_matching_version() {
+    let cache = L1Cache::new(10, 60);
+    cache.insert("p", make_entry("p", b"v5", 5), 60).await;
+
+    assert!(!cache.invalidate_if_version("p", 4).await);
+    assert_eq!(cache.get("p").await.unwrap().meta.version, 5);
+
+    assert!(cache.invalidate_if_version("p", 5).await);
+    assert!(cache.get("p").await.is_none());
+    assert!(
+        !cache.invalidate_if_version("p", 5).await,
+        "absent: nothing removed"
+    );
 }
