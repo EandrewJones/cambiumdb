@@ -225,11 +225,11 @@ Kleppmann's BFT op-log work guarantees *convergence*, not *correctness*: a compr
    - conditional vs unconditional PUT p50 and p99 on SeaweedFS and AWS S3;
    - create-only contention between two owners during failover (the 412 storm);
    - cold start: checkpoint load + tail replay at 10k, 100k and 1M paths;
-   - group-commit latency at 10, 50 and 100 ms windows.
+   - group-commit latency at 10, 50 and 100 ms windows, on each backend profile (S3 Standard, S3 Express, SeaweedFS).
 
 ## 11. Open questions
 
-1. **Latency budget for agent writes:** is ~50–100 ms acceptable on S3 Standard, or do we target Express or on-prem NVMe-backed storage (5–20 ms)?
+1. ~~Latency budget: S3 Standard or Express/on-prem?~~ **Decided 2026-11-29: both.** The protocol is the same on any backend; only the PUT latency differs. Treat latency as a per-backend profile (S3 Standard ~50–100 ms, low-latency backends such as Express or on-prem SeaweedFS on NVMe ~5–20 ms), make the group-commit window configurable, and benchmark every profile in CI-style runs. Express is single-AZ, so durability on that profile needs an asynchronous copy to Standard.
 2. **Namespace granularity:** per tenant, per workspace, or per agent swarm? It bounds parallelism and blast radius. Cross-namespace atomicity would need a coordinator (Iceberg's multi-table commit); probably "never."
 3. **Owner failover:** is a lease on conditional writes plus a standby tailing the log enough, or do we need quorum fencing (Durable Objects)?
 4. **Retention vs compaction:** how long is the audit log kept, and does compaction archive or delete?
