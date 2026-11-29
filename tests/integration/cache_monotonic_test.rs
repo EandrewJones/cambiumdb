@@ -548,3 +548,86 @@ async fn write_recaches_over_stale_newer_entry_in_every_tier() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].version, 4);
 }
+
+/// Counts S3 `HeadObject` requests for one path.
+#[derive(Debug)]
+struct HeadCounter {
+    path: String,
+    heads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl aws_sdk_s3::config::Intercept for HeadCounter {
+    fn name(&self) -> &'static str {
+        "HeadCounter"
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
+        _rc: &aws_sdk_s3::config::RuntimeComponents,
+        _cfg: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        let request = context.request();
+        if request.method() == "HEAD" && request.uri().contains(self.path.as_str()) {
+            self.heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// Each refusing tier asks S3 itself, after its own refusal. A HEAD shared
+/// across tiers can be out of date by the time a later tier refuses: if a
+/// writer B commits v6 and caches it in L2 after A's first HEAD saw v5, A would
+/// reuse "S3 holds v5" and compare-and-delete the legitimate v6.
+///
+/// This test cannot move S3 between two tiers' refusals, so it does not replay
+/// that interleaving. It checks the property that prevents it: stale v7 sits in
+/// L1, L2 and the index, so all three refuse the late v5 update, and the
+/// number of HEADs must be one per refusing tier (3), not one shared (1).
+#[tokio::test]
+async fn each_refusing_tier_issues_its_own_head() {
+    let path = unique_path();
+    let heads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let base = common::shared_s3_client().await;
+    let counted = aws_sdk_s3::Client::from_conf(
+        base.config()
+            .to_builder()
+            .interceptor(HeadCounter {
+                path: path.clone(),
+                heads: heads.clone(),
+            })
+            .build(),
+    );
+    let store = grovefs::store::Store::new_with_s3_client(common::base_config().await, counted)
+        .await
+        .unwrap();
+    let opts = grovefs::store::types::WriteOpts::default();
+
+    for version in 1..=4u64 {
+        let body = Bytes::from(format!("v{version}"));
+        assert_eq!(store.write(&path, body, &opts).await.unwrap(), version);
+    }
+    // Stale v7 in every tier (a deleted object's leftovers).
+    let stale_meta = ObjectMeta {
+        content_type: "application/octet-stream".to_string(),
+        ..meta(&path, 7, 7)
+    };
+    store
+        .cache_committed(&path, &stale_meta, Bytes::from_static(b"deleted"), &opts)
+        .await;
+
+    // A's late post-commit update for the version S3 holds: every tier refuses.
+    let s3_meta = ObjectMeta {
+        content_type: "application/octet-stream".to_string(),
+        ..meta(&path, 4, 2)
+    };
+    heads.store(0, std::sync::atomic::Ordering::SeqCst);
+    store
+        .cache_committed(&path, &s3_meta, Bytes::from_static(b"v4"), &opts)
+        .await;
+    assert_eq!(
+        heads.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "one HEAD per refusing tier (L1, L2, index)"
+    );
+}

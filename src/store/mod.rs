@@ -462,18 +462,14 @@ impl Store {
         // A tier that refuses this write because it holds a *newer* version
         // may be right (a later commit cached first) or stale (deleted
         // content: versions restart at 1 after a delete). `evict_and_recache`
-        // asks S3, and evicts only if S3 still holds `meta.version`. The HEAD
-        // is shared by the tiers and only issued on a refusal. Reads and warms
-        // keep the plain refusal: they may be the stale party.
-        let s3_version = tokio::sync::OnceCell::new();
-        let head_s3 = || async {
-            s3_version
-                .get_or_try_init(|| async {
-                    self.l3.head(path).await.map(|h| h.map(|h| h.meta.version))
-                })
-                .await
-                .copied()
-        };
+        // asks S3, and evicts only if S3 still holds `meta.version`. Every
+        // refusing tier issues its own HEAD, after its own refusal: a HEAD
+        // shared across tiers could be out of date by the time a later tier
+        // refuses (a newer commit may have moved S3 and cached in between),
+        // and the stale answer would evict that legitimate entry. Tiers that
+        // do not refuse issue none. Reads and warms keep the plain refusal:
+        // they may be the stale party.
+        let head_s3 = || async { self.l3.head(path).await.map(|h| h.map(|h| h.meta.version)) };
         //
         // L1 insert + pubsub + L2 TTL depend on write frequency profile.
         // Hot paths skip L1 and pubsub to prevent noisy neighbors from
