@@ -122,7 +122,7 @@ In `grovefs-storage`: `trait Storage { async fn execute(&self, req: StorageReque
   - `updates: BTreeMap<Path, Update>`, where `Update = Put { content: Bytes, metadata: Metadata } | Delete`.
   - `reads: BTreeMap<Path, Seq>`, versions the client observed. Recorded for lineage, never validated.
 - **Metadata.** A small opaque string map (≤ 4 KiB). `content-type` is just a conventional key. The core does not interpret it.
-- **Requirement semantics.** *Proposed, pending the user's confirmation; see the questions at the end.*
+- **Requirement semantics** (confirmed by the user 2026-11-29):
   - **A path has one of three states:** never written (version 0), live (version = last Put's Seq), or deleted (a tombstone; version = the Delete's Seq).
   - `Absent` holds for never-written or deleted paths.
   - `Exists` holds only for live paths.
