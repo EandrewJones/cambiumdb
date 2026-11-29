@@ -49,10 +49,26 @@ SeaweedFS losers can take seconds, which makes K=8 x 200 keys serial very slow. 
 Keys written: `check/`, `m1/`, `seg/`, `m4/` under the bucket. The bench never deletes anything; use a scratch bucket
 (or `docker compose down -v`).
 
-## Future AWS run (do not run without deciding which account/bucket to use)
+## AWS run (S3 Standard and S3 Express One Zone)
 
-    $B --endpoint "" --region us-east-1 --bucket <scratch-bucket> --aws-profile <profile> --path-style false \
-       --out raw/aws-m1.json m1
+Results: `docs/design/measurements/2026-11-29-aws-us-west-2.md`. Scripts: `aws/build-al2023.sh` (build in an
+`amazonlinux:2023` container so the glibc matches the instance) and `aws/userdata.sh` (runs check, M1-M4 against both buckets
+from EC2 user-data, uploads results to the general bucket, then shuts down; bucket names are baked in for that run).
 
-and likewise for `m2`, `m3`, `m4`. For S3 Express One Zone use the directory bucket name and its region;
-for a latency-representative result run from an instance in the same AZ as the bucket.
+    $B --endpoint "" --region us-west-2 --bucket <bucket> --path-style false --out raw/aws-m1.json m1
+
+With `--endpoint ""` and no `--aws-profile` the harness uses the default AWS credential chain (instance role, env vars).
+Static `dev`/`dev` keys are used only when a custom endpoint is given; an earlier version used them against real AWS and got 403s.
+
+Directory-bucket (S3 Express One Zone) notes:
+
+- The bucket name is `<name>--<az-id>--x-s3` (for example `--usw2-az1--x-s3`); pass it as `--bucket` unchanged. Region must be the bucket's region.
+- Session auth (`CreateSession`) is handled by `aws-sdk-s3` 1.131 automatically; no harness changes were needed. The IAM role needs
+  `s3express:CreateSession` on the bucket ARN (`arn:aws:s3express:<region>:<acct>:bucket/<name>`) as well as the `s3:*` object actions.
+- Create with `aws s3api create-bucket --bucket <name> --region <r> --create-bucket-configuration 'Location={Type=AvailabilityZone,Name=<az-id>},Bucket={DataRedundancy=SingleAvailabilityZone,Type=Directory}'`.
+  Delete with `aws s3 rm s3://<name> --recursive` then `aws s3api delete-bucket`.
+- Directory buckets could not be tagged here: `s3api put-bucket-tagging` returns NotImplemented, and `s3control tag-resource` with the
+  `s3express` ARN returned InvalidURI. Identify them by name; teardown checks should use `s3api list-directory-buckets`, not a tag filter.
+- `ListObjectsV2` on a directory bucket is not lexicographic; M4 sorts the listed tail keys before replay.
+- `If-None-Match` and `If-Match` are both enforced on directory buckets (see `check`).
+- Latency is representative only from an instance in the same AZ as the bucket.

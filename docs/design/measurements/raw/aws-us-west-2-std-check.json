@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "aws_profile": null,
+    "bucket": "grovefs-bench-XXXXXXXX",
+    "endpoint": "aws-default",
+    "measurement": "check",
+    "region": "us-west-2",
+    "run_id": "std",
+    "unix_time": 1795988703
+  },
+  "result": {
+    "first_create": "Created(Some(\"\\\"e22dcd38ae0aa2138b09100b78a81a16\\\"\"))",
+    "if_match_right_must_succeed": "Created(Some(\"\\\"f66679c137bfba4329359745fce981dc\\\"\"))",
+    "if_match_wrong_must_fail": "Exists(412)",
+    "preconditions_enforced": true,
+    "second_create_must_fail": "Exists(412)"
+  }
+}

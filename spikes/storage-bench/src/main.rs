@@ -116,6 +116,8 @@ async fn make_client(c: &Conn) -> Client {
         );
     if let Some(p) = &c.aws_profile {
         loader = loader.profile_name(p);
+    } else if c.endpoint.is_empty() {
+        // Real AWS: use the default credential chain (instance role, env, ...).
     } else {
         loader = loader.credentials_provider(Credentials::new(
             &c.access_key,
@@ -703,6 +705,7 @@ async fn m4(c: &Conn, ps: Vec<usize>, tail: usize, seg_bytes: usize, conc: usize
                     None => break,
                 }
             }
+            keys.sort();
             let list_ms = ms(t.elapsed());
             assert_eq!(keys.len(), tail);
 

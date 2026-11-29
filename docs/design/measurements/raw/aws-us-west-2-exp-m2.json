@@ -1,0 +1,103 @@
+{
+  "meta": {
+    "aws_profile": null,
+    "bucket": "grovefs-bench-XXXXXXXX--usw2-az1--x-s3",
+    "endpoint": "aws-default",
+    "measurement": "m2_create_only_contention",
+    "region": "us-west-2",
+    "run_id": "exp",
+    "unix_time": 1795989272
+  },
+  "results": [
+    {
+      "failed_request_count": 0,
+      "failed_request_samples": [],
+      "k": 2,
+      "keys": 200,
+      "keys_with_zero_or_multiple_winners_or_mismatch": 0,
+      "lanes": 1,
+      "loser_latency": {
+        "count": 200,
+        "max_ms": 60.757679,
+        "mean_ms": 9.285529349999997,
+        "min_ms": 5.665139,
+        "p50_ms": 9.16255,
+        "p95_ms": 11.444618,
+        "p99_ms": 13.828979
+      },
+      "loser_status_codes": {
+        "412": 200
+      },
+      "violations": [],
+      "winner_latency": {
+        "count": 200,
+        "max_ms": 58.365649999999995,
+        "mean_ms": 7.613563084999999,
+        "min_ms": 6.421473,
+        "p50_ms": 7.354912,
+        "p95_ms": 8.084257,
+        "p99_ms": 8.8056
+      }
+    },
+    {
+      "failed_request_count": 0,
+      "failed_request_samples": [],
+      "k": 4,
+      "keys": 200,
+      "keys_with_zero_or_multiple_winners_or_mismatch": 0,
+      "lanes": 1,
+      "loser_latency": {
+        "count": 600,
+        "max_ms": 33.573214,
+        "mean_ms": 8.935364618333335,
+        "min_ms": 5.36764,
+        "p50_ms": 8.863736000000001,
+        "p95_ms": 11.212616,
+        "p99_ms": 13.479764999999999
+      },
+      "loser_status_codes": {
+        "412": 600
+      },
+      "violations": [],
+      "winner_latency": {
+        "count": 200,
+        "max_ms": 20.000667,
+        "mean_ms": 7.274082905,
+        "min_ms": 6.349305,
+        "p50_ms": 7.125135,
+        "p95_ms": 8.307687,
+        "p99_ms": 9.034359
+      }
+    },
+    {
+      "failed_request_count": 0,
+      "failed_request_samples": [],
+      "k": 8,
+      "keys": 200,
+      "keys_with_zero_or_multiple_winners_or_mismatch": 0,
+      "lanes": 1,
+      "loser_latency": {
+        "count": 1400,
+        "max_ms": 33.428906,
+        "mean_ms": 9.346658677857135,
+        "min_ms": 5.421673,
+        "p50_ms": 9.436126,
+        "p95_ms": 11.319634,
+        "p99_ms": 13.328631
+      },
+      "loser_status_codes": {
+        "412": 1400
+      },
+      "violations": [],
+      "winner_latency": {
+        "count": 200,
+        "max_ms": 21.640950999999998,
+        "mean_ms": 7.333045375000003,
+        "min_ms": 6.303507,
+        "p50_ms": 7.2103269999999995,
+        "p95_ms": 8.079924,
+        "p99_ms": 8.891035
+      }
+    }
+  ]
+}
