@@ -24,7 +24,7 @@ pub enum L3Error {
     #[error("S3 precondition failed")]
     PreconditionFailed,
     /// The object is marked framed (`grovefs-format: 1`) but its body is not a
-    /// valid frame.
+    /// valid frame, or its `grovefs-format` value is unknown.
     #[error("stored object {path} has a malformed GroveFS frame: {reason}")]
     CorruptFrame { path: String, reason: FrameError },
 }
@@ -85,18 +85,31 @@ fn parse_s3_metadata(
     (version, content_type, updated_at)
 }
 
-/// True when the object's metadata marks its body as framed (see [`frame`]).
-fn is_framed(metadata: &HashMap<String, String>) -> bool {
-    metadata.get(FORMAT_KEY).map(String::as_str) == Some(FORMAT_V1)
+/// Whether the object's body is framed (see [`frame`]): no marker means
+/// unframed, [`FORMAT_V1`] means framed, and any other value is an error — a
+/// format this build cannot decode must fail closed rather than be guessed at.
+fn is_framed(path: &str, metadata: &HashMap<String, String>) -> Result<bool, L3Error> {
+    match metadata.get(FORMAT_KEY).map(String::as_str) {
+        None => Ok(false),
+        Some(FORMAT_V1) => Ok(true),
+        Some(other) => Err(L3Error::CorruptFrame {
+            path: path.to_string(),
+            reason: FrameError::UnknownFormat(other.to_string()),
+        }),
+    }
 }
 
 /// Content size of an object stored as `stored_size` bytes.
-fn reported_size(metadata: &HashMap<String, String>, stored_size: u64) -> u64 {
-    if is_framed(metadata) {
+fn reported_size(
+    path: &str,
+    metadata: &HashMap<String, String>,
+    stored_size: u64,
+) -> Result<u64, L3Error> {
+    Ok(if is_framed(path, metadata)? {
         frame::content_size(stored_size)
     } else {
         stored_size
-    }
+    })
 }
 
 /// Custom metadata headers written with every object, including the
@@ -206,7 +219,8 @@ impl L3Store {
     /// `grovefs-updated-at`). These headers are the only reliable way to recover version
     /// and content-type since S3 doesn't track them natively.
     /// A framed body (`grovefs-format: 1`) is returned without its frame; an
-    /// unframed one is returned as-is. A malformed frame is [`L3Error::CorruptFrame`].
+    /// unframed one is returned as-is. A malformed frame or an unknown format is
+    /// [`L3Error::CorruptFrame`].
     pub async fn get(&self, path: &str) -> Result<Option<Object>, L3Error> {
         let result = self
             .client
@@ -223,7 +237,7 @@ impl L3Store {
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
 
-                let framed = is_framed(metadata);
+                let framed = is_framed(path, metadata)?;
                 let stored = output
                     .body
                     .collect()
@@ -342,7 +356,8 @@ impl L3Store {
                 let metadata = output.metadata().unwrap_or(&empty);
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
-                let size = reported_size(metadata, output.content_length().unwrap_or(0) as u64);
+                let size =
+                    reported_size(path, metadata, output.content_length().unwrap_or(0) as u64)?;
                 Ok(Some(L3Head {
                     meta: ObjectMeta {
                         path: path.to_string(),
@@ -405,7 +420,8 @@ impl L3Store {
                 let metadata = output.metadata().unwrap_or(&empty);
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
-                let size = reported_size(metadata, output.content_length().unwrap_or(0) as u64);
+                let size =
+                    reported_size(path, metadata, output.content_length().unwrap_or(0) as u64)?;
 
                 Ok(Some(ObjectMeta {
                     path: path.to_string(),

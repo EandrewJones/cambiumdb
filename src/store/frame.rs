@@ -28,6 +28,9 @@ pub enum FrameError {
     TooShort,
     #[error("bad frame magic")]
     BadMagic,
+    /// The object's [`FORMAT_KEY`] names a format this build does not know.
+    #[error("unknown storage format {0}")]
+    UnknownFormat(String),
 }
 
 /// Frame `content` with a fresh nonce. Each call gives different bytes.

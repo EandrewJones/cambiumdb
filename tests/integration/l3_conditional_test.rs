@@ -275,3 +275,39 @@ async fn malformed_frame_is_an_error() {
         "got {result:?}"
     );
 }
+
+/// A `grovefs-format` value this build does not know is an error on every read
+/// path: guessing (as-is or as a v1 frame) could serve or size the wrong bytes.
+#[tokio::test]
+async fn unknown_format_is_an_error() {
+    let l3 = store().await;
+    let path = unique_path();
+    common::shared_s3_client()
+        .await
+        .put_object()
+        .bucket(common::TEST_BUCKET)
+        .key(&path)
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"012345678901234567890123456789",
+        ))
+        .metadata("grovefs-format", "2")
+        .send()
+        .await
+        .unwrap();
+
+    let got = l3.get(&path).await;
+    assert!(
+        matches!(got, Err(L3Error::CorruptFrame { .. })),
+        "get: {got:?}"
+    );
+    let head = l3.head(&path).await;
+    assert!(
+        matches!(head, Err(L3Error::CorruptFrame { .. })),
+        "head: {head:?}"
+    );
+    let exists = l3.exists(&path).await;
+    assert!(
+        matches!(exists, Err(L3Error::CorruptFrame { .. })),
+        "exists: {exists:?}"
+    );
+}
