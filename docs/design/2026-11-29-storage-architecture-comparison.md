@@ -209,7 +209,42 @@ Honest answer: **nothing in A is research-novel, but three pieces are unusually 
 
 Kleppmann's BFT op-log work guarantees *convergence*, not *correctness*: a compromised node can emit valid but malicious ops. Turning "this node is compromised" into "these records, and everything derived from them, are rolled back" is the demo, and it is easiest to build on B.
 
-## 10. Recommendation
+## 10. Storage backend interface
+
+Users should choose their own cost, performance and hardware profile, so the engine must not know which backend it runs on. B makes this easy, because it needs very little from storage: immutable objects written once, plus one way to say "create this only if it doesn't exist." That is a deep module: a small interface over very different implementations.
+
+```rust
+/// Everything the engine needs from durable storage. Objects are immutable
+/// once written; there is no overwrite.
+trait Storage {
+    /// Create `key` only if absent. Err(AlreadyExists) if another writer got there first.
+    /// This is the fence (segments) and the dedup (blobs).
+    async fn put_if_absent(&self, key: &Key, bytes: Bytes) -> Result<(), PutError>;
+    async fn get(&self, key: &Key, range: Option<Range<u64>>) -> Result<Bytes, GetError>;
+    /// Keys under `prefix` in lexicographic order, starting after `after`.
+    async fn list(&self, prefix: &Key, after: Option<&Key>) -> Result<Page, ListError>;
+    async fn delete(&self, key: &Key) -> Result<(), DeleteError>; // GC only
+}
+```
+
+- **Backends:**
+  - `S3` (Standard, Express, SeaweedFS, any S3-compatible store);
+  - `LocalFs` (`O_CREAT|O_EXCL` + fsync; field nodes, single-box deploys);
+  - `Memory` (tests, and the simulator's fault-injecting backend).
+
+  GCS and Azure can come later via the same trait.
+- **Hidden behind it:** SDKs, auth, retries, ETags, the 20-byte frame (not needed for create-only writes), multipart, and how "already exists" is spelled (412 vs 409 vs `EEXIST`).
+- **Ambiguity stays inside the trait.** On a lost response, the S3 backend GETs the key and compares a writer token embedded in the object (the commit-id idea from A). The caller only ever sees "created" or "already exists."
+- **Not in the interface: latency.** Performance differences show up only as configuration (the group-commit window, cache sizes), never as branches in engine code.
+- **Capability check at startup.** The current `backend_check` probe generalizes to a conformance suite every backend must pass: create-only is atomic under concurrent writers, list is consistent after a write, and get-after-put works. The same suite runs in CI against each backend, which is how a user knows a new backend is safe.
+- **Leases.** The owner lease needs one conditional *overwrite* (`put_if_match`). Either add it as a second method, or avoid it: claim the next lease slot `lease/<ns>/<epoch>` with `put_if_absent`. The second keeps the interface at four methods.
+- **Prior art:** the `object_store` crate (arrow-rs, used by SlateDB and delta-rs) already offers this shape (`PutMode::Create`, local/memory/S3/GCS/Azure). Options: wrap it behind our trait, or implement the four methods directly on `aws-sdk-s3`. Wrapping is less code. Implementing directly keeps the frame and commit-id lessons and full control of retries. Either way the engine sees only our trait.
+- **What can't be hidden:**
+  - throughput ceilings per object or prefix (GCS ~1 write/s per object; S3 3,500 PUT/s per prefix), which affect key layout but not correctness;
+  - durability class (Express is single-AZ), which is a deploy choice the docs must surface;
+  - and backends that silently ignore preconditions, which the probe exists to reject.
+
+## 11. Recommendation
 
 1. **Adopt B as the target**, built bespoke and small:
    - one owner per namespace;
@@ -227,7 +262,7 @@ Kleppmann's BFT op-log work guarantees *convergence*, not *correctness*: a compr
    - cold start: checkpoint load + tail replay at 10k, 100k and 1M paths;
    - group-commit latency at 10, 50 and 100 ms windows, on each backend profile (S3 Standard, S3 Express, SeaweedFS).
 
-## 11. Open questions
+## 12. Open questions
 
 1. ~~Latency budget: S3 Standard or Express/on-prem?~~ **Decided 2026-11-29: both.** The protocol is the same on any backend; only the PUT latency differs. Treat latency as a per-backend profile (S3 Standard ~50–100 ms, low-latency backends such as Express or on-prem SeaweedFS on NVMe ~5–20 ms), make the group-commit window configurable, and benchmark every profile in CI-style runs. Express is single-AZ, so durability on that profile needs an asynchronous copy to Standard.
 2. **Namespace granularity:** per tenant, per workspace, or per agent swarm? It bounds parallelism and blast radius. Cross-namespace atomicity would need a coordinator (Iceberg's multi-table commit); probably "never."
