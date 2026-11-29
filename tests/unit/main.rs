@@ -7,6 +7,7 @@ mod l1_test;
 mod l2_test;
 mod l3_backend_id_test;
 mod l3_precondition_test;
+mod path_locks_test;
 mod tls_test;
 mod types_test;
 mod write_tracker_test;

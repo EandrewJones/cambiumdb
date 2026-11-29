@@ -50,6 +50,7 @@ pub mod l1;
 pub mod l2;
 pub mod l3;
 pub mod metadata_index;
+pub mod path_locks;
 pub mod types;
 pub mod write_tracker;
 
@@ -63,6 +64,7 @@ use l1::L1Cache;
 use l2::L2Cache;
 use l3::L3Store;
 use metadata_index::MetadataIndex;
+use path_locks::PathLocks;
 use serde::Serialize;
 use std::sync::{Arc, Once};
 use tokio::sync::{mpsc, Mutex, Semaphore};
@@ -121,6 +123,7 @@ pub struct Store {
     instance_id: String,
     _pubsub_handle: Option<tokio::task::JoinHandle<()>>,
     write_tracker: WriteFrequencyTracker,
+    path_locks: PathLocks,
 }
 
 impl Store {
@@ -236,6 +239,7 @@ impl Store {
             instance_id,
             _pubsub_handle: pubsub_handle,
             write_tracker,
+            path_locks: PathLocks::default(),
         })
     }
 
@@ -408,7 +412,12 @@ impl Store {
             Some(v) => Expect::Version(v),
             None => Expect::Any,
         };
-        let meta = commit(&self.l3, path, &content, &opts.content_type, expect).await?;
+        // Serialise same-path commits in this process so racers do not each
+        // pay for a rejected conditional put. Held across the commit only.
+        let meta = {
+            let _path_guard = self.path_locks.lock(path).await;
+            commit(&self.l3, path, &content, &opts.content_type, expect).await?
+        };
 
         // Classify write frequency: Hot paths skip L1 insert + pubsub to
         // prevent noisy neighbors from evicting stable content and flooding

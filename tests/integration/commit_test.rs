@@ -271,3 +271,62 @@ async fn precondition_failure_on_own_commit_resolves_as_committed() {
         PutOutcome::Lost { actual: 0 }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_one_instance_all_commit() {
+    let service = common::start_service().await;
+    let client = common::client();
+    let path = unique_path();
+
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let client = client.clone();
+        let url = format!("{}/v1/objects/{path}", service.addr);
+        tasks.push(tokio::spawn(async move {
+            let resp = client
+                .put(url)
+                .header("content-type", "text/plain")
+                .body(format!("body-{i}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let json: serde_json::Value = resp.json().await.unwrap();
+            json["version"].as_u64().expect("version")
+        }));
+    }
+    let mut versions = HashSet::new();
+    for t in tasks {
+        versions.insert(t.await.unwrap());
+    }
+    assert_eq!(versions, (1..=16).collect::<HashSet<u64>>());
+}
+
+#[tokio::test]
+async fn failed_conditional_write_releases_lock() {
+    let service = common::start_service().await;
+    let client = common::client();
+    let url = format!("{}/v1/objects/{}", service.addr, unique_path());
+
+    let resp = client.put(&url).body("one").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = client
+        .put(&url)
+        .header("X-If-Version", "7")
+        .body("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 409);
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.put(&url).body("two").send(),
+    )
+    .await
+    .expect("lock was released after the conflict")
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(json["version"].as_u64(), Some(2));
+}
