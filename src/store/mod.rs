@@ -457,6 +457,16 @@ impl Store {
                         "evicting L1 entry newer than the committed version"
                     );
                     self.l1.invalidate(path).await;
+                    // Re-cache once. A second refusal means a concurrent stale
+                    // writer; leave the tier empty rather than loop.
+                    if self.l1_insert(path, entry.clone()).await == CacheWrite::NewerCached {
+                        tracing::warn!(
+                            path,
+                            version = meta.version,
+                            "L1 refused the committed version again after eviction; leaving it empty"
+                        );
+                        self.l1.invalidate(path).await;
+                    }
                 }
             }
             WriteProfile::Normal => {
@@ -481,8 +491,24 @@ impl Store {
                     version = meta.version,
                     "evicting L2 entry newer than the committed version"
                 );
-                if let Err(e) = self.l2.delete(path).await {
-                    tracing::warn!(path, error = %e, "L2 eviction failed");
+                match self.l2.delete(path).await {
+                    Err(e) => tracing::warn!(path, error = %e, "L2 eviction failed"),
+                    // Re-cache once; a second refusal means a concurrent stale
+                    // writer, so leave the tier empty rather than loop.
+                    Ok(_) => match self.l2_set(path, &entry, ttl).await {
+                        Ok(CacheWrite::NewerCached) => {
+                            tracing::warn!(
+                                path,
+                                version = meta.version,
+                                "L2 refused the committed version again after eviction; leaving it empty"
+                            );
+                            if let Err(e) = self.l2.delete(path).await {
+                                tracing::warn!(path, error = %e, "L2 eviction failed");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(path, error = %e, "L2 re-cache failed"),
+                    },
                 }
             }
             Ok(_) => {}
@@ -498,8 +524,28 @@ impl Store {
                         version = meta.version,
                         "evicting index entry newer than the committed version"
                     );
-                    if let Err(e) = self.metadata_index.index_delete(path).await {
-                        tracing::warn!(path, error = %e, "metadata index eviction failed");
+                    match self.metadata_index.index_delete(path).await {
+                        Err(e) => {
+                            tracing::warn!(path, error = %e, "metadata index eviction failed")
+                        }
+                        // Re-cache once; a second refusal means a concurrent
+                        // stale writer, so leave the index empty.
+                        Ok(_) => match self.index_set(path, &meta, ttl).await {
+                            Ok(CacheWrite::NewerCached) => {
+                                tracing::warn!(
+                                    path,
+                                    version = meta.version,
+                                    "index refused the committed version again after eviction; leaving it empty"
+                                );
+                                if let Err(e) = self.metadata_index.index_delete(path).await {
+                                    tracing::warn!(path, error = %e, "metadata index eviction failed");
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(path, error = %e, "metadata index re-cache failed")
+                            }
+                        },
                     }
                 }
                 Ok(_) => {}

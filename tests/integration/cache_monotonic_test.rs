@@ -357,4 +357,14 @@ async fn write_evicts_cached_newer_version() {
         !versions.contains(&5),
         "the index still lists the deleted v5: {versions:?}"
     );
+    let listed = body["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["path"] == path.as_str())
+        .unwrap_or_else(|| panic!("the committed object is missing from the listing"));
+    assert_eq!(listed["version"], 4);
+
+    let cached = l2.get(&path).await.unwrap().expect("L2 holds the write");
+    assert_eq!(cached.meta.version, 4);
 }
