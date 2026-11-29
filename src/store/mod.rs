@@ -450,24 +450,19 @@ impl Store {
         // evicting stable content and flooding the invalidation channel.
         match write_profile {
             WriteProfile::Normal if self.l1_admits(&entry) => {
-                if self.l1_insert(path, entry.clone()).await == CacheWrite::NewerCached {
-                    tracing::info!(
-                        path,
-                        version = meta.version,
-                        "evicting L1 entry newer than the committed version"
-                    );
-                    self.l1.invalidate(path).await;
-                    // Re-cache once. A second refusal means a concurrent stale
-                    // writer; leave the tier empty rather than loop.
-                    if self.l1_insert(path, entry.clone()).await == CacheWrite::NewerCached {
-                        tracing::warn!(
-                            path,
-                            version = meta.version,
-                            "L1 refused the committed version again after eviction; leaving it empty"
-                        );
+                evict_and_recache(
+                    "L1",
+                    path,
+                    meta.version,
+                    || async {
+                        Ok::<_, std::convert::Infallible>(self.l1_insert(path, entry.clone()).await)
+                    },
+                    || async {
                         self.l1.invalidate(path).await;
-                    }
-                }
+                        Ok(())
+                    },
+                )
+                .await;
             }
             WriteProfile::Normal => {
                 // Entry too large for L1 — skip to avoid evicting smaller stable entries
@@ -484,73 +479,25 @@ impl Store {
                 .unwrap_or(self.config.default_ttl_seconds),
             WriteProfile::Hot => self.write_tracker.hot_ttl_seconds(),
         };
-        match self.l2_set(path, &entry, ttl).await {
-            Ok(CacheWrite::NewerCached) => {
-                tracing::info!(
-                    path,
-                    version = meta.version,
-                    "evicting L2 entry newer than the committed version"
-                );
-                match self.l2.delete(path).await {
-                    Err(e) => tracing::warn!(path, error = %e, "L2 eviction failed"),
-                    // Re-cache once; a second refusal means a concurrent stale
-                    // writer, so leave the tier empty rather than loop.
-                    Ok(_) => match self.l2_set(path, &entry, ttl).await {
-                        Ok(CacheWrite::NewerCached) => {
-                            tracing::warn!(
-                                path,
-                                version = meta.version,
-                                "L2 refused the committed version again after eviction; leaving it empty"
-                            );
-                            if let Err(e) = self.l2.delete(path).await {
-                                tracing::warn!(path, error = %e, "L2 eviction failed");
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!(path, error = %e, "L2 re-cache failed"),
-                    },
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(path, error = %e, "L2 write failed"),
-        }
+        evict_and_recache(
+            "L2",
+            path,
+            meta.version,
+            || self.l2_set(path, &entry, ttl),
+            || self.l2.delete(path),
+        )
+        .await;
 
         // Update metadata index
         if self.config.metadata_index_enabled {
-            match self.index_set(path, &meta, ttl).await {
-                Ok(CacheWrite::NewerCached) => {
-                    tracing::info!(
-                        path,
-                        version = meta.version,
-                        "evicting index entry newer than the committed version"
-                    );
-                    match self.metadata_index.index_delete(path).await {
-                        Err(e) => {
-                            tracing::warn!(path, error = %e, "metadata index eviction failed")
-                        }
-                        // Re-cache once; a second refusal means a concurrent
-                        // stale writer, so leave the index empty.
-                        Ok(_) => match self.index_set(path, &meta, ttl).await {
-                            Ok(CacheWrite::NewerCached) => {
-                                tracing::warn!(
-                                    path,
-                                    version = meta.version,
-                                    "index refused the committed version again after eviction; leaving it empty"
-                                );
-                                if let Err(e) = self.metadata_index.index_delete(path).await {
-                                    tracing::warn!(path, error = %e, "metadata index eviction failed");
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(path, error = %e, "metadata index re-cache failed")
-                            }
-                        },
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(path, error = %e, "metadata index update failed"),
-            }
+            evict_and_recache(
+                "metadata index",
+                path,
+                meta.version,
+                || self.index_set(path, &meta, ttl),
+                || self.metadata_index.index_delete(path),
+            )
+            .await;
         }
 
         match write_profile {
@@ -884,5 +831,55 @@ impl Store {
         if let Some(handle) = self.flush_handle.lock().await.take() {
             let _ = handle.await;
         }
+    }
+}
+
+/// Apply a post-commit cache write to one tier. If the tier refuses it because
+/// it holds a newer version, that entry is stale (deleted content), so evict
+/// it and write once more. A second refusal means a concurrent stale writer:
+/// log, evict again and leave the tier empty. Never loops.
+async fn evict_and_recache<E, SF, EF>(
+    tier: &'static str,
+    path: &str,
+    version: u64,
+    set: impl Fn() -> SF,
+    evict: impl Fn() -> EF,
+) where
+    E: std::fmt::Display,
+    SF: std::future::Future<Output = Result<CacheWrite, E>>,
+    EF: std::future::Future<Output = Result<(), E>>,
+{
+    match set().await {
+        Ok(CacheWrite::NewerCached) => {}
+        Ok(_) => return,
+        Err(e) => {
+            tracing::warn!(path, tier, error = %e, "cache write failed");
+            return;
+        }
+    }
+    tracing::info!(
+        path,
+        tier,
+        version,
+        "evicting entry newer than the committed version"
+    );
+    if let Err(e) = evict().await {
+        tracing::warn!(path, tier, error = %e, "cache eviction failed");
+        return;
+    }
+    match set().await {
+        Ok(CacheWrite::NewerCached) => {
+            tracing::warn!(
+                path,
+                tier,
+                version,
+                "tier refused the committed version again after eviction; leaving it empty"
+            );
+            if let Err(e) = evict().await {
+                tracing::warn!(path, tier, error = %e, "cache eviction failed");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(path, tier, error = %e, "cache re-cache failed"),
     }
 }
