@@ -133,6 +133,48 @@ async fn concurrent_conditional_commits_have_one_winner() {
     assert_eq!(losers, 9);
 }
 
+/// Same-content CAS: identical bodies used to share an ETag, so several writers
+/// expecting v1 could all pass `If-Match` and all "win" v2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_content_cas_has_one_winner() {
+    let l3 = store().await;
+    let path = unique_path();
+    let same_body = Bytes::from_static(b"same-body");
+    commit(&l3, &path, &same_body, "text/plain", Expect::Any)
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let l3 = Arc::clone(&l3);
+        let path = path.clone();
+        let same_body = same_body.clone();
+        handles.push(tokio::spawn(async move {
+            commit(&l3, &path, &same_body, "text/plain", Expect::Version(1)).await
+        }));
+    }
+
+    let mut winners = 0;
+    for handle in handles {
+        match handle.await.unwrap() {
+            Ok(meta) => {
+                assert_eq!(meta.version, 2);
+                winners += 1;
+            }
+            Err(StoreError::VersionConflict {
+                expected: 1,
+                actual: 2,
+            })
+            | Err(StoreError::Contended { .. }) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1, "exactly one same-content CAS may win");
+
+    let head = l3.head(&path).await.unwrap().expect("object exists");
+    assert_eq!(head.meta.version, 2);
+}
+
 #[tokio::test]
 async fn create_only_on_existing_path_conflicts() {
     let l3 = store().await;

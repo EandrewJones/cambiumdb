@@ -6,6 +6,7 @@
 //! On failure: S3 errors are propagated as `StoreError::S3` and surfaced to the
 //! caller. There is no fallback beyond L3.
 
+use super::frame::{self, FrameError, FORMAT_KEY, FORMAT_V1};
 use super::types::{Object, ObjectMeta};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
@@ -22,6 +23,10 @@ pub enum L3Error {
     /// no longer matches (`IfMatch`).
     #[error("S3 precondition failed")]
     PreconditionFailed,
+    /// The object is marked framed (`grovefs-format: 1`) but its body is not a
+    /// valid frame.
+    #[error("stored object {path} has a malformed GroveFS frame: {reason}")]
+    CorruptFrame { path: String, reason: FrameError },
 }
 
 /// Precondition for [`L3Store::put_conditional`].
@@ -80,9 +85,25 @@ fn parse_s3_metadata(
     (version, content_type, updated_at)
 }
 
-/// Custom metadata headers written with every object.
+/// True when the object's metadata marks its body as framed (see [`frame`]).
+fn is_framed(metadata: &HashMap<String, String>) -> bool {
+    metadata.get(FORMAT_KEY).map(String::as_str) == Some(FORMAT_V1)
+}
+
+/// Content size of an object stored as `stored_size` bytes.
+fn reported_size(metadata: &HashMap<String, String>, stored_size: u64) -> u64 {
+    if is_framed(metadata) {
+        frame::content_size(stored_size)
+    } else {
+        stored_size
+    }
+}
+
+/// Custom metadata headers written with every object, including the
+/// `grovefs-format` marker: every body this store writes is framed.
 fn build_put_metadata(meta: &ObjectMeta) -> HashMap<String, String> {
-    let mut metadata = HashMap::with_capacity(3);
+    let mut metadata = HashMap::with_capacity(4);
+    metadata.insert(FORMAT_KEY.to_string(), FORMAT_V1.to_string());
     metadata.insert("grovefs-version".to_string(), meta.version.to_string());
     metadata.insert(
         "grovefs-content-type".to_string(),
@@ -184,6 +205,8 @@ impl L3Store {
     /// Fetch an object and its custom metadata (`grovefs-version`, `grovefs-content-type`,
     /// `grovefs-updated-at`). These headers are the only reliable way to recover version
     /// and content-type since S3 doesn't track them natively.
+    /// A framed body (`grovefs-format: 1`) is returned without its frame; an
+    /// unframed one is returned as-is. A malformed frame is [`L3Error::CorruptFrame`].
     pub async fn get(&self, path: &str) -> Result<Option<Object>, L3Error> {
         let result = self
             .client
@@ -200,12 +223,21 @@ impl L3Store {
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
 
-                let body = output
+                let framed = is_framed(metadata);
+                let stored = output
                     .body
                     .collect()
                     .await
                     .map_err(|e| L3Error::ByteStream(e.to_string()))?
                     .into_bytes();
+                let body = if framed {
+                    frame::decode(stored).map_err(|reason| L3Error::CorruptFrame {
+                        path: path.to_string(),
+                        reason,
+                    })?
+                } else {
+                    stored
+                };
                 let size = body.len() as u64;
 
                 Ok(Some(Object {
@@ -233,6 +265,7 @@ impl L3Store {
 
     /// Store an object with custom metadata headers (`grovefs-version`, `grovefs-content-type`,
     /// `grovefs-updated-at`) so they can be recovered on subsequent reads.
+    /// The body is stored framed with a fresh nonce (see [`frame`]).
     pub async fn put(&self, path: &str, content: &Bytes, meta: &ObjectMeta) -> Result<(), L3Error> {
         let metadata = build_put_metadata(meta);
 
@@ -240,7 +273,7 @@ impl L3Store {
             .put_object()
             .bucket(&self.bucket)
             .key(path)
-            .body(ByteStream::from(content.clone()))
+            .body(ByteStream::from(frame::encode(content)))
             .content_type(&meta.content_type)
             .set_metadata(Some(metadata))
             .send()
@@ -250,7 +283,8 @@ impl L3Store {
         Ok(())
     }
 
-    /// Write an object only if `cond` holds, returning the new ETag. A lost race
+    /// Write an object only if `cond` holds, returning the new ETag (unique per
+    /// call, because the body is framed with a fresh nonce; see [`frame`]). A lost race
     /// surfaces as [`L3Error::PreconditionFailed`]. This is the commit point for writes.
     /// `commit_id` is stored as `grovefs-commit-id` so a writer can recognise its own
     /// write after an ambiguous outcome (see [`L3Head::commit_id`]).
@@ -269,7 +303,7 @@ impl L3Store {
             .put_object()
             .bucket(&self.bucket)
             .key(path)
-            .body(ByteStream::from(content.clone()))
+            .body(ByteStream::from(frame::encode(content)))
             .content_type(&meta.content_type)
             .set_metadata(Some(metadata));
         req = match cond {
@@ -308,7 +342,7 @@ impl L3Store {
                 let metadata = output.metadata().unwrap_or(&empty);
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
-                let size = output.content_length().unwrap_or(0) as u64;
+                let size = reported_size(metadata, output.content_length().unwrap_or(0) as u64);
                 Ok(Some(L3Head {
                     meta: ObjectMeta {
                         path: path.to_string(),
@@ -371,7 +405,7 @@ impl L3Store {
                 let metadata = output.metadata().unwrap_or(&empty);
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
-                let size = output.content_length().unwrap_or(0) as u64;
+                let size = reported_size(metadata, output.content_length().unwrap_or(0) as u64);
 
                 Ok(Some(ObjectMeta {
                     path: path.to_string(),
@@ -398,6 +432,10 @@ impl L3Store {
     /// `content_type`, `version`, and `updated_at` are zeroed in the returned metadata
     /// because ListObjectsV2 only returns key + size — not custom metadata. Callers that
     /// need full metadata must issue individual `get()` or `exists()` calls.
+    ///
+    /// Without metadata the frame marker is invisible too, so every size is reported
+    /// as a framed content size: an unframed (legacy) object shows up to
+    /// [`frame::FRAME_LEN`] bytes short here until its next write frames it.
     pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, L3Error> {
         let mut objects = Vec::new();
         let mut continuation_token: Option<String> = None;
@@ -420,7 +458,7 @@ impl L3Store {
 
             for obj in output.contents() {
                 let key = obj.key().unwrap_or_default().to_string();
-                let size = obj.size().unwrap_or(0) as u64;
+                let size = frame::content_size(obj.size().unwrap_or(0) as u64);
 
                 objects.push(ObjectMeta {
                     path: key,

@@ -45,6 +45,7 @@ pub mod cache_sync;
 pub mod circuit_breaker;
 pub mod commit;
 pub mod flush;
+pub mod frame;
 pub mod l1;
 pub mod l2;
 pub mod l3;

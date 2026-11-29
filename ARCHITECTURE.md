@@ -67,6 +67,14 @@ On startup, `store/backend_check.rs` probes the bucket under `.grovefs/probe/`, 
 
 If Redis fails repeatedly, the circuit breaker opens: reads go straight to S3, and writes still commit to S3 (versions are unaffected) until a half-open probe succeeds.
 
+### Storage format
+
+Every body GroveFS writes to S3 is framed (`store/frame.rs`): the 4-byte magic `GFS\x01`, then a 16-byte nonce (a fresh UUIDv4 per put), then the content, with the S3 metadata marker `grovefs-format: 1`. The frame exists because the commit fences on `If-Match`, which compares ETags, and an ETag is a hash of the body: without the nonce, two writes of identical content would have identical ETags, so several same-content compare-and-set writers holding one ETag could all succeed (a same-content double commit), and an `X -> Y -> X` history would make the first `X`'s ETag current again (content ABA). With the nonce, every write has a unique ETag. The frame is invisible to callers: reads return the content without it, and every reported size is the content size.
+
+An object without the `grovefs-format` marker is unframed and is read as-is, even if its body happens to start with the magic; there is no migration step, and it becomes framed on its next write. An object marked framed whose body is not a valid frame is an error (`CorruptFrame`), never truncated content. ListObjectsV2 returns no metadata, so listings that fall back to S3 report every size as framed: an unframed legacy object shows 20 bytes short there until it is rewritten.
+
+The bucket is GroveFS-private: other tools must read and write through the GroveFS API, since raw objects carry the frame.
+
 ## Authentication
 
 `Authorization: Bearer <key>` is hashed (SHA-256) and looked up against client policies from `GROVEFS_AUTH_CLIENTS`. A policy can restrict path prefixes, operations (`read`, `write`, `delete`, `invalidate`, `warm`) and maximum write size. HTTP checks happen in the middleware; gRPC and batch requests are checked per path in the handlers. Paths containing `..` are rejected. Keys are resolved through the `SecretResolver` trait: environment variables by default, AWS SSM with the `aws-ssm` feature.
