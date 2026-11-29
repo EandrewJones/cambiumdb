@@ -88,24 +88,25 @@ fn parse_s3_metadata(
 /// Whether the object's body is framed (see [`frame`]): no marker means
 /// unframed, [`FORMAT_V1`] means framed, and any other value is an error — a
 /// format this build cannot decode must fail closed rather than be guessed at.
-fn is_framed(path: &str, metadata: &HashMap<String, String>) -> Result<bool, L3Error> {
+fn is_framed(metadata: &HashMap<String, String>) -> Result<bool, FrameError> {
     match metadata.get(FORMAT_KEY).map(String::as_str) {
         None => Ok(false),
         Some(FORMAT_V1) => Ok(true),
-        Some(other) => Err(L3Error::CorruptFrame {
-            path: path.to_string(),
-            reason: FrameError::UnknownFormat(other.to_string()),
-        }),
+        Some(other) => Err(FrameError::UnknownFormat(other.to_string())),
+    }
+}
+
+/// Map a frame error on `path` to [`L3Error::CorruptFrame`].
+fn corrupt(path: &str) -> impl FnOnce(FrameError) -> L3Error + '_ {
+    move |reason| L3Error::CorruptFrame {
+        path: path.to_string(),
+        reason,
     }
 }
 
 /// Content size of an object stored as `stored_size` bytes.
-fn reported_size(
-    path: &str,
-    metadata: &HashMap<String, String>,
-    stored_size: u64,
-) -> Result<u64, L3Error> {
-    Ok(if is_framed(path, metadata)? {
+fn reported_size(metadata: &HashMap<String, String>, stored_size: u64) -> Result<u64, FrameError> {
+    Ok(if is_framed(metadata)? {
         frame::content_size(stored_size)
     } else {
         stored_size
@@ -237,7 +238,7 @@ impl L3Store {
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
 
-                let framed = is_framed(path, metadata)?;
+                let framed = is_framed(metadata).map_err(corrupt(path))?;
                 let stored = output
                     .body
                     .collect()
@@ -245,10 +246,7 @@ impl L3Store {
                     .map_err(|e| L3Error::ByteStream(e.to_string()))?
                     .into_bytes();
                 let body = if framed {
-                    frame::decode(stored).map_err(|reason| L3Error::CorruptFrame {
-                        path: path.to_string(),
-                        reason,
-                    })?
+                    frame::decode(stored).map_err(corrupt(path))?
                 } else {
                     stored
                 };
@@ -356,8 +354,8 @@ impl L3Store {
                 let metadata = output.metadata().unwrap_or(&empty);
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
-                let size =
-                    reported_size(path, metadata, output.content_length().unwrap_or(0) as u64)?;
+                let size = reported_size(metadata, output.content_length().unwrap_or(0) as u64)
+                    .map_err(corrupt(path))?;
                 Ok(Some(L3Head {
                     meta: ObjectMeta {
                         path: path.to_string(),
@@ -420,8 +418,8 @@ impl L3Store {
                 let metadata = output.metadata().unwrap_or(&empty);
                 let (version, content_type, updated_at) =
                     parse_s3_metadata(metadata, output.content_type());
-                let size =
-                    reported_size(path, metadata, output.content_length().unwrap_or(0) as u64)?;
+                let size = reported_size(metadata, output.content_length().unwrap_or(0) as u64)
+                    .map_err(corrupt(path))?;
 
                 Ok(Some(ObjectMeta {
                     path: path.to_string(),
