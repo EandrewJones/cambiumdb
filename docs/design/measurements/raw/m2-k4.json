@@ -1,0 +1,43 @@
+{
+  "meta": {
+    "aws_profile": null,
+    "bucket": "grovefs",
+    "endpoint": "http://localhost:8333",
+    "measurement": "m2_create_only_contention",
+    "region": "us-east-1",
+    "run_id": "k4",
+    "unix_time": 1795987481
+  },
+  "results": [
+    {
+      "failed_request_count": 0,
+      "failed_request_samples": [],
+      "k": 4,
+      "keys": 200,
+      "keys_with_zero_or_multiple_winners_or_mismatch": 0,
+      "lanes": 1,
+      "loser_latency": {
+        "count": 600,
+        "max_ms": 2012.7649700000002,
+        "mean_ms": 941.7294678183339,
+        "min_ms": 2.503823,
+        "p50_ms": 1006.811527,
+        "p95_ms": 2009.2654269999998,
+        "p99_ms": 2010.5349549999999
+      },
+      "loser_status_codes": {
+        "412": 600
+      },
+      "violations": [],
+      "winner_latency": {
+        "count": 200,
+        "max_ms": 6.182836,
+        "mean_ms": 3.6333582350000007,
+        "min_ms": 1.889113,
+        "p50_ms": 3.628095,
+        "p95_ms": 4.917549,
+        "p99_ms": 6.008564
+      }
+    }
+  ]
+}

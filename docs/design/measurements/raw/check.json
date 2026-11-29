@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "aws_profile": null,
+    "bucket": "grovefs",
+    "endpoint": "http://localhost:8333",
+    "measurement": "check",
+    "region": "us-east-1",
+    "run_id": "1795986806",
+    "unix_time": 1795986806
+  },
+  "result": {
+    "first_create": "Created(Some(\"\\\"e22dcd38ae0aa2138b09100b78a81a16\\\"\"))",
+    "if_match_right_must_succeed": "Created(Some(\"\\\"f66679c137bfba4329359745fce981dc\\\"\"))",
+    "if_match_wrong_must_fail": "Exists(412)",
+    "preconditions_enforced": true,
+    "second_create_must_fail": "Exists(412)"
+  }
+}

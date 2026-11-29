@@ -1,0 +1,157 @@
+{
+  "meta": {
+    "aws_profile": null,
+    "bucket": "grovefs",
+    "endpoint": "http://localhost:8333",
+    "measurement": "m4_cold_start",
+    "region": "us-east-1",
+    "run_id": "1795987096",
+    "unix_time": 1795987099
+  },
+  "results": [
+    {
+      "bytes_per_entry": 66.0008,
+      "checkpoint_bytes": 660008,
+      "checkpoint_encode_ms_setup": 1.708429,
+      "checkpoint_put_ms_setup": 14.070551,
+      "concurrency": 16,
+      "median_checkpoint_total_ms": 4.816772,
+      "median_cold_start_total_ms": 35.115448,
+      "median_tail_total_ms": 30.298676000000004,
+      "p": 10000,
+      "runs": [
+        {
+          "checkpoint_decode_ms": 0.7707080000000001,
+          "checkpoint_get_ms": 4.006023,
+          "checkpoint_total_ms": 4.776731,
+          "cold_start_total_ms": 48.827248,
+          "ops_replayed": 32700,
+          "tail_get_ms": 35.471385,
+          "tail_list_ms": 5.664244,
+          "tail_replay_ms": 2.914888,
+          "tail_total_ms": 44.05051699999999
+        },
+        {
+          "checkpoint_decode_ms": 1.128605,
+          "checkpoint_get_ms": 3.688167,
+          "checkpoint_total_ms": 4.816772,
+          "cold_start_total_ms": 35.115448,
+          "ops_replayed": 32700,
+          "tail_get_ms": 22.660368000000002,
+          "tail_list_ms": 3.151468,
+          "tail_replay_ms": 4.48684,
+          "tail_total_ms": 30.298676000000004
+        },
+        {
+          "checkpoint_decode_ms": 1.0907200000000001,
+          "checkpoint_get_ms": 4.77978,
+          "checkpoint_total_ms": 5.8705,
+          "cold_start_total_ms": 29.215023,
+          "ops_replayed": 32700,
+          "tail_get_ms": 18.040071,
+          "tail_list_ms": 3.0342350000000002,
+          "tail_replay_ms": 2.270217,
+          "tail_total_ms": 23.344523
+        }
+      ],
+      "segment_bytes": 65536,
+      "tail_segments": 100
+    },
+    {
+      "bytes_per_entry": 66.00008,
+      "checkpoint_bytes": 6600008,
+      "checkpoint_encode_ms_setup": 10.093569,
+      "checkpoint_put_ms_setup": 62.045467,
+      "concurrency": 16,
+      "median_checkpoint_total_ms": 25.87733,
+      "median_cold_start_total_ms": 60.094229999999996,
+      "median_tail_total_ms": 36.038141,
+      "p": 100000,
+      "runs": [
+        {
+          "checkpoint_decode_ms": 6.529776,
+          "checkpoint_get_ms": 22.759752000000002,
+          "checkpoint_total_ms": 29.289528000000004,
+          "cold_start_total_ms": 65.32766900000001,
+          "ops_replayed": 32700,
+          "tail_get_ms": 23.833406,
+          "tail_list_ms": 3.507387,
+          "tail_replay_ms": 8.697348,
+          "tail_total_ms": 36.038141
+        },
+        {
+          "checkpoint_decode_ms": 6.354325,
+          "checkpoint_get_ms": 19.523005,
+          "checkpoint_total_ms": 25.87733,
+          "cold_start_total_ms": 56.757718000000004,
+          "ops_replayed": 32700,
+          "tail_get_ms": 20.155347,
+          "tail_list_ms": 3.525269,
+          "tail_replay_ms": 7.199772,
+          "tail_total_ms": 30.880388
+        },
+        {
+          "checkpoint_decode_ms": 6.47018,
+          "checkpoint_get_ms": 17.334753000000003,
+          "checkpoint_total_ms": 23.804933000000002,
+          "cold_start_total_ms": 60.094229999999996,
+          "ops_replayed": 32700,
+          "tail_get_ms": 20.887838,
+          "tail_list_ms": 2.6089110000000004,
+          "tail_replay_ms": 12.792548,
+          "tail_total_ms": 36.289297
+        }
+      ],
+      "segment_bytes": 65536,
+      "tail_segments": 100
+    },
+    {
+      "bytes_per_entry": 66.000008,
+      "checkpoint_bytes": 66000008,
+      "checkpoint_encode_ms_setup": 104.151596,
+      "checkpoint_put_ms_setup": 348.622589,
+      "concurrency": 16,
+      "median_checkpoint_total_ms": 246.457909,
+      "median_cold_start_total_ms": 288.467401,
+      "median_tail_total_ms": 42.009491999999995,
+      "p": 1000000,
+      "runs": [
+        {
+          "checkpoint_decode_ms": 148.839274,
+          "checkpoint_get_ms": 98.310076,
+          "checkpoint_total_ms": 247.14934999999997,
+          "cold_start_total_ms": 290.60580999999996,
+          "ops_replayed": 32700,
+          "tail_get_ms": 24.207238999999998,
+          "tail_list_ms": 7.891481000000001,
+          "tail_replay_ms": 11.35774,
+          "tail_total_ms": 43.45646
+        },
+        {
+          "checkpoint_decode_ms": 138.743513,
+          "checkpoint_get_ms": 105.843125,
+          "checkpoint_total_ms": 244.586638,
+          "cold_start_total_ms": 286.178329,
+          "ops_replayed": 32700,
+          "tail_get_ms": 25.616601,
+          "tail_list_ms": 5.603066999999999,
+          "tail_replay_ms": 10.372022999999999,
+          "tail_total_ms": 41.591691
+        },
+        {
+          "checkpoint_decode_ms": 142.939233,
+          "checkpoint_get_ms": 103.518676,
+          "checkpoint_total_ms": 246.457909,
+          "cold_start_total_ms": 288.467401,
+          "ops_replayed": 32700,
+          "tail_get_ms": 23.034421,
+          "tail_list_ms": 8.226077,
+          "tail_replay_ms": 10.748994,
+          "tail_total_ms": 42.009491999999995
+        }
+      ],
+      "segment_bytes": 65536,
+      "tail_segments": 100
+    }
+  ]
+}
