@@ -1,21 +1,22 @@
 //! The public Rust API (spec section 5.6): open a namespace, submit ops, read committed state,
 //! build read-tracking transactions, look up outcomes and load past snapshots.
 //!
-//! Each open namespace runs one `Owner` in its own driver task. Reads take the entry from the
-//! owner's index and fetch its bytes from storage through the engine's shared content cache.
-//! Every object the cache holds is written once (put-if-absent), so cached bytes never go stale.
+//! Each open namespace runs one `Owner` in its own driver task, shared by every handle the
+//! engine gives out for it. Reads take the entry from the owner's index and fetch its bytes from
+//! storage through the engine's shared content cache. Every object the cache holds is written
+//! once (put-if-absent), so cached bytes never go stale.
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
 use grovefs_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use grovefs_core::index::{fetch_for, Index};
 use grovefs_core::keys;
 use grovefs_core::owner::{CloseReason, Owner};
-use grovefs_core::storage::{Key, StorageRequest, StorageResponse};
+use grovefs_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use grovefs_core::types::*;
 use grovefs_storage::Storage;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 pub use crate::driver::{Closed, ClosedBy};
@@ -27,21 +28,28 @@ const CAPTURE_READS: bool = true;
 /// Default bound of the engine's content cache.
 pub const DEFAULT_CACHE_BYTES: u64 = 256 << 20;
 
+/// Attempts per storage read (Get or List) on the API read path, retrying `Transient` (and
+/// `Ambiguous`, which is harmless for a read) with the owner config's backoff timings.
+const READ_ATTEMPTS: u32 = 3;
+
 /// How often `open` re-checks the owner's phase while it recovers: starts here, doubles, caps.
 const OPEN_POLL_START: Duration = Duration::from_micros(100);
 const OPEN_POLL_MAX: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
-    #[error("invalid namespace name")]
-    InvalidName,
+    #[error("invalid namespace name: {0}")]
+    InvalidName(NameError),
     #[error("namespace is corrupt: {0}")]
     Corrupt(String),
     #[error("fenced by another owner during recovery")]
     Fenced,
-    /// A permanent storage error during recovery, or the driver stopping before it finished.
+    /// A permanent storage error during recovery.
     #[error("storage error: {0}")]
     Storage(String),
+    /// The driver stopped before recovery finished (a panic in the owner or the backend).
+    #[error("driver stopped: {0}")]
+    Driver(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -59,9 +67,10 @@ pub enum ReadError {
     InvalidPath(NameError),
     #[error(transparent)]
     Closed(Closed),
-    /// A storage request failed. Reads make one attempt; the caller may retry.
-    #[error("storage error: {0}")]
-    Storage(String),
+    /// A storage read still failed after `READ_ATTEMPTS` attempts (`Transient`), or failed
+    /// for good (`Permanent`).
+    #[error("storage error: {0:?}")]
+    Storage(StorageError),
     /// Stored bytes do not match what the index or log says they are.
     #[error("corrupt data: {0}")]
     Corrupt(String),
@@ -91,12 +100,20 @@ fn open_error(reason: ClosedBy) -> OpenError {
         ClosedBy::Owner(CloseReason::Fenced) => OpenError::Fenced,
         ClosedBy::Owner(CloseReason::Corrupt(m)) => OpenError::Corrupt(m),
         ClosedBy::Owner(CloseReason::StoragePermanent(m)) => OpenError::Storage(m),
-        ClosedBy::Driver(m) => OpenError::Storage(m),
+        ClosedBy::Driver(m) => OpenError::Driver(m),
     }
 }
 
 fn random_op_id() -> OpId {
     OpId(rand::random())
+}
+
+fn check_metadata(metadata: &Metadata) -> Result<(), NameError> {
+    let n: usize = metadata.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if n > MAX_METADATA_BYTES {
+        return Err(NameError("metadata exceeds 4 KiB".into()));
+    }
+    Ok(())
 }
 
 // ---- content cache --------------------------------------------------------------------
@@ -162,20 +179,44 @@ struct Fetcher {
     ns: Namespace,
     storage: Arc<dyn Storage>,
     cache: Arc<Mutex<ContentCache>>,
+    backoff_initial_us: u64,
+    backoff_max_us: u64,
+}
+
+fn retryable(resp: &StorageResponse) -> bool {
+    matches!(
+        resp,
+        StorageResponse::Get(Err(StorageError::Transient | StorageError::Ambiguous))
+            | StorageResponse::List(Err(StorageError::Transient | StorageError::Ambiguous))
+    )
+}
+
+fn mismatched() -> ReadError {
+    ReadError::Storage(StorageError::Permanent(
+        "response kind does not match request".into(),
+    ))
 }
 
 impl Fetcher {
+    /// One read request, retried on `Transient`/`Ambiguous` up to `READ_ATTEMPTS` attempts.
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        let mut delay = self.backoff_initial_us;
+        let mut attempt = 1;
+        loop {
+            let resp = self.storage.execute(req.clone()).await;
+            if attempt >= READ_ATTEMPTS || !retryable(&resp) {
+                return resp;
+            }
+            tokio::time::sleep(Duration::from_micros(delay)).await;
+            delay = delay.saturating_mul(2).min(self.backoff_max_us);
+            attempt += 1;
+        }
+    }
+
     async fn get(&self, key: Key, range: Option<Range<u64>>) -> Result<Option<Bytes>, ReadError> {
-        match self
-            .storage
-            .execute(StorageRequest::Get { key, range })
-            .await
-        {
-            StorageResponse::Get(Ok(b)) => Ok(b),
-            StorageResponse::Get(Err(e)) => Err(ReadError::Storage(format!("{e:?}"))),
-            _ => Err(ReadError::Storage(
-                "response kind does not match request".into(),
-            )),
+        match self.execute(StorageRequest::Get { key, range }).await {
+            StorageResponse::Get(r) => r.map_err(ReadError::Storage),
+            _ => Err(mismatched()),
         }
     }
 
@@ -187,12 +228,9 @@ impl Fetcher {
     }
 
     async fn list(&self, prefix: Key) -> Result<Vec<Key>, ReadError> {
-        match self.storage.execute(StorageRequest::List { prefix }).await {
-            StorageResponse::List(Ok(k)) => Ok(k),
-            StorageResponse::List(Err(e)) => Err(ReadError::Storage(format!("{e:?}"))),
-            _ => Err(ReadError::Storage(
-                "response kind does not match request".into(),
-            )),
+        match self.execute(StorageRequest::List { prefix }).await {
+            StorageResponse::List(r) => r.map_err(ReadError::Storage),
+            _ => Err(mismatched()),
         }
     }
 
@@ -238,42 +276,83 @@ impl Fetcher {
         Ok(self.content(&entry).await?.map(|b| (entry, b)))
     }
 
-    /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
-    /// log replayed up to the segment containing `seq`, whose later entries are dropped.
-    async fn index_at(&self, seq: Seq) -> Result<Index, ReadError> {
+    /// Log segment `s`, decoded, with its SHA-256.
+    async fn segment(&self, s: SegNo) -> Result<(Segment, [u8; 32]), ReadError> {
+        let bytes = self.get_present(keys::log(&self.ns, s), None).await?;
+        let seg = decode_segment(&bytes)?;
+        if seg.header.namespace != self.ns || seg.header.segment != s {
+            return Err(ReadError::Corrupt(format!(
+                "log segment {} names another namespace or segment",
+                s.0
+            )));
+        }
+        Ok((seg, segment_hash(&bytes)))
+    }
+
+    /// The newest checkpoint with `last_seq <= seq`, downloading only that one.
+    ///
+    /// `ckpt/n` is the state as of the end of `log/n`, so its `last_seq` is `log/n`'s header
+    /// `last_seq`, which never decreases with `n`. A binary search over the listed numbers
+    /// reads segment headers (each bounded by the batch cap) instead of checkpoints.
+    async fn checkpoint_at(&self, seq: Seq) -> Result<Option<Checkpoint>, ReadError> {
         let mut numbers: Vec<u64> = self
             .list(keys::ckpt_prefix(&self.ns))
             .await?
             .iter()
             .filter_map(keys::parse_number)
             .collect();
-        numbers.sort_unstable_by(|a, b| b.cmp(a));
-        let mut index = Index::empty();
-        for n in numbers {
-            let bytes = self
-                .get_present(keys::ckpt(&self.ns, SegNo(n)), None)
-                .await?;
-            let ck = decode_checkpoint(&bytes)?;
-            if ck.namespace != self.ns || ck.segment != SegNo(n) {
-                return Err(ReadError::Corrupt(format!(
-                    "checkpoint {n} names another namespace or segment"
-                )));
-            }
-            if ck.last_seq <= seq {
-                index = Index::from_checkpoint(&ck);
-                break;
+        numbers.sort_unstable();
+        numbers.dedup();
+        // Invariant: numbers[..lo] qualify, numbers[hi..] do not.
+        let (mut lo, mut hi) = (0, numbers.len());
+        let mut chosen_last = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let last = self.segment(SegNo(numbers[mid])).await?.0.header.last_seq;
+            if last <= seq {
+                lo = mid + 1;
+                chosen_last = Some((numbers[mid], last));
+            } else {
+                hi = mid;
             }
         }
+        if lo == 0 {
+            return Ok(None);
+        }
+        let n = numbers[lo - 1];
+        let expected = match chosen_last {
+            Some((m, last)) if m == n => last,
+            _ => self.segment(SegNo(n)).await?.0.header.last_seq,
+        };
+        let bytes = self
+            .get_present(keys::ckpt(&self.ns, SegNo(n)), None)
+            .await?;
+        let ck = decode_checkpoint(&bytes)?;
+        if ck.namespace != self.ns || ck.segment != SegNo(n) || ck.last_seq != expected {
+            return Err(ReadError::Corrupt(format!(
+                "checkpoint {n} does not match log segment {n}"
+            )));
+        }
+        Ok(Some(ck))
+    }
+
+    /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
+    /// log replayed up to the segment containing `seq`, whose later entries are dropped.
+    async fn index_at(&self, seq: Seq) -> Result<Index, ReadError> {
+        let mut index = self
+            .checkpoint_at(seq)
+            .await?
+            .as_ref()
+            .map_or_else(Index::empty, Index::from_checkpoint);
         while index.last_seq() < seq {
             let s = SegNo(index.last_segment().0 + 1);
-            let bytes = self.get_present(keys::log(&self.ns, s), None).await?;
-            let seg = decode_segment(&bytes)?;
+            let (seg, hash) = self.segment(s).await?;
             if seg.header.last_seq <= seq {
-                index.apply_chained(&seg, segment_hash(&bytes))?;
+                index.apply_chained(&seg, hash)?;
                 continue;
             }
             // `seq` is inside this segment: apply only the entries up to it. Committed seqs
-            // ascend in entry order, so everything after the first one beyond `seq` is cut.
+            // ascend in entry order, so everything from the first one beyond `seq` is cut.
             if seg.header.prev_hash != index.last_hash() {
                 return Err(ReadError::Corrupt(format!(
                     "prev_hash mismatch at segment {}",
@@ -296,12 +375,20 @@ impl Fetcher {
 
 // ---- engine -----------------------------------------------------------------------------
 
-/// Opens namespaces over one storage backend. Each `open` starts a fresh owner, which fences
-/// any earlier owner of the same namespace (in this or another process).
+/// One namespace's registry slot: the async lock serializes opens of that namespace, and the
+/// weak reference finds its live owner without keeping it alive.
+type Slot = Arc<tokio::sync::Mutex<Weak<Inner>>>;
+
+/// Opens namespaces over one storage backend.
+///
+/// Within one engine a namespace has at most one live owner: `open` shares it. A new owner (an
+/// open from another engine or process, or after this one's handles are dropped or closed)
+/// fences the previous one.
 pub struct Engine {
     storage: Arc<dyn Storage>,
     config: OwnerConfig,
     cache: Arc<Mutex<ContentCache>>,
+    registry: Mutex<HashMap<Namespace, Slot>>,
 }
 
 impl Engine {
@@ -310,6 +397,7 @@ impl Engine {
             storage,
             config,
             cache: Arc::new(Mutex::new(ContentCache::new(DEFAULT_CACHE_BYTES))),
+            registry: Mutex::new(HashMap::new()),
         }
     }
 
@@ -319,10 +407,34 @@ impl Engine {
         self
     }
 
-    /// Starts an owner for `name` and waits until it serves, or until it closes during
-    /// recovery. Each open uses a fresh random `InstanceId`.
+    /// A handle to `name`. Returns a clone of this engine's live handle if it has one that is
+    /// not closed; otherwise starts an owner (with a fresh random `InstanceId`) and waits for
+    /// its recovery to finish.
+    ///
+    /// Recovery retries transient storage errors indefinitely, so this can wait as long as
+    /// storage stays unavailable. Callers that need a bound should wrap it in
+    /// `tokio::time::timeout`; dropping the future stops the new owner.
     pub async fn open(&self, name: &str) -> Result<NamespaceHandle, OpenError> {
-        let ns = Namespace::new(name).map_err(|_| OpenError::InvalidName)?;
+        let ns = Namespace::new(name).map_err(OpenError::InvalidName)?;
+        let slot = self
+            .registry
+            .lock()
+            .unwrap()
+            .entry(ns.clone())
+            .or_default()
+            .clone();
+        let mut live = slot.lock().await;
+        if let Some(inner) = live.upgrade() {
+            if inner.driver.closed().is_none() {
+                return Ok(NamespaceHandle { inner });
+            }
+        }
+        let inner = Arc::new(self.start(ns).await?);
+        *live = Arc::downgrade(&inner);
+        Ok(NamespaceHandle { inner })
+    }
+
+    async fn start(&self, ns: Namespace) -> Result<Inner, OpenError> {
         let clock = Arc::new(SystemClock::new());
         let instance = InstanceId(rand::random());
         let (owner, initial) = Owner::new(self.config.clone(), ns.clone(), instance, clock.now());
@@ -339,15 +451,15 @@ impl Engine {
                 Err(e) => return Err(open_error(query_closed(e).reason)),
             }
         }
-        Ok(NamespaceHandle {
-            inner: Arc::new(Inner {
-                driver,
-                fetch: Fetcher {
-                    ns,
-                    storage: self.storage.clone(),
-                    cache: self.cache.clone(),
-                },
-            }),
+        Ok(Inner {
+            driver,
+            fetch: Fetcher {
+                ns,
+                storage: self.storage.clone(),
+                cache: self.cache.clone(),
+                backoff_initial_us: self.config.backoff_initial_us,
+                backoff_max_us: self.config.backoff_max_us,
+            },
         })
     }
 }
@@ -356,10 +468,14 @@ impl Engine {
 
 /// Builds an op from string paths; they are validated at `submit`. A path given twice keeps
 /// the last value.
+///
+/// The op id is fixed when the builder is created (random unless `.op_id(..)` replaces it), so
+/// a clone resubmits the same op: after `Outcome::Unknown`, `submit(op.clone())` (to this or a
+/// new owner) returns the original outcome and never commits twice.
 #[derive(Debug, Clone)]
 pub struct OpBuilder {
     origin: String,
-    op_id: Option<OpId>,
+    op_id: OpId,
     requirements: Vec<(String, Requirement)>,
     updates: Vec<(String, Update)>,
     reads: Vec<(String, Seq)>,
@@ -369,16 +485,21 @@ impl OpBuilder {
     pub fn new(origin: &str) -> OpBuilder {
         OpBuilder {
             origin: origin.to_string(),
-            op_id: None,
+            op_id: random_op_id(),
             requirements: Vec::new(),
             updates: Vec::new(),
             reads: Vec::new(),
         }
     }
 
-    /// Use this id instead of a random one, to resubmit safely across processes.
+    /// The id this op will be submitted with, for `NamespaceHandle::outcome`.
+    pub fn id(&self) -> OpId {
+        self.op_id
+    }
+
+    /// Use this id instead of the random one, to resubmit safely across processes.
     pub fn op_id(mut self, id: OpId) -> OpBuilder {
-        self.op_id = Some(id);
+        self.op_id = id;
         self
     }
 
@@ -411,7 +532,7 @@ impl OpBuilder {
                 .collect()
         }
         let op = Op {
-            op_id: self.op_id.unwrap_or_else(random_op_id),
+            op_id: self.op_id,
             origin: self.origin,
             requirements: paths(self.requirements)?,
             updates: paths(self.updates)?,
@@ -419,6 +540,21 @@ impl OpBuilder {
         };
         op.validate()?;
         Ok(op)
+    }
+
+    fn from_op(op: &Op) -> OpBuilder {
+        fn strs<T: Clone>(m: &BTreeMap<Path, T>) -> Vec<(String, T)> {
+            m.iter()
+                .map(|(p, t)| (p.as_str().to_string(), t.clone()))
+                .collect()
+        }
+        OpBuilder {
+            origin: op.origin.clone(),
+            op_id: op.op_id,
+            requirements: strs(&op.requirements),
+            updates: strs(&op.updates),
+            reads: strs(&op.reads),
+        }
     }
 }
 
@@ -429,8 +565,9 @@ struct Inner {
     fetch: Fetcher,
 }
 
-/// An open namespace. Clones share one owner; dropping the last clone shuts it down. Once
-/// closed (fenced, corrupt, storage failure) it stays closed: open the namespace again.
+/// An open namespace. Clones (and repeated `Engine::open`s) share one owner; dropping the last
+/// handle shuts it down. Once closed (fenced, corrupt, storage failure) it stays closed:
+/// `Engine::open` then starts a new owner.
 #[derive(Clone)]
 pub struct NamespaceHandle {
     inner: Arc<Inner>,
@@ -446,7 +583,7 @@ impl NamespaceHandle {
         self.inner.driver.closed()
     }
 
-    /// Validates and submits `op`, with a random `op_id` unless one was set.
+    /// Validates and submits `op` under its op id (`OpBuilder::id`).
     pub async fn submit(&self, op: OpBuilder) -> Result<Outcome, SubmitError> {
         let op = op.build().map_err(SubmitError::Invalid)?;
         self.inner
@@ -522,8 +659,8 @@ impl NamespaceHandle {
 
 // ---- transactions -------------------------------------------------------------------------
 
-/// Paths are validated as they are added, so `commit` fails only when the owner is closed.
-/// Reads see committed state, not this transaction's own writes.
+/// Paths and metadata are validated as they are added, so `commit` fails only when the owner
+/// is closed. Reads see committed state, not this transaction's own writes.
 pub struct Txn<'a> {
     ns: &'a NamespaceHandle,
     op: Op,
@@ -535,21 +672,29 @@ impl Txn<'_> {
         self.op.op_id
     }
 
+    /// A resubmittable copy of the op as it stands: same op id, body and recorded reads. Take
+    /// it before `commit` to retry after `Unknown` or `Closed` (exactly-once dedups it).
+    pub fn to_op_builder(&self) -> OpBuilder {
+        OpBuilder::from_op(&self.op)
+    }
+
     pub fn set_origin(&mut self, origin: &str) -> &mut Self {
         self.op.origin = origin.to_string();
         self
     }
 
-    /// Reads like `NamespaceHandle::read`, and records the version seen: 0 when never
-    /// written, the delete's seq when deleted. A path read twice keeps its first version.
+    /// Reads like `NamespaceHandle::read`, and once the read succeeds records the version seen:
+    /// 0 when never written, the delete's seq when deleted. A path read twice keeps its first
+    /// version.
     pub async fn read(&mut self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
         let entry = self.ns.entry(path.clone()).await?;
+        let version = entry.as_ref().map_or(Seq(0), |e| e.version);
+        let got = self.ns.inner.fetch.entry_content(entry).await?;
         if CAPTURE_READS {
-            let version = entry.as_ref().map_or(Seq(0), |e| e.version);
             self.op.reads.entry(path).or_insert(version);
         }
-        self.ns.inner.fetch.entry_content(entry).await
+        Ok(got)
     }
 
     pub fn require(&mut self, path: &str, req: Requirement) -> Result<&mut Self, NameError> {
@@ -563,9 +708,11 @@ impl Txn<'_> {
         content: Bytes,
         metadata: Metadata,
     ) -> Result<&mut Self, NameError> {
+        let path = Path::new(path)?;
+        check_metadata(&metadata)?;
         self.op
             .updates
-            .insert(Path::new(path)?, Update::Put { content, metadata });
+            .insert(path, Update::Put { content, metadata });
         Ok(self)
     }
 
@@ -574,7 +721,7 @@ impl Txn<'_> {
         Ok(self)
     }
 
-    /// Submits the op. One with no updates, or with metadata over 4 KiB, is `NotCommitted`.
+    /// Submits the op. One with no updates is `NotCommitted`.
     pub async fn commit(self) -> Result<Outcome, Closed> {
         if self.op.validate().is_err() {
             return Ok(Outcome::NotCommitted);

@@ -2,22 +2,86 @@ use bytes::Bytes;
 use grovefs_core::encoding::decode_segment;
 use grovefs_core::keys;
 use grovefs_core::owner::CloseReason;
-use grovefs_core::storage::{StorageRequest, StorageResponse};
+use grovefs_core::storage::{StorageError, StorageRequest, StorageResponse};
 use grovefs_core::types::*;
-use grovefs_engine::api::{Engine, OpBuilder, OpenError, SubmitError};
+use grovefs_engine::api::{Engine, OpBuilder, OpenError, ReadError, SubmitError};
 use grovefs_engine::driver::ClosedBy;
 use grovefs_storage::{MemoryStorage, Storage};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn engine_with(config: OwnerConfig) -> (Engine, Arc<MemoryStorage>) {
-    let storage = Arc::new(MemoryStorage::new());
+/// MemoryStorage that records Get keys, can fail the next N Gets with `Transient`, and can
+/// delay log-segment puts.
+#[derive(Default)]
+struct TestStorage {
+    inner: MemoryStorage,
+    gets: Mutex<Vec<String>>,
+    fail_gets: AtomicUsize,
+    slow_log_puts: AtomicBool,
+}
+
+impl TestStorage {
+    fn gets_containing(&self, part: &str) -> usize {
+        self.gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains(part))
+            .count()
+    }
+    fn clear_gets(&self) {
+        self.gets.lock().unwrap().clear();
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for TestStorage {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        match &req {
+            StorageRequest::Get { key, .. } => {
+                self.gets.lock().unwrap().push(key.as_str().to_string());
+                let failed = self
+                    .fail_gets
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                if failed {
+                    return StorageResponse::Get(Err(StorageError::Transient));
+                }
+            }
+            StorageRequest::PutIfAbsent { key, .. }
+                if key.as_str().contains("/log/") && self.slow_log_puts.load(Ordering::SeqCst) =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            _ => {}
+        }
+        self.inner.execute(req).await
+    }
+}
+
+fn engine_with(config: OwnerConfig) -> (Engine, Arc<TestStorage>) {
+    let storage = Arc::new(TestStorage::default());
     (Engine::new(storage.clone(), config), storage)
 }
 
-fn engine() -> (Engine, Arc<MemoryStorage>) {
+fn engine() -> (Engine, Arc<TestStorage>) {
     engine_with(OwnerConfig::default())
+}
+
+/// Every log entry in namespace `ns`, in log order.
+async fn log_entries(storage: &TestStorage, ns: &str) -> Vec<LogEntry> {
+    let ns = Namespace::new(ns).unwrap();
+    let mut out = vec![];
+    for key in list(&storage.inner, keys::log_prefix(&ns)).await {
+        out.extend(
+            decode_segment(&get(&storage.inner, &key).await)
+                .unwrap()
+                .entries,
+        );
+    }
+    out
 }
 
 fn meta() -> Metadata {
@@ -59,7 +123,7 @@ async fn get(storage: &MemoryStorage, key: &str) -> Bytes {
 
 #[tokio::test]
 async fn open_submit_read_round_trip() {
-    let (engine, _) = engine();
+    let (engine, storage) = engine();
     let ns = engine.open("workspace-a").await.unwrap();
 
     let out = ns
@@ -73,8 +137,10 @@ async fn open_submit_read_round_trip() {
     assert_eq!(entry.version, seq);
     assert_eq!(entry.metadata, meta());
     assert_eq!(bytes, Bytes::from_static(b"hello"));
-    // Served again (from the cache this time) with the same bytes.
+    // Served again from the cache: same bytes, no storage Get.
+    storage.clear_gets();
     assert_eq!(ns.read("a/b").await.unwrap().unwrap().1, bytes);
+    assert_eq!(storage.gets_containing("/log/"), 0);
 
     // Content over the inline threshold goes to a blob.
     let big = Bytes::from(vec![7u8; 20 << 10]);
@@ -124,17 +190,11 @@ async fn txn_records_reads_into_op() {
     let out = tx.commit().await.unwrap();
     let b_seq = seq_of(&out);
 
-    let ns_name = Namespace::new("txn").unwrap();
-    let mut found = None;
-    for key in list(&storage, keys::log_prefix(&ns_name)).await {
-        let seg = decode_segment(&get(&storage, &key).await).unwrap();
-        for e in seg.entries {
-            if e.status == (LogStatus::Committed { seq: b_seq }) {
-                found = Some(e);
-            }
-        }
-    }
-    let e = found.expect("txn op is in the log");
+    let e = log_entries(&storage, "txn")
+        .await
+        .into_iter()
+        .find(|e| e.status == (LogStatus::Committed { seq: b_seq }))
+        .expect("txn op is in the log");
     assert_eq!(
         e.reads,
         BTreeMap::from([
@@ -196,12 +256,12 @@ async fn state_at_returns_past_value_after_overwrite() {
     // Wait for the periodic checkpoint so state_at starts from one.
     let ckpt_prefix = keys::ckpt_prefix(&Namespace::new("history").unwrap());
     for _ in 0..200 {
-        if !list(&storage, ckpt_prefix.clone()).await.is_empty() {
+        if !list(&storage.inner, ckpt_prefix.clone()).await.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(!list(&storage, ckpt_prefix).await.is_empty());
+    assert!(!list(&storage.inner, ckpt_prefix).await.is_empty());
 
     for (seq, v) in seqs.iter().zip(values) {
         let snap = ns.state_at(*seq).await.unwrap();
@@ -255,7 +315,7 @@ async fn invalid_namespace_name_is_open_error() {
     let (engine, _) = engine();
     for bad in ["", "Upper", "a/b", "..", &"x".repeat(129)] {
         assert!(
-            matches!(engine.open(bad).await, Err(OpenError::InvalidName)),
+            matches!(engine.open(bad).await, Err(OpenError::InvalidName(_))),
             "{bad:?}"
         );
     }
@@ -290,4 +350,168 @@ async fn closed_namespace_rejects_submit() {
         second.read("a").await.unwrap().unwrap().1,
         Bytes::from_static(b"2")
     );
+
+    // Opening again from the first engine starts a new owner instead of returning the
+    // closed handle.
+    let reopened = e1.open("shared").await.unwrap();
+    assert_eq!(reopened.closed(), None);
+    seq_of(&reopened.submit(put("a", b"5")).await.unwrap());
+}
+
+#[tokio::test]
+async fn txn_read_of_tombstone_records_delete_seq() {
+    let (engine, storage) = engine();
+    let ns = engine.open("tomb").await.unwrap();
+    seq_of(&ns.submit(put("a", b"x")).await.unwrap());
+    let del = seq_of(&ns.submit(OpBuilder::new("t").delete("a")).await.unwrap());
+
+    let mut tx = ns.txn();
+    assert_eq!(tx.read("a").await.unwrap(), None);
+    tx.put("b", Bytes::from_static(b"y"), Metadata::new())
+        .unwrap();
+    let seq = seq_of(&tx.commit().await.unwrap());
+    let e = log_entries(&storage, "tomb")
+        .await
+        .into_iter()
+        .find(|e| e.status == (LogStatus::Committed { seq }))
+        .unwrap();
+    assert_eq!(e.reads, BTreeMap::from([(Path::new("a").unwrap(), del)]));
+}
+
+#[tokio::test]
+async fn txn_validates_eagerly_and_offers_a_resubmittable_copy() {
+    let (engine, storage) = engine();
+    let ns = engine.open("txn-copy").await.unwrap();
+    let mut tx = ns.txn();
+    assert!(tx.put("/abs", Bytes::new(), Metadata::new()).is_err());
+    let huge = BTreeMap::from([("k".to_string(), "v".repeat(5000))]);
+    assert!(tx.put("ok", Bytes::new(), huge).is_err());
+    tx.put("ok", Bytes::from_static(b"v"), Metadata::new())
+        .unwrap();
+    let copy = tx.to_op_builder();
+    assert_eq!(copy.id(), tx.op_id());
+    let out = tx.commit().await.unwrap();
+    // The copy is the same op: exactly-once returns the original outcome.
+    assert_eq!(ns.submit(copy).await.unwrap(), out);
+    let n = log_entries(&storage, "txn-copy")
+        .await
+        .iter()
+        .filter(|e| e.updates.contains_key(&Path::new("ok").unwrap()))
+        .count();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn resubmitting_a_clone_after_unknown_dedups() {
+    let config = OwnerConfig {
+        op_deadline_us: 20_000,
+        ..OwnerConfig::default()
+    };
+    let (engine, storage) = engine_with(config);
+    let ns = engine.open("unknown").await.unwrap();
+    storage.slow_log_puts.store(true, Ordering::SeqCst);
+
+    let op = put("k", b"v");
+    let id = op.id();
+    assert_eq!(op.clone().id(), id, "clones share the op id");
+    assert_eq!(ns.submit(op.clone()).await.unwrap(), Outcome::Unknown);
+
+    // The slow put lands later; the resubmitted clone gets the original outcome.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    storage.slow_log_puts.store(false, Ordering::SeqCst);
+    let out = ns.submit(op.clone()).await.unwrap();
+    seq_of(&out);
+    assert_eq!(ns.outcome(id).await.unwrap(), Some(out));
+    let n = log_entries(&storage, "unknown")
+        .await
+        .iter()
+        .filter(|e| e.op_id == id)
+        .count();
+    assert_eq!(n, 1, "one log entry for the op id");
+}
+
+#[tokio::test]
+async fn reads_retry_transient_errors() {
+    let (engine, storage) = engine();
+    let ns = engine.open("flaky").await.unwrap();
+    seq_of(&ns.submit(put("a", b"1")).await.unwrap());
+    let s2 = seq_of(&ns.submit(put("b", b"2")).await.unwrap());
+
+    // Two failures, then success on the third attempt.
+    storage.fail_gets.store(2, Ordering::SeqCst);
+    assert_eq!(
+        ns.read("a").await.unwrap().unwrap().1,
+        Bytes::from_static(b"1")
+    );
+    assert_eq!(storage.fail_gets.load(Ordering::SeqCst), 0);
+
+    // Three failures exhaust the attempts; the error says it was transient.
+    storage.fail_gets.store(3, Ordering::SeqCst);
+    assert_eq!(
+        ns.read("b").await.unwrap_err(),
+        ReadError::Storage(StorageError::Transient)
+    );
+
+    // state_at's Gets retry too.
+    storage.fail_gets.store(2, Ordering::SeqCst);
+    let snap = ns.state_at(s2).await.unwrap();
+    assert_eq!(
+        snap.read("b").await.unwrap().unwrap().1,
+        Bytes::from_static(b"2")
+    );
+}
+
+#[tokio::test]
+async fn same_engine_double_open_shares_handle() {
+    let (engine, _) = engine();
+    let h1 = engine.open("dup").await.unwrap();
+    let h2 = engine.open("dup").await.unwrap();
+    seq_of(&h1.submit(put("a", b"1")).await.unwrap());
+    seq_of(&h2.submit(put("a", b"2")).await.unwrap());
+    seq_of(&h1.submit(put("a", b"3")).await.unwrap());
+    assert_eq!(h1.closed(), None);
+    assert_eq!(h2.closed(), None);
+    assert_eq!(
+        h2.read("a").await.unwrap().unwrap().1,
+        Bytes::from_static(b"3")
+    );
+}
+
+#[tokio::test]
+async fn state_at_fetches_only_the_chosen_checkpoint() {
+    let config = OwnerConfig {
+        checkpoint_every_segments: 1,
+        ..OwnerConfig::default()
+    };
+    let (engine, storage) = engine_with(config);
+    let ns = engine.open("ckpts").await.unwrap();
+    let mut seqs = vec![];
+    for i in 0..8u8 {
+        let op = OpBuilder::new("t").put("a", Bytes::from(vec![i]), Metadata::new());
+        seqs.push(seq_of(&ns.submit(op).await.unwrap()));
+        // Let the checkpointer keep up, so most segments get one.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let name = Namespace::new("ckpts").unwrap();
+    let mut ckpt_last = vec![];
+    for key in list(&storage.inner, keys::ckpt_prefix(&name)).await {
+        let n = keys::parse_number(&grovefs_core::storage::Key::new(key).unwrap()).unwrap();
+        let seg = decode_segment(&get(&storage.inner, keys::log(&name, SegNo(n)).as_str()).await)
+            .unwrap();
+        ckpt_last.push(seg.header.last_seq);
+    }
+    let target = seqs[4];
+    assert!(
+        ckpt_last.iter().any(|l| *l <= target)
+            && ckpt_last.iter().filter(|l| **l > target).count() >= 2,
+        "need checkpoints on both sides of the target: {ckpt_last:?}"
+    );
+
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().1,
+        Bytes::from(vec![4u8])
+    );
+    assert_eq!(storage.gets_containing("/ckpt/"), 1);
 }
