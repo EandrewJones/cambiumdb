@@ -394,11 +394,11 @@ impl Owner {
         let Phase::WriteFence(f) = &self.phase else {
             return;
         };
-        let (slot, segment, hash) = (f.slot, f.segment.clone(), f.hash);
+        let (segment, hash) = (f.segment.clone(), f.hash);
         if let Err(e) = self.index.apply_chained(&segment, hash) {
             return self.close(corrupt(e.reason));
         }
-        self.enter(Phase::Serving(Box::new(ServingState::new(Some(slot)))));
+        self.enter(Phase::Serving(Box::new(ServingState::new())));
         self.start_serving();
     }
 }

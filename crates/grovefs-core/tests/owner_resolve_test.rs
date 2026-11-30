@@ -76,10 +76,6 @@ fn is_seg_get(slot: u64) -> impl Fn(&StorageRequest) -> bool + 'static {
     move |r| is_get_of(r, &k)
 }
 
-fn seg_at(s: &ScriptedStorage, slot: u64) -> Segment {
-    decode_segment(&s.objects[&log_key(slot)]).expect("segment decodes")
-}
-
 /// The bodies of every put issued to `slot`, in issue order.
 fn put_bodies(s: &ScriptedStorage, slot: u64) -> Vec<Bytes> {
     let k = log_key(slot);
@@ -235,113 +231,52 @@ fn higher_epoch_closes_fenced_and_acks_not_committed() {
 }
 
 #[test]
-fn zombie_segment_absorbed_and_batch_revalidated() {
-    // The zombie (epoch 1) wrote slot 1; we serve under epoch 2 with no fence on record, so a
-    // lower epoch at our slot is a predecessor that won it before our fence.
+fn lower_epoch_at_batch_slot_while_serving_closes_corrupt() {
+    // A predecessor (epoch 1) wrote slot 1; we serve under epoch 2 as if our fence were slot 1.
+    // Epoch 1 at a batch slot is never absorbed while serving: it closes Corrupt, the in-flight
+    // op is acked Unknown (its put was issued), the building op NotCommitted, and nothing is put
+    // at the next slot.
     let log = build_log(&ns(), &[SegSpec::puts(1, vec![(1, "a", b"1")])]);
     let mut s = ScriptedStorage::new();
     s.insert_log(&ns(), &log);
     let config = OwnerConfig {
-        max_batch_ops: 2,
+        max_batch_ops: 1,
         ..no_deadline()
     };
-    let mut owner =
-        Owner::new_serving_unfenced(config, ns(), US, replay_all(&log), Epoch(2), s.now);
-
-    // In flight: A requires x absent (holds now), B requires y to exist (fails now).
-    let a = op(
-        1,
-        vec![("x", put(b"ours"))],
-        vec![("x", Requirement::Absent)],
-    );
-    let b = op(2, vec![("b", put(b"b"))], vec![("y", Requirement::Exists)]);
-    // Building: C requires z to exist (fails now), D requires a at version 1 (holds now).
-    let c = op(3, vec![("c", put(b"c"))], vec![("z", Requirement::Exists)]);
-    let d = op(
-        4,
-        vec![("a", put(b"a2"))],
-        vec![("a", Requirement::VersionIs(Seq(1)))],
-    );
-    // The zombie's segment at slot 2 writes x, y, z and a: seqs 2..=5.
+    let mut owner = Owner::new_serving(config, ns(), US, replay_all(&log), Epoch(2), s.now);
     let zombie = build_next(
         &ns(),
         2,
         1,
         log[0].hash,
-        &SegSpec::puts(
-            1,
-            vec![
-                (9, "x", b"zx"),
-                (10, "y", b"zy"),
-                (11, "z", b"zz"),
-                (12, "a", b"za"),
-            ],
-        ),
+        &SegSpec::puts(1, vec![(9, "z", b"z")]),
         2,
     );
     s.on(is_seg_put(2), Action::Hold);
     s.on(is_seg_put(2), landing(zombie.clone(), 2));
 
-    s.submit(&mut owner, a, ClientTag(1));
-    s.submit(&mut owner, b, ClientTag(2)); // full: frozen and put at slot 2 at once
-    s.submit(&mut owner, c, ClientTag(3));
-    s.submit(&mut owner, d, ClientTag(4));
+    s.submit(&mut owner, put_op(1, "x", b"x"), ClientTag(1)); // in flight
+    s.submit(&mut owner, put_op(2, "y", b"y"), ClientTag(2)); // building
     s.run(&mut owner);
-    assert_eq!(s.held_count(), 1, "slot 2 put held");
-    let first_put = put_bodies(&s, 2).remove(0);
-    let first = decode_segment(&first_put).unwrap();
-    assert!(matches!(
-        first.entries[1].status,
-        LogStatus::Rejected { .. }
-    ));
-
+    assert_eq!(s.held_count(), 1);
     s.release_held();
     s.run(&mut owner);
-    assert_eq!(s.closed, None);
-    assert_eq!(s.objects[&log_key(2)], zombie.bytes, "zombie kept");
 
-    // A flipped to Conflict, B to Committed (seq 6); C flipped to Committed (seq 7), D to
-    // Conflict (a is now at version 5).
-    let acks: BTreeMap<ClientTag, Outcome> = s.acks.iter().cloned().collect();
-    assert_eq!(acks.len(), 4);
-    match &acks[&ClientTag(1)] {
-        Outcome::Conflict { record } => {
-            assert_eq!(record.failed.len(), 1);
-            assert_eq!(record.failed[0].path, path("x"));
-            assert_eq!(record.failed[0].actual, Seq(2));
-        }
-        other => panic!("A: {other:?}"),
-    }
-    assert_eq!(acks[&ClientTag(2)], committed(6));
-    assert_eq!(acks[&ClientTag(3)], committed(7));
-    match &acks[&ClientTag(4)] {
-        Outcome::Conflict { record } => assert_eq!(record.failed[0].actual, Seq(5)),
-        other => panic!("D: {other:?}"),
-    }
-
-    // The in-flight batch was re-encoded at slot 3 under a new token, chained to the zombie.
-    let s3 = seg_at(&s, 3);
-    assert_eq!(s3.header.epoch, Epoch(2));
-    assert_eq!(s3.header.writer.instance, US);
-    assert_ne!(s3.header.writer, first.header.writer, "new batch counter");
-    assert_eq!(s3.header.prev_hash, zombie.hash);
-    assert_eq!((s3.header.first_seq, s3.header.last_seq), (Seq(6), Seq(6)));
-    assert_eq!(
-        s3.entries.iter().map(|e| e.op_id).collect::<Vec<_>>(),
-        vec![oid(1), oid(2)]
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
     );
-    // The building batch followed at slot 4.
-    let s4 = seg_at(&s, 4);
-    assert_eq!(s4.header.prev_hash, segment_hash(&s.objects[&log_key(3)]));
     assert_eq!(
-        s4.entries.iter().map(|e| e.op_id).collect::<Vec<_>>(),
-        vec![oid(3), oid(4)]
+        s.acks,
+        vec![
+            (ClientTag(1), Outcome::Unknown),
+            (ClientTag(2), Outcome::NotCommitted),
+        ]
     );
-    assert_eq!(owner.index().version(&path("x")), Seq(2));
-    assert_eq!(owner.index().version(&path("b")), Seq(6));
-    assert_eq!(owner.index().version(&path("c")), Seq(7));
-    assert_eq!(owner.index().version(&path("a")), Seq(5));
-    assert_eq!(owner.index().last_segment(), SegNo(4));
+    assert_eq!(s.objects[&log_key(2)], zombie.bytes);
+    assert_eq!(owner.index().last_segment(), SegNo(1), "not replayed");
+    assert_eq!(s.count_issued(is_seg_put(3)), 0);
 }
 
 #[test]
@@ -524,17 +459,17 @@ fn only_storage(outs: &[Output]) -> (ReqId, StorageRequest) {
 
 #[test]
 fn stale_created_for_superseded_put_is_dropped() {
-    let log = build_log(&ns(), &[SegSpec::puts(1, vec![(1, "a", b"1")])]);
-    let zombie = build_next(
-        &ns(),
-        2,
-        1,
-        log[0].hash,
-        &SegSpec::puts(1, vec![(9, "z", b"z")]),
-        2,
+    // Put r1 is answered Ambiguous, the slot reads None, and the identical bytes are re-put as
+    // r3. A late duplicate `Created` for r1, and a duplicate of the slot read r2, are dropped by
+    // ReqId: no ack, no close, nothing applied. Only r3's `Created` commits.
+    let mut owner = Owner::new_serving(
+        no_deadline(),
+        ns(),
+        US,
+        grovefs_core::index::Index::empty(),
+        Epoch(1),
+        Instant(0),
     );
-    let mut owner =
-        Owner::new_serving_unfenced(cfg(), ns(), US, replay_all(&log), Epoch(2), Instant(0));
     let outs = step(
         &mut owner,
         Input::Submit {
@@ -545,7 +480,7 @@ fn stale_created_for_superseded_put_is_dropped() {
     );
     assert_eq!(outs, vec![Output::WakeAt(Instant(WINDOW))]);
     let (r1, put1) = only_storage(&step(&mut owner, Input::Tick, WINDOW));
-    assert!(is_put_to(&put1, &log_key(2)));
+    assert!(is_put_to(&put1, &log_key(1)));
     let (r2, get) = only_storage(&step(
         &mut owner,
         Input::Storage {
@@ -554,30 +489,33 @@ fn stale_created_for_superseded_put_is_dropped() {
         },
         WINDOW,
     ));
-    assert!(is_get_of(&get, &log_key(2)));
-    // The zombie holds slot 2: absorbed, and the batch is re-put at slot 3.
-    let (r3, put3) = only_storage(&step(
-        &mut owner,
-        Input::Storage {
-            req: r2,
-            resp: StorageResponse::Get(Ok(Some(zombie.bytes.clone()))),
-        },
-        WINDOW,
-    ));
-    assert!(is_put_to(&put3, &log_key(3)));
-
-    // A late `Created` for the superseded slot-2 put (a duplicate delivery) is dropped.
+    assert!(is_get_of(&get, &log_key(1)));
     let outs = step(
         &mut owner,
         Input::Storage {
-            req: r1,
-            resp: StorageResponse::Put(Ok(PutOutcome::Created)),
+            req: r2,
+            resp: StorageResponse::Get(Ok(None)),
         },
         WINDOW,
     );
-    assert!(outs.is_empty(), "{outs:?}");
-    assert_eq!(owner.phase_name(), "serving");
-    assert_eq!(owner.index().last_segment(), SegNo(2));
+    assert_eq!(outs, vec![Output::WakeAt(Instant(WINDOW + 10 * MS))]);
+    let (r3, put3) = only_storage(&step(&mut owner, Input::Tick, WINDOW + 10 * MS));
+    assert_eq!(put3, put1, "identical re-put");
+    assert_ne!(r3, r1);
+
+    let stale = [
+        (r1, StorageResponse::Put(Ok(PutOutcome::Created))),
+        (
+            r2,
+            StorageResponse::Get(Ok(Some(Bytes::from_static(b"garbage")))),
+        ),
+    ];
+    for (req, resp) in stale {
+        let outs = step(&mut owner, Input::Storage { req, resp }, WINDOW + 10 * MS);
+        assert!(outs.is_empty(), "{outs:?}");
+        assert_eq!(owner.phase_name(), "serving");
+        assert_eq!(owner.index().last_segment(), SegNo(0));
+    }
 
     let outs = step(
         &mut owner,
@@ -585,55 +523,16 @@ fn stale_created_for_superseded_put_is_dropped() {
             req: r3,
             resp: StorageResponse::Put(Ok(PutOutcome::Created)),
         },
-        WINDOW,
+        WINDOW + 10 * MS,
     );
     assert_eq!(
         outs,
         vec![Output::Ack {
             tag: ClientTag(1),
-            outcome: committed(3)
+            outcome: committed(1)
         }]
     );
-    assert_eq!(owner.index().last_segment(), SegNo(3));
-}
-
-#[test]
-fn zombie_committed_op_in_our_batch_gets_the_zombies_outcome() {
-    // A client's op reached the zombie and then, resubmitted, us. The zombie's segment
-    // commits it first: our batch must drop it and ack the zombie's outcome.
-    let log = build_log(&ns(), &[SegSpec::puts(1, vec![(1, "a", b"1")])]);
-    let zombie = build_next(
-        &ns(),
-        2,
-        1,
-        log[0].hash,
-        &SegSpec::puts(1, vec![(9, "z", b"z")]),
-        2,
-    );
-    let shared = zombie.segment.entries[0].op_id;
-    let mut s = ScriptedStorage::new();
-    s.insert_log(&ns(), &log);
-    let mut owner = Owner::new_serving_unfenced(cfg(), ns(), US, replay_all(&log), Epoch(2), s.now);
-    s.on(is_seg_put(2), landing(zombie, 2));
-
-    s.submit(
-        &mut owner,
-        op_with_id(shared, vec![("z", put(b"z"))], vec![]),
-        ClientTag(1),
-    );
-    s.submit(&mut owner, put_op(2, "q", b"q"), ClientTag(2));
-    s.run(&mut owner);
-
-    assert_eq!(s.closed, None);
-    assert_eq!(
-        s.acks,
-        vec![(ClientTag(1), committed(2)), (ClientTag(2), committed(3))]
-    );
-    let s3 = seg_at(&s, 3);
-    assert_eq!(
-        s3.entries.iter().map(|e| e.op_id).collect::<Vec<_>>(),
-        vec![oid(2)]
-    );
+    assert_eq!(owner.index().last_segment(), SegNo(1));
 }
 
 #[test]

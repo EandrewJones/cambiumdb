@@ -132,9 +132,6 @@ pub(crate) struct FenceState {
 /// also the set of pending `op_id`s: a duplicate attaches its tag there and never enters a
 /// batch. An op leaves `waiters` exactly when it is acked.
 pub(crate) struct ServingState {
-    /// Our landed fence's slot. The slot rule absorbs a lower epoch found before it and closes
-    /// `Corrupt` on one after it. `None` only in tests (`Owner::new_serving_unfenced`).
-    pub(crate) fence_slot: Option<SegNo>,
     pub(crate) building: Batch,
     pub(crate) inflight: Option<InFlight>,
     /// Pending op_id -> the client tags to ack once its outcome is durable (the original's
@@ -143,9 +140,8 @@ pub(crate) struct ServingState {
 }
 
 impl ServingState {
-    pub(crate) fn new(fence_slot: Option<SegNo>) -> Self {
+    pub(crate) fn new() -> Self {
         ServingState {
-            fence_slot,
             building: Batch::default(),
             inflight: None,
             waiters: BTreeMap::new(),
@@ -160,8 +156,7 @@ pub(crate) struct PathState {
     pub(crate) live: bool,
 }
 
-/// The validation verdict for an op, decided on arrival. Task 9 may flip it when a zombie's
-/// segment is absorbed, so the op itself is kept alongside it.
+/// The validation verdict for an op, decided on arrival and final for its batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Commit,
@@ -197,7 +192,7 @@ impl Batch {
 /// segment put is first issued.
 pub(crate) struct InFlight {
     pub(crate) slot: SegNo,
-    /// The frozen ops, kept for Task 9's revalidation and for acks on close.
+    /// The frozen ops, kept for acks on close.
     pub(crate) ops: Vec<BatchOp>,
     pub(crate) overlay: BTreeMap<Path, PathState>,
     /// The segment with final seqs; inline ranges are filled in when it is encoded.

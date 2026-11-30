@@ -11,9 +11,15 @@
 //! | `None`                               | re-put the identical bytes after backoff           |
 //! | our epoch, another token             | `Closed(Corrupt)`                                  |
 //! | a higher epoch                       | `Closed(Fenced)`; both batches acked `NotCommitted`|
-//! | a lower epoch, before our fence      | replay it; the phase re-freezes at `s + 1`         |
-//! | a lower epoch, after our fence       | `Closed(Corrupt)`                                  |
+//! | a lower epoch, writing our fence     | replay it; freeze a new fence at `s + 1`           |
+//! | a lower epoch, at a batch slot       | `Closed(Corrupt)`                                  |
 //! | the Get fails                        | retry it after backoff (`take_read`)               |
+//!
+//! A lower epoch can only win a slot before our fence lands: a predecessor puts only at the
+//! slot after its own last successful write, and every slot above our fence needs the fence
+//! slot first, where the predecessor's own slot rule meets our higher epoch and fences it. So
+//! absorbing happens only while writing the fence, when no batches exist; a lower epoch at a
+//! batch slot means storage broke its contract.
 //!
 //! Only one of {put, slot Get, re-put timer} exists for the awaited slot at any time, and no
 //! put for `s + 1` is frozen until `s` resolves. A response for anything else (an abandoned
@@ -36,8 +42,8 @@ struct Awaited {
     slot: SegNo,
     writer: WriterToken,
     bytes: Bytes,
-    /// Our landed fence's slot, if it has landed. `None` while the fence itself is awaited.
-    fence_slot: Option<SegNo>,
+    /// Whether a predecessor's segment found here is absorbed: only for the fence itself.
+    absorbable: bool,
 }
 
 /// What the slot rule makes of a successful read of the awaited slot.
@@ -55,7 +61,7 @@ impl Owner {
                 slot: f.slot,
                 writer: f.segment.header.writer,
                 bytes: f.bytes.clone(),
-                fence_slot: None,
+                absorbable: true,
             }),
             Phase::Serving(st) => {
                 let f = st.inflight.as_ref()?;
@@ -64,7 +70,7 @@ impl Owner {
                     slot: f.slot,
                     writer: f.segment.header.writer,
                     bytes: put.bytes.clone(),
-                    fence_slot: st.fence_slot,
+                    absorbable: false,
                 })
             }
             _ => None,
@@ -141,15 +147,12 @@ impl Owner {
                 s.0
             )));
         }
-        if let Some(f) = a.fence_slot {
-            if s > f {
-                // A predecessor's put at s needs s - 1 first, and s - 1 >= our fence is ours or
-                // after it: its own slot rule would have fenced it.
-                return Err(corrupt(format!(
-                    "slot {} holds epoch {} after our fence at slot {}",
-                    s.0, h.epoch.0, f.0
-                )));
-            }
+        if !a.absorbable {
+            // A batch slot is above our landed fence: no predecessor can have reached it.
+            return Err(corrupt(format!(
+                "slot {} holds epoch {} after our fence",
+                s.0, h.epoch.0
+            )));
         }
         let hash = segment_hash(&bytes);
         Ok(SlotRead::Predecessor(seg, hash))
@@ -164,18 +167,13 @@ impl Owner {
         }
     }
 
-    /// A predecessor won the awaited slot: replay its segment as history (progress, so the
-    /// backoff resets), then let the phase re-freeze at the next slot.
+    /// A predecessor won our fence's slot: replay its segment as history (progress; entering
+    /// the new fence phase resets the backoff), then freeze a new fence at the next slot.
     fn absorb(&mut self, seg: Segment, hash: [u8; 32]) {
         if let Err(e) = self.index.apply_chained(&seg, hash) {
             return self.close(corrupt(e.reason));
         }
-        self.backoff.reset();
-        match self.phase {
-            Phase::WriteFence(_) => self.start_fence(),
-            Phase::Serving(_) => self.refreeze_after_absorb(),
-            _ => {}
-        }
+        self.start_fence();
     }
 
     /// A higher epoch holds the awaited slot, so none of our pending ops is in the log: the

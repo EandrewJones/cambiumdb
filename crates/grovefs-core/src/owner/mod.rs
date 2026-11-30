@@ -107,39 +107,12 @@ impl Owner {
         epoch: Epoch,
         now: Instant,
     ) -> Owner {
-        let fence_slot = Some(index.last_segment());
         let mut owner = Owner::blank(
             config,
             ns,
             instance,
             index,
-            Phase::Serving(Box::new(state::ServingState::new(fence_slot))),
-            now,
-        );
-        owner.epoch = epoch;
-        owner
-    }
-
-    /// Like `new_serving`, but with no fence of ours on record, so a lower epoch found at a
-    /// batch's slot counts as a predecessor that won it before our fence (absorb, revalidate,
-    /// retry at the next slot). A real owner serves only once its fence has landed, and no
-    /// predecessor can write past that fence, so this is the only way to exercise batch
-    /// revalidation on absorb.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_serving_unfenced(
-        config: OwnerConfig,
-        ns: Namespace,
-        instance: InstanceId,
-        index: Index,
-        epoch: Epoch,
-        now: Instant,
-    ) -> Owner {
-        let mut owner = Owner::blank(
-            config,
-            ns,
-            instance,
-            index,
-            Phase::Serving(Box::new(state::ServingState::new(None))),
+            Phase::Serving(Box::new(state::ServingState::new())),
             now,
         );
         owner.epoch = epoch;

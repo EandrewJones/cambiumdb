@@ -15,9 +15,7 @@
 //!   token, and moves large content to `blob/<sha256>`. Blobs are put first; the segment put at
 //!   `last + 1` follows once all of them are stored.
 //! - **`Created`** applies the segment to the index and acks every op of the batch. Any other
-//!   answer goes to the slot rule (resolve.rs). When a predecessor's segment is absorbed there,
-//!   both batches are revalidated and the in-flight one is re-frozen at the next slot
-//!   (`refreeze_after_absorb`).
+//!   answer goes to the slot rule (resolve.rs).
 use super::state::{
     Batch, BatchOp, FrozenPut, InFlight, PathState, Phase, Purpose, ServingState, Verdict,
 };
@@ -223,14 +221,6 @@ impl Owner {
     }
 
     fn add_to_building(&mut self, op: Op, tag: ClientTag, verdict: Verdict, size: u64) {
-        if let Some(st) = self.serving_mut() {
-            st.waiters.insert(op.op_id, vec![tag]);
-        }
-        self.push_building(op, verdict, size);
-    }
-
-    /// Appends an op (already in `waiters`) to the building batch and its overlay.
-    fn push_building(&mut self, op: Op, verdict: Verdict, size: u64) {
         let due = Instant(self.now.0.saturating_add(self.config.window_us));
         let committed_seq = self.index.last_seq();
         let Some(st) = self.serving_mut() else {
@@ -255,6 +245,7 @@ impl Owner {
             }
         }
         b.bytes = b.bytes.saturating_add(size);
+        st.waiters.insert(op.op_id, vec![tag]);
         b.ops.push(BatchOp { op, verdict });
     }
 
@@ -517,56 +508,5 @@ impl Owner {
         for (tag, outcome) in acks {
             self.ack(tag, outcome);
         }
-    }
-
-    // ---- after an absorbed predecessor segment ------------------------------------------
-
-    /// A predecessor's segment now holds the in-flight batch's slot and has been applied to the
-    /// index. The in-flight bytes never landed, so they are dropped. Every op of both batches is
-    /// re-decided against the new state, in the original order: one the predecessor already
-    /// logged gets that outcome; the others are re-evaluated (verdicts may flip either way).
-    /// The in-flight ops are re-frozen at once, at `last + 1`, with a new writer token; the
-    /// building ops stay building and keep their window.
-    ///
-    /// Caps are not re-checked: both batches fit when formed, and only verdict flips change
-    /// their size estimate.
-    pub(super) fn refreeze_after_absorb(&mut self) {
-        let Some(st) = self.serving_mut() else {
-            return;
-        };
-        let inflight = st.inflight.take();
-        let building = std::mem::take(&mut st.building);
-        for b in inflight.map(|f| f.ops).unwrap_or_default() {
-            self.readmit(b.op);
-        }
-        if self.serving().is_some_and(|st| !st.building.is_empty()) {
-            self.freeze();
-        }
-        for b in building.ops {
-            self.readmit(b.op);
-        }
-        if let Some(st) = self.serving_mut() {
-            if !st.building.is_empty() {
-                st.building.due = building.due;
-            }
-        }
-    }
-
-    /// Re-decides a pending op (its tags stay in `waiters`) and appends it to the building
-    /// batch, or acks it with the outcome the log already holds for its `op_id`.
-    fn readmit(&mut self, op: Op) {
-        if let Some(outcome) = self.index.outcomes().get(&op.op_id).cloned() {
-            let tags = self
-                .serving_mut()
-                .and_then(|st| st.waiters.remove(&op.op_id))
-                .unwrap_or_default();
-            for tag in tags {
-                self.ack(tag, outcome.clone());
-            }
-            return;
-        }
-        let verdict = self.evaluate(&op);
-        let size = entry_size(&op, &verdict, self.config.inline_threshold);
-        self.push_building(op, verdict, size);
     }
 }
