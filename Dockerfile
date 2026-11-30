@@ -7,6 +7,7 @@ ARG FEATURES=""
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto/ proto/
 COPY src/ src/
+COPY crates/ crates/
 RUN cargo build --release --features "${FEATURES}"
 
 FROM ghcr.io/grpc-ecosystem/grpc-health-probe:v0.4.35 AS grpc-health-probe

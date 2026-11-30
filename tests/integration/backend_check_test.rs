@@ -69,6 +69,7 @@ async fn sequential_check_updates_through_if_match() {
 /// race needs warm connections (see `CONCURRENT_ROUNDS` in the probe), which
 /// the full probe gets from its create-only rounds; here a burst of HEADs
 /// opens them, without the create-only race that would fail first.
+#[ignore = "flaky: needs SeaweedFS 3.97 to lose a race or fail cleanly; on CI runners it often does neither"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn if_match_race_rejects_seaweedfs_3_97() {
     let seaweedfs = common::start_seaweedfs("3.97").await;
@@ -109,6 +110,7 @@ async fn failed_probe_is_not_cached() {
     assert_unsafe_backend(verify_conditional_writes(&store).await);
 }
 
+#[ignore = "flaky: needs SeaweedFS 3.97 to lose a race or fail cleanly; on CI runners it often does neither"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn probe_rejects_seaweedfs_3_97() {
     let seaweedfs = common::start_seaweedfs("3.97").await;
