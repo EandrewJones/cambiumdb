@@ -2,9 +2,9 @@
 
 Shared storage that can recover from a compromised writer.
 
-GroveFS is for writers you can't fully trust: field nodes on degraded, intermittent networks (DDIL) and AI agents writing to a common memory. It does not try to stop a Byzantine writer at the door, which is impossible without a quorum. It aims to recover instead: every operation records what it read, so when a writer turns out to be compromised, GroveFS can trace everything that depended on its data, quarantine it, and replay the clean history.
+GroveFS is for writers you can't fully trust: field nodes on degraded, intermittent networks (DDIL) and AI agents writing to a common memory. It does not try to stop a Byzantine writer at the door, which is impossible without a quorum. It aims to recover instead. Every operation records what it read, so when a writer turns out to be compromised, GroveFS can trace everything that depended on its data, quarantine it, and replay the clean history.
 
-> **Status: early.** The foundation, a log engine on object storage, is built and tested under a deterministic simulator. The recovery features (read tracking, taint tracing, quarantine and replay) are not built yet; see the [roadmap](#roadmap).
+> **Status: early.** The foundation, a log engine on object storage, is built and tested under a deterministic simulator. Operations already record what they read; the recovery built on that (taint tracing, quarantine and replay) is not built yet; see the [roadmap](#roadmap).
 
 ## How it works
 
@@ -22,7 +22,7 @@ Each namespace is an append-only, hash-chained log stored in an S3-compatible bu
 | [`grovefs-engine`](crates/grovefs-engine) | Tokio driver and Rust API; demo binary |
 | [`grovefs-sim`](crates/grovefs-sim) | Seeded simulator with fault injection and invariant checks |
 
-Design: the [log engine spec](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md) and the [storage architecture comparison](docs/design/2026-11-29-storage-architecture-comparison.md) that chose it.
+Architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Design: the [log engine spec](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md) and the [storage architecture comparison](docs/design/2026-11-29-storage-architecture-comparison.md) that chose it.
 
 ```bash
 # a multi-path op, a conflict record, an op-id lookup and reading history, on an in-memory bucket
@@ -36,7 +36,7 @@ cargo run --profile sweep -p grovefs-sim -- run --seeds 0..1000
 
 **Done**
 
-- Log engine slice 1: one owner per namespace, multi-path operations with preconditions, conflict records, exactly-once op ids, checkpoints, reading history, and the deterministic simulator.
+- Log engine slice 1: one owner per namespace, multi-path operations with preconditions, conflict records, exactly-once op ids, read sets recorded with every operation, checkpoints, reading history, and the deterministic simulator.
 
 **Next**
 
@@ -46,14 +46,13 @@ cargo run --profile sweep -p grovefs-sim -- run --seeds 0..1000
 
 **The research part**
 
-- Record each operation's read set, giving provenance and lineage for every value.
 - Trace taint from a compromised writer through everything that depended on its data, then quarantine it and replay the clean history.
 - Simulate DDIL networks and adversarial actors, and score consistency, robustness and how well recovery works.
 - Compile the core to WebAssembly for interactive write-ups.
 
 ## The cache-over-S3 service
 
-`src/` holds the service GroveFS started as: an HTTP and gRPC object store with in-process and Redis caches in front of S3. It works, and it is what `docker compose up` and the Docker image run, but it is not part of the direction above; the log engine replaces its storage design. It is documented in [docs/cache-service.md](docs/cache-service.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+`src/` holds the service GroveFS started as: an HTTP and gRPC object store with in-process and Redis caches in front of S3. It works, and it is what `docker compose up` and the Docker image run, but it is not part of the direction above; the log engine replaces its storage design. It is documented in [docs/cache-service.md](docs/cache-service.md) and [docs/cache-service-architecture.md](docs/cache-service-architecture.md).
 
 ## Development
 

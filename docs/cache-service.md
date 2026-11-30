@@ -2,16 +2,16 @@
 
 This is the service in `src/`: a path-addressed object store that serves objects over HTTP or gRPC through a tiered cache (in-process, then Redis) in front of an S3-compatible bucket. It works and is tested, and it is what `docker compose up` and the Docker image run.
 
-It is **not** where GroveFS is going. The log engine in `crates/` replaces its storage design, and Redis and the cache tiers are not part of that plan. This page documents the service as it is until the engine is wired in; see the [README](../README.md) for the direction and [ARCHITECTURE.md](../ARCHITECTURE.md) for how the service works inside.
+It is **not** where GroveFS is going. The log engine in `crates/` replaces its storage design, and Redis and the cache tiers are not part of that plan. This page documents the service as it is until the engine is wired in; see the [README](../README.md) for the direction and [cache-service-architecture.md](cache-service-architecture.md) for how the service works inside.
 
 ## Features
 
 - **Filesystem-like API:** read, write, delete, exists, list by prefix, batch read/write; identical over HTTP (axum, OpenAPI at `/api-docs/openapi.json`) and gRPC (tonic, server-streaming batch reads).
 - **Three tiers:** in-process LRU (moka) → Redis → S3. Reads fall through and backfill; writes commit to S3 before caching (write-behind is accepted but currently synchronous).
 - **Caller-controlled caching:** TTL, size limit, write mode and cache bypass are per-request parameters. GroveFS never interprets paths or content.
-- **Optimistic concurrency:** every write commits through an S3 conditional put, so `if_version` conditional writes are atomic and per-path versions are durable and monotonic (they live in S3, not Redis). See [known limitations](../ARCHITECTURE.md#known-limitations) for the remaining caveats.
+- **Optimistic concurrency:** every write commits through an S3 conditional put, so `if_version` conditional writes are atomic and per-path versions are durable and monotonic (they live in S3, not Redis). See [known limitations](cache-service-architecture.md#known-limitations) for the remaining caveats.
 - **Operational safety:** Redis circuit breaker with S3 fallback, pub/sub L1 invalidation across instances, hot-path detection.
-- **Bring your own bucket:** AWS S3, or an S3-compatible store via `GROVEFS_S3_ENDPOINT`, provided it enforces conditional writes. GroveFS checks this at startup and refuses to run on a store that does not (see [Configuration](#configuration)). GroveFS stores objects in its own framed format, so the bucket must be dedicated to GroveFS and read only through its API (see [Storage format](../ARCHITECTURE.md#storage-format)).
+- **Bring your own bucket:** AWS S3, or an S3-compatible store via `GROVEFS_S3_ENDPOINT`, provided it enforces conditional writes. GroveFS checks this at startup and refuses to run on a store that does not (see [Configuration](#configuration)). GroveFS stores objects in its own framed format, so the bucket must be dedicated to GroveFS and read only through its API (see [Storage format](cache-service-architecture.md#storage-format)).
 - **Observability:** `tracing` logs and Prometheus metrics at `/metrics`. Sentry is an optional cargo feature.
 
 ## Quick start
