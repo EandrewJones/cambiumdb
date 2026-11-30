@@ -381,3 +381,28 @@ fn short_lived_owners_keep_the_tail_bounded() {
         "cold start fetched {max_tail_gets} log objects"
     );
 }
+
+#[test]
+fn checkpoint_does_not_block_commit_in_flight() {
+    let (mut s, mut owner) = start(cfgf(1));
+    s.on(is_ckpt_put, Action::Hold);
+    commit_one(&mut s, &mut owner, 1);
+    assert_eq!(s.held_count(), 1, "the checkpoint put is outstanding");
+    assert_eq!(s.acks.len(), 1);
+
+    // Further commits proceed while the checkpoint is held, and start no second checkpoint.
+    commit_one(&mut s, &mut owner, 2);
+    commit_one(&mut s, &mut owner, 3);
+    assert_eq!(s.acks.len(), 3, "segment puts were not delayed");
+    assert!(s.objects.contains_key(&keys::log(&ns(), SegNo(4))));
+    assert_eq!(ckpt_puts(&s), 1, "at most one checkpoint in flight");
+    assert_eq!(s.closed, None);
+
+    // Releasing it lands the (older) checkpoint; the next commit starts a new one.
+    s.release_held();
+    s.run(&mut owner);
+    assert!(s.objects.contains_key(&ckpt_key(2)));
+    commit_one(&mut s, &mut owner, 4);
+    assert_eq!(ckpt_puts(&s), 2);
+    assert!(s.objects.contains_key(&ckpt_key(5)));
+}
