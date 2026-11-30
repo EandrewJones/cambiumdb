@@ -6,7 +6,9 @@
 //!
 //! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic,
 //! `commit` serving (S5-S8: group commit, blobs, acks, exactly-once), and `resolve` the slot
-//! rule shared by every segment put and the op deadlines (S9-S10).
+//! rule shared by every segment put and the op deadlines (S9-S10), and `checkpoint` the
+//! checkpointer side machine (S11).
+mod checkpoint;
 mod commit;
 mod recovery;
 mod resolve;
@@ -15,14 +17,23 @@ mod state;
 use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
+use checkpoint::Checkpointer;
 use state::{Backoff, Phase, Purpose, Timer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
-    Submit { op: Op, tag: ClientTag },
+    /// `tag` must be unique per submission: the owner acks each tag once, and reusing a tag
+    /// that is still open (unacked) is a caller bug (a `debug_assert!` in debug builds).
+    Submit {
+        op: Op,
+        tag: ClientTag,
+    },
     Tick,
-    Storage { req: ReqId, resp: StorageResponse },
+    Storage {
+        req: ReqId,
+        resp: StorageResponse,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +83,7 @@ pub struct Owner {
     open: BTreeSet<ClientTag>,
     /// `(received + op_deadline_us, tag)` in arrival order, hence in deadline order.
     deadlines: VecDeque<(Instant, ClientTag)>,
+    checkpointer: Checkpointer,
 }
 
 impl Owner {
@@ -145,6 +157,7 @@ impl Owner {
             queued_submits: VecDeque::new(),
             open: BTreeSet::new(),
             deadlines: VecDeque::new(),
+            checkpointer: Checkpointer::default(),
         }
     }
 
@@ -159,7 +172,9 @@ impl Owner {
 
     /// The durable outcome of `op_id`: `Committed` or `Conflict` once the segment recording it
     /// is durable (or was found in the log). `None` for an op that is unknown or still pending,
-    /// including one already acked `Unknown` at its deadline that is still being resolved.
+    /// including one already acked `Unknown` at its deadline that is still being resolved. After
+    /// the owner closes, `None` may persist for an op whose put was issued: the client must
+    /// resubmit to a new owner, where exactly-once dedups it.
     pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
         self.index.outcomes().get(op_id).cloned()
     }
@@ -293,6 +308,9 @@ impl Owner {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     self.on_slot_read(s, got);
                 }
+            }
+            (Purpose::PutCkpt(_) | Purpose::VerifyCkpt(_), resp) => {
+                self.on_checkpoint_response(purpose, resp)
             }
             (purpose, resp) if matches!(self.phase, Phase::Serving(_)) => {
                 self.on_serving_response(purpose, request, resp)

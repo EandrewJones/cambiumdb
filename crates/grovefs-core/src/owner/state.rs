@@ -51,6 +51,9 @@ pub(crate) enum Purpose {
     PutBlob([u8; 32]),
     /// The slot rule's Get after a non-`Created` segment put.
     GetSlot(SegNo),
+    /// The checkpointer's put of `ckpt/<s>`, and the Get that settles it.
+    PutCkpt(SegNo),
+    VerifyCkpt(SegNo),
 }
 
 /// A request to (re)issue once `due` has passed.
@@ -76,7 +79,9 @@ impl Backoff {
         let d = self
             .next_us
             .unwrap_or(cfg.backoff_initial_us)
-            .min(cfg.backoff_max_us);
+            .min(cfg.backoff_max_us)
+            // A zero delay would double to zero forever: treat 0 as 1 us.
+            .max(1);
         self.next_us = Some(d.saturating_mul(2).min(cfg.backoff_max_us));
         d
     }
@@ -208,4 +213,21 @@ pub(crate) struct FrozenPut {
     pub(crate) bytes: Bytes,
     pub(crate) hash: [u8; 32],
     pub(crate) filled: Segment,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_initial_backoff_still_grows() {
+        let cfg = OwnerConfig {
+            backoff_initial_us: 0,
+            backoff_max_us: 8,
+            ..OwnerConfig::default()
+        };
+        let mut b = Backoff::new();
+        let got: Vec<u64> = (0..6).map(|_| b.next(&cfg)).collect();
+        assert_eq!(got, vec![1, 2, 4, 8, 8, 8]);
+    }
 }

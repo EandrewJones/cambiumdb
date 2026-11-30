@@ -436,12 +436,12 @@ impl Owner {
         let Some(st) = self.serving() else {
             return;
         };
-        let Some((filled, hash)) = st
+        let Some((filled, hash, len)) = st
             .inflight
             .as_ref()
             .filter(|f| f.slot == slot)
             .and_then(|f| f.put.as_ref())
-            .map(|p| (p.filled.clone(), p.hash))
+            .map(|p| (p.filled.clone(), p.hash, p.bytes.len()))
         else {
             // Only our in-flight slot's put is ever issued, and only after it was encoded.
             debug_assert!(
@@ -474,6 +474,7 @@ impl Owner {
             self.ack(tag, outcome);
         }
         self.backoff.reset();
+        self.checkpoint_after_commit(len);
     }
 
     /// Acks every op of both batches, in-flight first, then building, each in arrival order:

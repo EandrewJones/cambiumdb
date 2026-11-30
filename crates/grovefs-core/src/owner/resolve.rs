@@ -188,7 +188,8 @@ impl Owner {
 
     /// Opens a submission's deadline.
     pub(super) fn open_submission(&mut self, tag: ClientTag) {
-        self.open.insert(tag);
+        let fresh = self.open.insert(tag);
+        debug_assert!(fresh, "client tag {tag:?} reused while still open");
         if self.config.op_deadline_us == u64::MAX {
             return; // No deadline.
         }
