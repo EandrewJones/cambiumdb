@@ -1,6 +1,6 @@
 # Log engine, slice 1: design
 
-**Date:** 2026-11-29 · **Status:** draft for approval (revision 3: AWS measurements) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
+**Date:** 2026-11-29 · **Status:** approved by the user 2026-11-29 (revision 4: parallel probing, object_store, no manifest) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
 
 **Revision 2** folds in a builder check and a *Philosophy of Software Design* review. §9 lists what changed and why.
 
@@ -66,7 +66,7 @@ Success means:
 | Crate | Contents | Depends on |
 |---|---|---|
 | `grovefs-core` | Storage vocabulary (§5.2), data model, segment and checkpoint encoding, pure `Index` and `replay`, the `Owner` state machine, conformance properties as trace checks | `bytes`, `serde`, an encoding crate, `sha2`, `crc32c` (no I/O) |
-| `grovefs-storage` | Async `Storage` trait over core's vocabulary; `Memory`, `LocalFs` and `S3` backends; the conformance test suite | core, tokio, aws-sdk-s3 |
+| `grovefs-storage` | Async `Storage` trait over core's vocabulary; `Memory`, `LocalFs` and `S3` backends; the conformance test suite | core, tokio, object_store |
 | `grovefs-engine` | Tokio driver: one task per open namespace, executes storage requests, owns the content cache; the Rust API | core, storage |
 | `grovefs-sim` | Seeded scheduler, fault-injecting storage model, workload generator, invariant checker, run/replay CLI | core only |
 
@@ -101,7 +101,8 @@ In `grovefs-storage`: `trait Storage { async fn execute(&self, req: StorageReque
 - **Backends:**
   - `Memory`: a map behind a mutex.
   - `LocalFs`: `O_CREAT|O_EXCL`, write, fsync the file and its directory.
-  - `S3`: aws-sdk-s3 directly, using `If-None-Match: *`. Works with general-purpose buckets, directory buckets and SeaweedFS.
+  - `S3`: the `object_store` crate (Apache Arrow; MIT/Apache-2.0, same as GroveFS), using `PutMode::Create` (`If-None-Match: *`) with `S3ConditionalPut::ETagMatch`. Its internal retries are disabled (`max_retries = 0`), and a timed-out or interrupted put is mapped to `Ambiguous`. That keeps ambiguity resolution in core, where the simulator exercises it. It works with general-purpose buckets, directory buckets (`s3_express`) and SeaweedFS.
+  - **Verify first.** The plan's first storage task runs the conformance suite against SeaweedFS and checks that a timed-out put surfaces as `Ambiguous`. If either fails, the S3 backend falls back to `aws-sdk-s3`. Nothing above the `Storage` trait changes either way.
 - **No mutable manifest and no `delete`.** All objects are written once.
 - **Conformance properties.** Written once in core as checks over a request/response trace, run by the test suite against every backend (S3 via SeaweedFS testcontainers in CI) and by the simulator against its model:
   1. With N writers racing `PutIfAbsent` on one key, exactly one gets `Created`.
@@ -158,7 +159,13 @@ In `grovefs-storage`: `trait Storage { async fn execute(&self, req: StorageReque
   - the epoch;
   - the `op_id → outcome` set;
   - a CRC32C.
-- **Finding state without ordered listing.** `List ckpt/` and `List epoch/` return few keys, which the core sorts. The log tail is found by **probing**: `Get log/<c+1>`, `<c+2>`, … until `None`. The log is dense, so this needs no list order and works on S3 Express.
+- **Finding state without ordered listing.** `List ckpt/` and `List epoch/` return few keys, which the core sorts. The log tail is found by **windowed parallel probing**:
+  - The owner keeps up to `probe_window` Gets in flight (default 32), but never more than `probe_bytes` of segment data buffered (default 64 MiB).
+  - Segments that arrive out of order wait in a reorder buffer, and are replayed strictly in slot order.
+  - The tail ends at the first slot that returns `None` once every slot before it has been read.
+
+  The log is dense, so this needs no list order and works on S3 Express. The work is O(tail), and the tail is bounded by the checkpoint interval. Latency is about tail ÷ window round trips: roughly 0.8 s on S3 Standard for a full 1,000-segment tail. CPU cost is the same as sequential reads. Memory is bounded by `probe_bytes`, and small field nodes can lower both settings.
+- **No manifest, not even a hint, in this slice.** A Delta-style `_last_checkpoint` hint could be added later to skip listing `ckpt/`. It would be non-authoritative and would not change the format.
 
 ### 5.5 Core: `Index`, `replay`, and `Owner`
 
@@ -199,7 +206,7 @@ owner.outcome(op_id) -> Option<Outcome>;
 
 **Recovery:**
 1. List `epoch/` and claim `max + 1` with `PutIfAbsent`. On `AlreadyExists`, re-list and try again.
-2. List `ckpt/`, load the latest checkpoint, probe the log tail, and `replay`. Verify each segment's CRC and the hash chain.
+2. List `ckpt/`, load the latest checkpoint, probe the log tail with windowed parallel Gets (§5.4), and `replay` in slot order. Verify each segment's CRC and the hash chain.
 3. If any replayed segment carries an epoch higher than ours, close with `Fenced`.
 4. Write a **fence segment** (empty, with our epoch) at the next slot, then accept submissions.
 
@@ -311,7 +318,8 @@ Not measured: cross-AZ clients, contended `If-Match` (irrelevant to this design)
 - Exactly-once is unconditional, with `op_id`s persisted in checkpoints until a retention slice bounds them by `Seq`.
 - `content_type` becomes opaque metadata.
 - Defaults, confirmed against the measurements in §6: W = 10 ms (with a per-backend override), 16 KiB inline threshold, 30 s op deadline, a checkpoint every 1,000 segments or 256 MiB.
-- The S3 backend uses aws-sdk-s3 directly, not the `object_store` crate.
+- The S3 backend uses `object_store`, with retries off and timeouts mapped to `Ambiguous`. If the first storage task's verification fails, it falls back to aws-sdk-s3.
+- Recovery probes the log tail in parallel, capped by both count and bytes.
 - Segments are hash-chained now; signatures come in a later slice.
 
 ## 9. Changes in revision 2
