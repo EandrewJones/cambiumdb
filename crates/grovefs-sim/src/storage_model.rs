@@ -1,0 +1,187 @@
+//! In-memory object store with latency and fault injection that records a conformance trace.
+use crate::faults::{roll, unit, Fault, FaultRates};
+use bytes::Bytes;
+use grovefs_core::conformance::TraceEvent;
+use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
+use grovefs_core::types::Instant;
+use rand_chacha::ChaCha8Rng;
+use std::collections::BTreeMap;
+
+/// z-score of the 99th percentile of a standard normal.
+const Z99: f64 = 2.326_347_874;
+
+/// Per-backend request latency, in microseconds, modelled as a log-normal distribution whose
+/// median is the p50 and whose 99th percentile is the p99. Lists use the get latency.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatencyProfile {
+    pub put_p50_us: u64,
+    pub put_p99_us: u64,
+    pub get_p50_us: u64,
+    pub get_p99_us: u64,
+}
+
+impl LatencyProfile {
+    /// Put p50 1.6 ms is from spec §6. The other three values were not measured there and are
+    /// assumptions for a local, no-network-hop store.
+    pub fn seaweedfs_local() -> LatencyProfile {
+        LatencyProfile {
+            put_p50_us: 1_600,
+            put_p99_us: 4_000,
+            get_p50_us: 1_000,
+            get_p99_us: 3_000,
+        }
+    }
+
+    /// Put 26.5/40.5 ms is from spec §6; get 22/38 ms is the figure given for the task.
+    pub fn s3_standard() -> LatencyProfile {
+        LatencyProfile {
+            put_p50_us: 26_500,
+            put_p99_us: 40_500,
+            get_p50_us: 22_000,
+            get_p99_us: 38_000,
+        }
+    }
+
+    /// Put 7.4/8.3 ms is from spec §6; get is not measured there, so it is assumed to match.
+    pub fn s3_express() -> LatencyProfile {
+        LatencyProfile {
+            put_p50_us: 7_400,
+            put_p99_us: 8_300,
+            get_p50_us: 7_400,
+            get_p99_us: 8_300,
+        }
+    }
+
+    pub(crate) fn sample_us(&self, rng: &mut ChaCha8Rng, is_put: bool) -> u64 {
+        let (p50, p99) = if is_put {
+            (self.put_p50_us, self.put_p99_us)
+        } else {
+            (self.get_p50_us, self.get_p99_us)
+        };
+        let (p50, p99) = (p50.max(1) as f64, p99.max(p50) as f64);
+        let sigma = (p99 / p50).ln() / Z99;
+        // Box-Muller, always two draws.
+        let u1 = 1.0 - unit(rng);
+        let u2 = unit(rng);
+        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+        ((p50 * (sigma * z).exp()).round() as u64).max(1)
+    }
+}
+
+/// What the model decided about a request when it was issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Issued {
+    pub latency_us: u64,
+    pub fault: Fault,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageModel {
+    objects: BTreeMap<Key, Bytes>,
+    trace: Vec<TraceEvent>,
+    latency: LatencyProfile,
+    faults: FaultRates,
+}
+
+impl StorageModel {
+    pub fn new(latency: LatencyProfile, faults: FaultRates) -> StorageModel {
+        StorageModel {
+            objects: BTreeMap::new(),
+            trace: Vec::new(),
+            latency,
+            faults,
+        }
+    }
+
+    pub fn objects(&self) -> &BTreeMap<Key, Bytes> {
+        &self.objects
+    }
+
+    pub fn contains(&self, key: &Key) -> bool {
+        self.objects.contains_key(key)
+    }
+
+    pub fn trace(&self) -> &[TraceEvent] {
+        &self.trace
+    }
+
+    /// Draws the fault and latency for a request. Exactly three random draws.
+    pub fn issue(&self, rng: &mut ChaCha8Rng, request: &StorageRequest) -> Issued {
+        let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
+        let fault = roll(&self.faults, rng, is_put);
+        let latency_us = self.latency.sample_us(rng, is_put);
+        Issued { latency_us, fault }
+    }
+
+    /// Applies the request at its completion time, records the trace event and returns the
+    /// response. The effect point lies inside [start, end], as the checker requires.
+    pub fn complete(
+        &mut self,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+        end: Instant,
+    ) -> StorageResponse {
+        let resp = match (&request, fault) {
+            (_, Fault::Transient) => transient(&request),
+            (StorageRequest::PutIfAbsent { .. }, Fault::PutAmbiguousNotLanded) => {
+                StorageResponse::Put(Err(StorageError::Ambiguous))
+            }
+            (StorageRequest::PutIfAbsent { .. }, Fault::PutLandsButAmbiguous) => {
+                self.apply(&request);
+                StorageResponse::Put(Err(StorageError::Ambiguous))
+            }
+            _ => self.apply(&request),
+        };
+        self.trace.push(TraceEvent {
+            req: request,
+            resp: resp.clone(),
+            start,
+            end,
+        });
+        resp
+    }
+
+    fn apply(&mut self, request: &StorageRequest) -> StorageResponse {
+        match request {
+            StorageRequest::PutIfAbsent { key, bytes } => {
+                let outcome = if self.objects.contains_key(key) {
+                    PutOutcome::AlreadyExists
+                } else {
+                    self.objects.insert(key.clone(), bytes.clone());
+                    PutOutcome::Created
+                };
+                StorageResponse::Put(Ok(outcome))
+            }
+            StorageRequest::Get { key, range } => {
+                let got = self.objects.get(key).map(|b| match range {
+                    None => b.clone(),
+                    Some(r) => {
+                        let end = (r.end as usize).min(b.len());
+                        let start = (r.start as usize).min(end);
+                        b.slice(start..end)
+                    }
+                });
+                StorageResponse::Get(Ok(got))
+            }
+            StorageRequest::List { prefix } => {
+                let keys = self
+                    .objects
+                    .keys()
+                    .filter(|k| k.as_str().starts_with(prefix.as_str()))
+                    .cloned()
+                    .collect();
+                StorageResponse::List(Ok(keys))
+            }
+        }
+    }
+}
+
+fn transient(request: &StorageRequest) -> StorageResponse {
+    let e = StorageError::Transient;
+    match request {
+        StorageRequest::PutIfAbsent { .. } => StorageResponse::Put(Err(e)),
+        StorageRequest::Get { .. } => StorageResponse::Get(Err(e)),
+        StorageRequest::List { .. } => StorageResponse::List(Err(e)),
+    }
+}

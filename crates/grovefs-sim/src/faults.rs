@@ -1,0 +1,59 @@
+//! Fault injection rates and the per-request fault roll.
+use rand_chacha::rand_core::RngCore;
+use rand_chacha::ChaCha8Rng;
+
+/// Probabilities per storage request. `put_*` apply to puts only; `transient` applies to all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaultRates {
+    /// The object is stored, but the response is `Err(Ambiguous)`.
+    pub put_lands_but_ambiguous: f64,
+    /// The object is not stored, and the response is `Err(Ambiguous)`.
+    pub put_ambiguous_not_landed: f64,
+    /// The request has no effect, and the response is `Err(Transient)`.
+    pub transient: f64,
+}
+
+impl FaultRates {
+    pub fn none() -> FaultRates {
+        FaultRates {
+            put_lands_but_ambiguous: 0.0,
+            put_ambiguous_not_landed: 0.0,
+            transient: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    None,
+    PutLandsButAmbiguous,
+    PutAmbiguousNotLanded,
+    Transient,
+}
+
+/// Uniform in [0, 1).
+pub fn unit(rng: &mut ChaCha8Rng) -> f64 {
+    (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Always consumes exactly one draw, so the random stream does not depend on the request kind.
+pub fn roll(rates: &FaultRates, rng: &mut ChaCha8Rng, is_put: bool) -> Fault {
+    let u = unit(rng);
+    let mut edge = 0.0;
+    if is_put {
+        edge += rates.put_lands_but_ambiguous;
+        if u < edge {
+            return Fault::PutLandsButAmbiguous;
+        }
+        edge += rates.put_ambiguous_not_landed;
+        if u < edge {
+            return Fault::PutAmbiguousNotLanded;
+        }
+    }
+    edge += rates.transient;
+    if u < edge {
+        Fault::Transient
+    } else {
+        Fault::None
+    }
+}

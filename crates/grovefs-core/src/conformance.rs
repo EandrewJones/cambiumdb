@@ -127,12 +127,39 @@ pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
                         ));
                     }
                 }
-                // Property 5: nothing from nowhere.
-                if got.is_some() && !attempts.iter().any(|p| p.start <= e.end) {
-                    return Err(violation(
-                        5,
-                        format!("Get of never-put key {} returned bytes", key.as_str()),
-                    ));
+                // Property 5: bytes must come from some put to this key that had started.
+                // (An ambiguous put before this Get is judged under property 6 instead.)
+                if let Some(b) = got {
+                    let stores = |p: &&PutAttempt| {
+                        matches!(
+                            p.outcome,
+                            Ok(PutOutcome::Created) | Err(StorageError::Ambiguous)
+                        )
+                    };
+                    let started: Vec<&PutAttempt> =
+                        attempts.iter().filter(|p| p.start <= e.end).collect();
+                    let matched = started
+                        .iter()
+                        .copied()
+                        .filter(stores)
+                        .any(|p| b.as_ref() == slice_range(p.bytes, range));
+                    let ambiguous_before = attempts.iter().any(|p| {
+                        matches!(p.outcome, Err(StorageError::Ambiguous)) && p.end <= e.start
+                    });
+                    // With no Created put, an AlreadyExists answer means unseen bytes pre-existed.
+                    let preexisting = created.is_none()
+                        && started
+                            .iter()
+                            .any(|p| matches!(p.outcome, Ok(PutOutcome::AlreadyExists)));
+                    if !matched && !ambiguous_before && !preexisting {
+                        return Err(violation(
+                            5,
+                            format!(
+                                "Get of {} returned bytes that no put to it wrote",
+                                key.as_str()
+                            ),
+                        ));
+                    }
                 }
             }
             (StorageRequest::List { prefix }, StorageResponse::List(Ok(keys))) => {
@@ -171,19 +198,34 @@ pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
         }
     }
 
-    // Property 6. For each ambiguous put, the Gets after it and before any other put to the
-    // key began must be all-None or all-exactly-its-bytes.
+    // Property 6. After an ambiguous put A, Gets that start after it and end before the next
+    // Created or Ambiguous attempt could take effect must be all-None or all-exactly-A's bytes.
+    // Bytes of an earlier Created or Ambiguous put (a different object that may already hold the
+    // key) are also acceptable and do not count either way. Only Created or Ambiguous attempts
+    // can change what Gets see, so only they end the window.
     for (key, attempts) in &puts {
         for a in attempts
             .iter()
             .filter(|p| matches!(p.outcome, Err(StorageError::Ambiguous)))
         {
+            let can_change = |p: &&PutAttempt| {
+                matches!(
+                    p.outcome,
+                    Ok(PutOutcome::Created) | Err(StorageError::Ambiguous)
+                )
+            };
             let window_end = attempts
                 .iter()
                 .filter(|p| p.idx != a.idx && p.end > a.start)
+                .filter(can_change)
                 .map(|p| p.start)
                 .min();
-            let mut seen: Option<bool> = None; // Some(true) = bytes seen, Some(false) = None seen
+            let earlier: Vec<&PutAttempt> = attempts
+                .iter()
+                .filter(|p| p.idx != a.idx && p.end <= a.start)
+                .filter(can_change)
+                .collect();
+            let mut seen: Option<bool> = None; // Some(true) = A's bytes seen, Some(false) = None seen
             for e in trace {
                 let (StorageRequest::Get { key: gk, range }, StorageResponse::Get(Ok(got))) =
                     (&e.req, &e.resp)
@@ -195,17 +237,18 @@ pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
                 }
                 let present = match got {
                     None => false,
-                    Some(b) => {
-                        if b.as_ref() != slice_range(a.bytes, range) {
-                            return Err(violation(
-                                6,
-                                format!(
-                                    "Get of {} after an ambiguous put returned bytes that are not the put's",
-                                    key.as_str()
-                                ),
-                            ));
-                        }
-                        true
+                    Some(b) if b.as_ref() == slice_range(a.bytes, range) => true,
+                    Some(b) if earlier.iter().any(|p| b.as_ref() == slice_range(p.bytes, range)) => {
+                        continue
+                    }
+                    Some(_) => {
+                        return Err(violation(
+                            6,
+                            format!(
+                                "Get of {} after an ambiguous put returned bytes that are not the put's",
+                                key.as_str()
+                            ),
+                        ))
                     }
                 };
                 match seen {
@@ -221,6 +264,72 @@ pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
                     _ => seen = Some(present),
                 }
             }
+        }
+    }
+
+    // Property 7: monotonic visibility. Objects are create-only and never disappear, so once a
+    // Get returned bytes or a List contained the key, every call starting after that call ended
+    // must see the key too (a full Get must return the same bytes).
+    for obs in trace {
+        let (key, bytes): (&Key, Option<&Bytes>) = match (&obs.req, &obs.resp) {
+            (StorageRequest::Get { key, range: None }, StorageResponse::Get(Ok(Some(b)))) => {
+                (key, Some(b))
+            }
+            (StorageRequest::Get { key, .. }, StorageResponse::Get(Ok(Some(_)))) => (key, None),
+            _ => {
+                if let (StorageRequest::List { .. }, StorageResponse::List(Ok(keys))) =
+                    (&obs.req, &obs.resp)
+                {
+                    for key in keys {
+                        check_monotonic(trace, obs, key, None)?;
+                    }
+                }
+                continue;
+            }
+        };
+        check_monotonic(trace, obs, key, bytes)?;
+    }
+    Ok(())
+}
+
+fn check_monotonic(
+    trace: &[TraceEvent],
+    obs: &TraceEvent,
+    key: &Key,
+    bytes: Option<&Bytes>,
+) -> Result<(), Violation> {
+    for e in trace.iter().filter(|e| e.start >= obs.end) {
+        match (&e.req, &e.resp) {
+            (StorageRequest::Get { key: k, range }, StorageResponse::Get(Ok(got))) if k == key => {
+                let bad = match (got, bytes) {
+                    (None, _) => true,
+                    (Some(g), Some(b)) => g.as_ref() != slice_range(b, range),
+                    (Some(_), None) => false,
+                };
+                if bad {
+                    return Err(violation(
+                        7,
+                        format!(
+                            "Get of {} after it was already observed returned {:?}",
+                            key.as_str(),
+                            got
+                        ),
+                    ));
+                }
+            }
+            (StorageRequest::List { prefix }, StorageResponse::List(Ok(keys)))
+                if key.as_str().starts_with(prefix.as_str()) && !keys.contains(key) =>
+            {
+                return Err(violation(
+                    7,
+                    format!(
+                        "List {} omits {} after it was already observed",
+                        prefix.as_str(),
+                        key.as_str()
+                    ),
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())

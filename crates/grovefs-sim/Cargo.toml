@@ -7,3 +7,5 @@ publish = false
 
 [dependencies]
 grovefs-core = { path = "../grovefs-core" }
+bytes = "1"
+rand_chacha = "0.9"
