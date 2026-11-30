@@ -1,8 +1,8 @@
 # Log engine, slice 1: design
 
-**Date:** 2026-11-29 · **Status:** revision 4 was approved by the user 2026-11-29; revision 5 holds implementation corrections made during execution and is **pending user review** · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
+**Date:** 2026-11-29 · **Status:** revision 4 was approved by the user 2026-11-29; revision 5 holds implementation corrections made during execution and was **reviewed by the user 2026-11-29**: ten items accepted; two open as follow-ups (checkpoint encoding on the commit path, #4; the local-disk cache, #8) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
 
-**Revision 5** (after the build; the code is the ground truth; written during execution, not yet reviewed by the user). It changes:
+**Revision 5** (after the build; the code is the ground truth). It changes:
 - the lower-epoch slot rule: it is absorbed only while writing the fence;
 - `Unknown`: it also covers an owner closing after the batch put was issued;
 - `NotCommitted`: defined as "safe to resubmit";
