@@ -1,6 +1,6 @@
 # Log engine, slice 1: design
 
-**Date:** 2026-11-29 · **Status:** revision 4 was approved by the user 2026-11-29; revision 5 holds implementation corrections made during execution and was **reviewed by the user 2026-11-29**: ten items accepted; two open as follow-ups (checkpoint encoding on the commit path, #4; the local-disk cache, #8) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
+**Date:** 2026-11-29 · **Status:** revision 4 was approved by the user 2026-11-29; revision 5 holds implementation corrections made during execution and was **reviewed by the user 2026-11-29**: ten items accepted; two open as follow-ups (checkpoint encoding on the commit path, deferred to the compaction and retention slice, #9; the local-disk cache, #8) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
 
 **Revision 5** (after the build; the code is the ground truth). It changes:
 - the lower-epoch slot rule: it is absorbed only while writing the fence;
@@ -246,7 +246,7 @@ owner.outcome(op_id) -> Option<Outcome>;
 
 **Deadlines.** If an op's deadline passes (default 30 s) while its slot is still unresolved, the client is acked `Unknown`. The owner keeps resolving, and `outcome(op_id)` reports the truth once it is known. If the owner closes after the op's batch put was issued, the op is acked `Unknown` as well; after close, `outcome` may stay empty and the client resubmits to a new owner. The owner never writes slot `s + 1` until slot `s` is resolved.
 
-**Checkpoints** are written every K segments or M bytes of log (defaults 1,000 and 256 MiB), off the commit path. The count is the whole uncheckpointed tail: recovery seeds it with the segments replayed after the loaded checkpoint plus the owner's fence, and the trigger is checked after each commit. A checkpoint is encoded on the commit path (a latency spike on the driver task every K segments); that is accepted for this slice.
+**Checkpoints** are written every K segments or M bytes of log (defaults 1,000 and 256 MiB), off the commit path. The count is the whole uncheckpointed tail: recovery seeds it with the segments replayed after the loaded checkpoint plus the owner's fence, and the trigger is checked after each commit. A checkpoint is encoded on the commit path (a latency spike on the driver task every K segments); that is accepted for this slice. The fix is a separate checkpointer that builds checkpoints by replaying, so the owner never encodes; it belongs to the compaction and retention slice (#9).
 
 ### 5.6 Driver and Rust API (`grovefs-engine`)
 
