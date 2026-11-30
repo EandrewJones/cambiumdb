@@ -176,12 +176,12 @@ async fn closed_fails_pending_and_future_submits() {
     });
     let h = Driver::spawn(MockMachine::new(script), vec![], storage(), clock());
     let fenced = ClosedBy::Owner(CloseReason::Fenced);
-    let err = h.submit(op(1)).await.unwrap_err();
+    let err = within(h.submit(op(1))).await.unwrap_err();
     assert_eq!(err.reason, fenced);
     assert_eq!(h.closed(), Some(fenced.clone()));
-    assert_eq!(h.submit(op(2)).await.unwrap_err().reason, fenced);
+    assert_eq!(within(h.submit(op(2))).await.unwrap_err().reason, fenced);
     assert_eq!(
-        h.query(|_m: &MockMachine| 1).await.unwrap_err(),
+        within(h.query(|_m: &MockMachine| 1)).await.unwrap_err(),
         QueryError::Closed(grovefs_engine::driver::Closed { reason: fenced })
     );
 }
@@ -196,6 +196,10 @@ async fn query_sees_machine_state() {
 }
 
 const LIMIT: Duration = Duration::from_secs(5);
+
+async fn within<F: std::future::Future>(f: F) -> F::Output {
+    tokio::time::timeout(LIMIT, f).await.expect("timed out")
+}
 
 async fn wait_for_inputs(h: &DriverHandle<MockMachine>, n: usize) {
     tokio::time::timeout(LIMIT, async {
@@ -330,11 +334,11 @@ async fn machine_panic_sets_driver_closed_reason() {
         }
     });
     let h = Driver::spawn(MockMachine::new(script), vec![], storage(), clock());
-    let err = h.submit(op(1)).await.unwrap_err();
+    let err = within(h.submit(op(1))).await.unwrap_err();
     assert_eq!(err.reason, ClosedBy::Driver("panic: boom".into()));
     assert_eq!(h.closed(), Some(ClosedBy::Driver("panic: boom".into())));
     assert_eq!(
-        h.submit(op(2)).await.unwrap_err().reason,
+        within(h.submit(op(2))).await.unwrap_err().reason,
         ClosedBy::Driver("panic: boom".into())
     );
 }
@@ -369,13 +373,17 @@ async fn query_panic_does_not_kill_loop() {
         storage(),
         clock(),
     );
-    let err = h
-        .query(|_m: &MockMachine| -> u8 { panic!("bad query") })
+    let err = within(h.query(|_m: &MockMachine| -> u8 { panic!("bad query") }))
         .await
         .unwrap_err();
     assert_eq!(err, QueryError::Panicked("bad query".into()));
     assert_eq!(h.closed(), None);
-    assert_eq!(h.query(|m: &MockMachine| m.inputs.len()).await.unwrap(), 0);
+    assert_eq!(
+        within(h.query(|m: &MockMachine| m.inputs.len()))
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -431,4 +439,37 @@ async fn many_concurrent_submits_all_resolve() {
         let (n, r) = tokio::time::timeout(LIMIT, t).await.unwrap().unwrap();
         assert_eq!(r.unwrap(), Outcome::Committed { seq: Seq(n) });
     }
+}
+
+#[tokio::test]
+async fn buffered_commands_fail_promptly_during_drain() {
+    let st = GatedStorage::new();
+    let script: Script = Box::new(|input, q| {
+        if let Input::Submit { .. } = input {
+            q.push_back(Output::Closed {
+                reason: CloseReason::Fenced,
+            });
+        }
+    });
+    let h = Driver::spawn(MockMachine::new(script), puts(1), st.clone(), clock());
+    eventually("put to start", || st.started.load(Ordering::SeqCst) == 1).await;
+    // All three are sent before the driver task can run (current-thread
+    // runtime), so the late ones sit in the channel behind the trigger.
+    let trigger = h.submit(op(1));
+    let late_submit = h.submit(op(2));
+    let late_query = h.query(|m: &MockMachine| m.inputs.len());
+    let fenced = ClosedBy::Owner(CloseReason::Fenced);
+    assert_eq!(within(trigger).await.unwrap_err().reason, fenced);
+    assert_eq!(within(late_submit).await.unwrap_err().reason, fenced);
+    assert!(matches!(
+        within(late_query).await.unwrap_err(),
+        QueryError::Closed(_)
+    ));
+    // The put is still blocked: failure did not wait for the drain.
+    assert_eq!(st.completed.load(Ordering::SeqCst), 0);
+    st.gate.add_permits(1);
+    eventually("put to complete", || {
+        st.completed.load(Ordering::SeqCst) == 1
+    })
+    .await;
 }

@@ -301,6 +301,9 @@ impl<M: StateMachine + Send + 'static> Task<M> {
         self.shared.set_closed(reason);
         self.pending.clear();
         self.rx.close();
+        // Commands already buffered would otherwise wait out the drain; dropping
+        // them fails their callers with the reason published above.
+        while self.rx.try_recv().is_ok() {}
         while self.in_flight.next().await.is_some() {}
     }
 
