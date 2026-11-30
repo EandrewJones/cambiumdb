@@ -54,10 +54,18 @@ fn frame(magic: &[u8; 4], body_parts: &[&[u8]], body_len: usize) -> Vec<u8> {
     out
 }
 
-/// Encode a segment. The input `range`s are ignored; `decode_segment` of the result yields each
-/// inline put's exact byte range inside the encoded object (meta stores lengths only, so the
-/// offsets never affect the meta size).
+/// Encode a segment; see [`encode_segment_filled`]. The input `range`s are ignored.
+///
+/// Precondition: every inline payload, and the encoded meta, is smaller than 4 GiB (ranges are
+/// `u32`). Violating it panics; the owner's batch cap (8 MiB) keeps it unreachable.
 pub fn encode_segment(seg: &Segment) -> Bytes {
+    encode_segment_filled(seg).0
+}
+
+/// Encode a segment and return, alongside the bytes, a copy of the segment in which every
+/// `Content::Inline.range` is the exact byte range of that payload inside the returned buffer.
+/// The input `range`s are ignored. Same >4 GiB precondition as [`encode_segment`].
+pub fn encode_segment_filled(seg: &Segment) -> (Bytes, Segment) {
     let mut meta_seg = seg.clone();
     let mut data: Vec<u8> = Vec::new();
     for e in &mut meta_seg.entries {
@@ -76,9 +84,26 @@ pub fn encode_segment(seg: &Segment) -> Bytes {
     }
     let meta = postcard::to_allocvec(&meta_seg).expect("segment serializes");
     let meta_len = u32::try_from(meta.len()).expect("segment meta fits u32");
+    // Meta stores lengths only, so its size (and hence the data offset) is independent of the
+    // absolute ranges assigned below.
+    let mut filled = seg.clone();
+    let mut off = PREFIX + 4 + meta.len();
+    for e in &mut filled.entries {
+        for u in e.updates.values_mut() {
+            if let LoggedUpdate::Put {
+                content: Content::Inline { bytes, range },
+                ..
+            } = u
+            {
+                let start = u32::try_from(off).expect("range fits u32");
+                off += bytes.len();
+                *range = start..u32::try_from(off).expect("range fits u32");
+            }
+        }
+    }
     let ml = meta_len.to_le_bytes();
     let out = frame(SEG_MAGIC, &[&ml, &meta, &data], 4 + meta.len() + data.len());
-    Bytes::from(out)
+    (Bytes::from(out), filled)
 }
 
 pub fn decode_segment(buf: &[u8]) -> Result<Segment, CorruptError> {

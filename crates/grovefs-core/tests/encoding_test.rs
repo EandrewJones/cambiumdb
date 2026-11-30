@@ -218,3 +218,140 @@ fn blob_key_is_lowercase_hex() {
     let k = keys::blob(&ns(), &h);
     assert_eq!(k.as_str(), format!("ns/ns1/blob/ab{}0f", "00".repeat(30)));
 }
+
+#[test]
+fn encode_filled_ranges_match_buffer() {
+    let seg = Segment {
+        header: header(1, 2),
+        entries: vec![entry(1, "a", b"hello"), entry(2, "b", b"world!!")],
+    };
+    let (bytes, filled) = encode_segment_filled(&seg);
+    assert_eq!(bytes, encode_segment(&seg));
+    assert_eq!(decode_segment(&bytes).unwrap(), filled);
+    let mut n = 0;
+    for e in &filled.entries {
+        for u in e.updates.values() {
+            if let LoggedUpdate::Put {
+                content:
+                    Content::Inline {
+                        bytes: payload,
+                        range,
+                    },
+                ..
+            } = u
+            {
+                assert_eq!(
+                    &bytes[range.start as usize..range.end as usize],
+                    &payload[..]
+                );
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(n, 2);
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn golden_inline_segment() -> Segment {
+    let mut updates = BTreeMap::new();
+    updates.insert(
+        p("a"),
+        LoggedUpdate::Put {
+            content: Content::Inline {
+                bytes: Bytes::from_static(b"hi"),
+                range: 0..0,
+            },
+            metadata: BTreeMap::from([("k".to_string(), "v".to_string())]),
+        },
+    );
+    let committed = LogEntry {
+        op_id: OpId([1; 16]),
+        origin: "o".into(),
+        status: LogStatus::Committed { seq: Seq(1) },
+        updates,
+        reads: BTreeMap::new(),
+    };
+    let rejected = LogEntry {
+        op_id: OpId([2; 16]),
+        origin: "o".into(),
+        status: LogStatus::Rejected {
+            record: ConflictRecord {
+                failed: vec![FailedRequirement {
+                    path: p("a"),
+                    required: Requirement::VersionIs(Seq(5)),
+                    actual: Seq(1),
+                    actual_live: true,
+                }],
+            },
+        },
+        updates: BTreeMap::from([(p("b"), LoggedUpdate::Delete)]),
+        reads: BTreeMap::from([(p("a"), Seq(1))]),
+    };
+    Segment {
+        header: header(1, 1),
+        entries: vec![committed, rejected],
+    }
+}
+
+fn golden_checkpoint() -> Checkpoint {
+    Checkpoint {
+        namespace: ns(),
+        segment: SegNo(2),
+        last_seq: Seq(3),
+        last_hash: [4; 32],
+        epoch: Epoch(1),
+        entries: BTreeMap::from([(
+            p("a"),
+            Entry {
+                version: Seq(3),
+                location: Location::Inline {
+                    segment: SegNo(2),
+                    range: 10..12,
+                },
+                metadata: BTreeMap::new(),
+                size: 2,
+            },
+        )]),
+        outcomes: BTreeMap::from([(OpId([1; 16]), Outcome::Committed { seq: Seq(3) })]),
+    }
+}
+
+// Pinned on-disk bytes. If these fail, the stored format changed (field/variant order of a
+// serde type, postcard, or the framing): that breaks every existing segment and checkpoint.
+const GOLDEN_FENCE: &str = "4746534c018c7b01223a000000036e73310703090909090909090909090909090909092a0504050505050505050505050505050505050505050505050505050505050505050500";
+const GOLDEN_INLINE: &str = "4746534c01ffcaf3bf7e000000036e73310703090909090909090909090909090909092a010105050505050505050505050505050505050505050505050505050505050505050201010101010101010101010101010101016f0001010161000000000201016b01760002020202020202020202020202020202016f010101610005010101016201010161016869";
+const GOLDEN_CKPT: &str = "474653430127587200036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0c000201010101010101010101010101010101010003";
+
+#[test]
+fn golden_fence_segment_bytes() {
+    let seg = Segment {
+        header: header(5, 4),
+        entries: vec![],
+    };
+    assert_eq!(hex(&encode_segment(&seg)), GOLDEN_FENCE);
+    assert_eq!(decode_segment(&unhex(GOLDEN_FENCE)).unwrap(), seg);
+}
+
+#[test]
+fn golden_inline_segment_bytes() {
+    let seg = golden_inline_segment();
+    let (bytes, filled) = encode_segment_filled(&seg);
+    assert_eq!(hex(&bytes), GOLDEN_INLINE);
+    assert_eq!(decode_segment(&unhex(GOLDEN_INLINE)).unwrap(), filled);
+}
+
+#[test]
+fn golden_checkpoint_bytes() {
+    let ck = golden_checkpoint();
+    assert_eq!(hex(&encode_checkpoint(&ck)), GOLDEN_CKPT);
+    assert_eq!(decode_checkpoint(&unhex(GOLDEN_CKPT)).unwrap(), ck);
+}
