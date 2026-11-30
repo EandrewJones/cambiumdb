@@ -16,6 +16,7 @@ fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
         paths: 16,
         zombie: false,
         crash_rate: 0.0,
+        max_resubmits: 0,
         max_steps: 1_000_000,
     }
 }
@@ -25,6 +26,7 @@ fn some_faults() -> FaultRates {
         put_lands_but_ambiguous: 0.1,
         put_ambiguous_not_landed: 0.1,
         transient: 0.1,
+        stall: 0.0,
     }
 }
 
@@ -99,7 +101,7 @@ impl StateMachine for Mock {
 }
 
 fn run(seed: u64, ops: u32, faults: FaultRates) -> Sim<Mock> {
-    let mut sim = Sim::new(cfg(seed, ops, faults), |_| Mock::new(vec![]));
+    let mut sim = Sim::new(cfg(seed, ops, faults), |_, _| Mock::new(vec![]));
     sim.run();
     sim
 }
@@ -160,7 +162,7 @@ fn clean_put_creates_object() {
 #[test]
 fn mock_machine_wakeups_fire_in_time_order() {
     let wakes = vec![9_000_000, 3_000_000, 5_000_000, 3_000_000];
-    let mut sim = Sim::new(cfg(3, 1, FaultRates::none()), move |_| {
+    let mut sim = Sim::new(cfg(3, 1, FaultRates::none()), move |_, _| {
         Mock::new(wakes.clone())
     });
     let report = sim.run();
@@ -182,7 +184,7 @@ fn blank_op() -> Op {
 #[test]
 fn stale_completion_after_crash_is_not_delivered_but_effect_applies() {
     // Tag 0 is a put to k/0.
-    let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_| Mock::new(vec![]));
+    let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_, _| Mock::new(vec![]));
     assert!(sim.step()); // the submit; the put is now in flight
     assert!(sim.trace().is_empty());
     sim.crash(0, Instant(0));
@@ -195,7 +197,7 @@ fn stale_completion_after_crash_is_not_delivered_but_effect_applies() {
 
 #[test]
 fn restarted_owner_does_not_receive_dead_owners_responses() {
-    let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_| Mock::new(vec![]));
+    let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_, _| Mock::new(vec![]));
     assert!(sim.step());
     sim.crash(0, Instant(0));
     let fresh = sim.start_owner(Instant(0));
@@ -207,7 +209,7 @@ fn restarted_owner_does_not_receive_dead_owners_responses() {
 
 #[test]
 fn two_owners_req_ids_do_not_collide() {
-    let mk = |_| {
+    let mk = |_, _: &mut _| {
         let (mut m, o) = Mock::new(vec![]);
         m.fixed_req = true;
         (m, o)
@@ -227,7 +229,7 @@ fn two_owners_req_ids_do_not_collide() {
 fn step_cap_stops_run() {
     let mut c = cfg(1, 50, FaultRates::none());
     c.max_steps = 10;
-    let mut sim = Sim::new(c, |_| Mock::new(vec![]));
+    let mut sim = Sim::new(c, |_, _| Mock::new(vec![]));
     let report = sim.run();
     assert_eq!(report.steps, 10);
     assert!(report.hit_step_cap);

@@ -1,5 +1,5 @@
 //! In-memory object store with latency and fault injection that records a conformance trace.
-use crate::faults::{roll, unit, Fault, FaultRates};
+use crate::faults::{roll, unit, Fault, FaultRates, STALL_US};
 use bytes::Bytes;
 use grovefs_core::conformance::TraceEvent;
 use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -101,6 +101,12 @@ impl StorageModel {
         self.objects.contains_key(key)
     }
 
+    /// Replaces an object outside any request, leaving no trace event. Only for tests that
+    /// plant a bug in the store to prove the invariant checker notices.
+    pub fn overwrite(&mut self, key: Key, bytes: Bytes) {
+        self.objects.insert(key, bytes);
+    }
+
     pub fn trace(&self) -> &[TraceEvent] {
         &self.trace
     }
@@ -109,7 +115,10 @@ impl StorageModel {
     pub fn issue(&self, rng: &mut ChaCha8Rng, request: &StorageRequest) -> Issued {
         let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
         let fault = roll(&self.faults, rng, is_put);
-        let latency_us = self.latency.sample_us(rng, is_put);
+        let mut latency_us = self.latency.sample_us(rng, is_put);
+        if fault == Fault::Stall {
+            latency_us += STALL_US;
+        }
         Issued { latency_us, fault }
     }
 

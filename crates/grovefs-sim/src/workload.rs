@@ -14,41 +14,81 @@ pub struct Submission {
     pub op: Op,
 }
 
-/// `cfg.ops` single-path puts spread over `cfg.clients` clients. Each client's arrivals are
-/// spaced by random gaps of up to 2 ms. Tags are unique and equal the op's index.
+/// Each client's arrivals are spaced by random gaps of up to this long.
+const MAX_GAP_US: u64 = 20_000;
+/// Content above the owner's default inline threshold (16 KiB), so it goes to a blob.
+const BLOB_MIN_BYTES: u64 = 16_385;
+
+/// `cfg.ops` ops spread over `cfg.clients` clients. Tags are unique and equal the op's index.
+///
+/// - Each op updates one to three paths (a put, or one time in ten a delete), and a put
+///   carries metadata one time in four and blob-sized content one time in fifty.
+/// - Each updated path gets a requirement two times in three: `Absent`, `Exists`, or a
+///   `VersionIs` drawn from the seqs so far, which is usually stale.
+/// - One op in twenty is a duplicate: an exact copy, same `op_id`, of an earlier op.
 pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
     let clients = cfg.clients.max(1);
     let paths = cfg.paths.max(1);
     let mut next_at = vec![0u64; clients as usize];
-    let mut out = Vec::with_capacity(cfg.ops as usize);
+    let mut out: Vec<Submission> = Vec::with_capacity(cfg.ops as usize);
     for i in 0..cfg.ops {
         let client = (i % clients) as usize;
-        next_at[client] += rng.next_u64() % 2_000;
-        let path = Path::new(&format!("p/{}", rng.next_u64() % u64::from(paths))).expect("valid");
-        let mut content = vec![0u8; 1 + (rng.next_u64() % 64) as usize];
-        rng.fill_bytes(&mut content);
+        next_at[client] += rng.next_u64() % MAX_GAP_US;
+        let at = Instant(next_at[client]);
+        let tag = ClientTag(u64::from(i));
+        if !out.is_empty() && rng.next_u64().is_multiple_of(20) {
+            let earlier = out[(rng.next_u64() % out.len() as u64) as usize].op.clone();
+            out.push(Submission {
+                at,
+                tag,
+                op: earlier,
+            });
+            continue;
+        }
+        let mut requirements = BTreeMap::new();
+        let mut updates = BTreeMap::new();
+        for _ in 0..1 + rng.next_u64() % 3 {
+            let path =
+                Path::new(&format!("p/{}", rng.next_u64() % u64::from(paths))).expect("valid");
+            match rng.next_u64() % 6 {
+                0 => {
+                    requirements.insert(path.clone(), Requirement::Absent);
+                }
+                1 => {
+                    requirements.insert(path.clone(), Requirement::Exists);
+                }
+                2 | 3 => {
+                    let v = Seq(rng.next_u64() % (u64::from(i) + 1));
+                    requirements.insert(path.clone(), Requirement::VersionIs(v));
+                }
+                _ => {}
+            }
+            let update = if rng.next_u64().is_multiple_of(10) {
+                Update::Delete
+            } else {
+                let len = if rng.next_u64().is_multiple_of(50) {
+                    BLOB_MIN_BYTES + rng.next_u64() % 4_096
+                } else {
+                    1 + rng.next_u64() % 64
+                };
+                let mut content = vec![0u8; len as usize];
+                rng.fill_bytes(&mut content);
+                let mut metadata = BTreeMap::new();
+                if rng.next_u64().is_multiple_of(4) {
+                    metadata.insert("k".to_string(), format!("v{}", rng.next_u64() % 100));
+                }
+                Update::Put {
+                    content: Bytes::from(content),
+                    metadata,
+                }
+            };
+            updates.insert(path, update);
+        }
         let mut id = [0u8; 16];
         rng.fill_bytes(&mut id);
-        let mut requirements = BTreeMap::new();
-        match rng.next_u64() % 4 {
-            0 => {
-                requirements.insert(path.clone(), Requirement::Absent);
-            }
-            1 => {
-                requirements.insert(path.clone(), Requirement::VersionIs(Seq(0)));
-            }
-            _ => {}
-        }
-        let updates = BTreeMap::from([(
-            path,
-            Update::Put {
-                content: Bytes::from(content),
-                metadata: BTreeMap::new(),
-            },
-        )]);
         out.push(Submission {
-            at: Instant(next_at[client]),
-            tag: ClientTag(u64::from(i)),
+            at,
+            tag,
             op: Op {
                 op_id: OpId(id),
                 origin: format!("client-{client}"),

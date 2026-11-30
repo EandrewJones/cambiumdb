@@ -2,7 +2,8 @@
 use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha8Rng;
 
-/// Probabilities per storage request. `put_*` apply to puts only; `transient` applies to all.
+/// Probabilities per storage request. `put_*` apply to puts only; `transient` and `stall`
+/// apply to all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaultRates {
     /// The object is stored, but the response is `Err(Ambiguous)`.
@@ -11,7 +12,13 @@ pub struct FaultRates {
     pub put_ambiguous_not_landed: f64,
     /// The request has no effect, and the response is `Err(Transient)`.
     pub transient: f64,
+    /// The request succeeds normally but hangs for `STALL_US` first (a stalled connection),
+    /// long enough to pass the owner's default 30 s op deadline.
+    pub stall: f64,
 }
+
+/// Extra latency of a stalled request.
+pub const STALL_US: u64 = 31_000_000;
 
 impl FaultRates {
     pub fn none() -> FaultRates {
@@ -19,6 +26,7 @@ impl FaultRates {
             put_lands_but_ambiguous: 0.0,
             put_ambiguous_not_landed: 0.0,
             transient: 0.0,
+            stall: 0.0,
         }
     }
 }
@@ -29,6 +37,7 @@ pub enum Fault {
     PutLandsButAmbiguous,
     PutAmbiguousNotLanded,
     Transient,
+    Stall,
 }
 
 /// Uniform in [0, 1).
@@ -52,7 +61,11 @@ pub fn roll(rates: &FaultRates, rng: &mut ChaCha8Rng, is_put: bool) -> Fault {
     }
     edge += rates.transient;
     if u < edge {
-        Fault::Transient
+        return Fault::Transient;
+    }
+    edge += rates.stall;
+    if u < edge {
+        Fault::Stall
     } else {
         Fault::None
     }

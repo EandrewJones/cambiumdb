@@ -1,0 +1,159 @@
+//! The simulator driving the real owner, checked against spec section 5.7's invariants.
+use grovefs_core::encoding::{encode_segment, segment_hash};
+use grovefs_core::keys;
+use grovefs_core::owner::CloseReason;
+use grovefs_core::types::{LogStatus, Outcome, Seq};
+use grovefs_sim::invariants::read_log;
+use grovefs_sim::real::{self, namespace};
+use grovefs_sim::LatencyProfile;
+
+fn profile() -> LatencyProfile {
+    LatencyProfile::s3_standard()
+}
+
+#[test]
+fn seeds_0_to_200_pass_all_invariants() {
+    let mut committed = 0;
+    let mut conflicts = 0;
+    for seed in 0..200 {
+        let report = real::run_seed(seed, profile(), false)
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        assert!(!report.hit_step_cap, "seed {seed} hit the step cap");
+        for (_, outcome, _) in &report.acks {
+            match outcome {
+                Outcome::Committed { .. } => committed += 1,
+                Outcome::Conflict { .. } => conflicts += 1,
+                _ => {}
+            }
+        }
+    }
+    // Not vacuous: the workload both commits and conflicts.
+    assert!(committed > 1_000, "committed {committed}");
+    assert!(conflicts > 1_000, "conflicts {conflicts}");
+}
+
+#[test]
+fn two_owner_seeds_0_to_100_pass_invariant_8() {
+    let mut fenced = 0;
+    let mut logs_with_two_writing_epochs = 0;
+    for seed in 0..100 {
+        let mut cfg = real::sim_config(seed, profile(), true);
+        cfg.crash_rate = 0.0;
+        let run = real::simulate(cfg);
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        fenced += run
+            .report
+            .closed
+            .iter()
+            .filter(|c| **c == CloseReason::Fenced)
+            .count();
+        let log = read_log(run.sim.storage(), &namespace()).expect("log decodes");
+        let mut writing: Vec<u64> = log
+            .iter()
+            .filter(|(s, _)| !s.entries.is_empty())
+            .map(|(s, _)| s.header.epoch.0)
+            .collect();
+        writing.dedup();
+        if writing.len() > 1 {
+            logs_with_two_writing_epochs += 1;
+        }
+    }
+    // Not vacuous: zombies are really fenced, and both owners really write.
+    assert!(fenced > 10, "fenced {fenced}");
+    assert!(
+        logs_with_two_writing_epochs > 10,
+        "two writing epochs in {logs_with_two_writing_epochs} logs"
+    );
+}
+
+#[test]
+fn crash_heavy_seeds_pass_invariant_5() {
+    let mut crashes = 0;
+    let mut crashed_with_state = 0;
+    for seed in 0..50 {
+        let mut cfg = real::sim_config(seed, profile(), false);
+        cfg.crash_rate = 0.01;
+        let run = real::simulate(cfg);
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        crashes += run.sim.dead_machines().len();
+        crashed_with_state += run
+            .sim
+            .dead_machines()
+            .iter()
+            .filter(|m| m.index().last_seq() > Seq(0))
+            .count();
+    }
+    assert!(crashes > 100, "crashes {crashes}");
+    // Not vacuous: many owners died holding committed state that recovery had to reproduce.
+    assert!(
+        crashed_with_state > 30,
+        "crashed with state {crashed_with_state}"
+    );
+}
+
+#[test]
+fn injected_bug_is_caught() {
+    let mut run = real::simulate(real::sim_config(1, profile(), false));
+    run.check().expect("the unmodified run passes");
+    // The bug: an op acked Committed silently vanishes from the log. Drop its entry, renumber
+    // the seqs after it and re-chain every later segment, so the log is still well-formed.
+    let victim = run
+        .report
+        .acks
+        .iter()
+        .find_map(|(tag, o, _)| match o {
+            Outcome::Committed { .. } => Some(run.op_of(*tag).op_id),
+            _ => None,
+        })
+        .expect("some op committed");
+    let ns = namespace();
+    let log = read_log(run.sim.storage(), &ns).expect("log decodes");
+    let mut prev_hash = [0u8; 32];
+    let mut shift = 0u64;
+    for (mut seg, _) in log {
+        // Segments after the victim's start one seq earlier.
+        seg.header.first_seq = Seq(seg.header.first_seq.0 - shift);
+        let before = seg.entries.len();
+        seg.entries.retain(|e| e.op_id != victim);
+        if seg.entries.len() != before {
+            shift = 1;
+        }
+        let mut next = seg.header.first_seq.0;
+        for e in &mut seg.entries {
+            if let LogStatus::Committed { seq } = &mut e.status {
+                *seq = Seq(next);
+                next += 1;
+            }
+        }
+        seg.header.last_seq = Seq(next - 1);
+        seg.header.prev_hash = prev_hash;
+        let bytes = encode_segment(&seg);
+        prev_hash = segment_hash(&bytes);
+        run.sim
+            .storage_mut()
+            .overwrite(keys::log(&ns, seg.header.segment), bytes);
+    }
+    assert_eq!(shift, 1, "the victim was in the log");
+    let v = run.check().expect_err("the dropped op is caught");
+    assert_eq!(v.id, 1, "{}", v.detail);
+    // The rewritten log is still well-formed: only the acks reveal the bug.
+    let log = read_log(run.sim.storage(), &ns).expect("rewritten log decodes and chains");
+    assert!(!log.is_empty());
+}
+
+#[test]
+fn replay_reproduces_identical_trace() {
+    for zombie in [false, true] {
+        let a = real::simulate(real::sim_config(7, profile(), zombie));
+        let b = real::simulate(real::sim_config(7, profile(), zombie));
+        assert!(!a.sim.trace().is_empty());
+        assert_eq!(a.sim.trace(), b.sim.trace());
+        assert_eq!(a.report, b.report);
+        let c = real::simulate(real::sim_config(8, profile(), zombie));
+        assert_ne!(a.sim.trace(), c.sim.trace());
+    }
+}
