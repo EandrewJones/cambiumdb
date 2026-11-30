@@ -81,6 +81,10 @@ The bucket is GroveFS-private: other tools must read and write through the Grove
 
 `Authorization: Bearer <key>` is hashed (SHA-256) and looked up against client policies from `GROVEFS_AUTH_CLIENTS`. A policy can restrict path prefixes, operations (`read`, `write`, `delete`, `invalidate`, `warm`) and maximum write size. HTTP checks happen in the middleware; gRPC and batch requests are checked per path in the handlers. Paths containing `..` are rejected. Keys are resolved through the `SecretResolver` trait: environment variables by default, AWS SSM with the `aws-ssm` feature.
 
+## Log engine
+
+A log-structured engine lives in `crates/` (`grovefs-core`, `grovefs-storage`, `grovefs-engine`, `grovefs-sim`). It is a separate library with its own on-disk format and is not used by the service. The service described in this document still runs Design A (cache tiers over per-object S3 conditional puts). See the [engine design](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md) and the [architecture comparison](docs/design/2026-11-29-storage-architecture-comparison.md).
+
 ## Known limitations
 
 These are real gaps in the current design, not just missing features.

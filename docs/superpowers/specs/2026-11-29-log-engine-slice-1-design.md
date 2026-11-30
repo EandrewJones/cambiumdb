@@ -1,6 +1,8 @@
 # Log engine, slice 1: design
 
-**Date:** 2026-11-29 · **Status:** approved by the user 2026-11-29 (revision 4: parallel probing, object_store, no manifest) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
+**Date:** 2026-11-29 · **Status:** approved by the user 2026-11-29 (revision 5: corrections from the build, see changelog) · **Builds on:** `docs/design/2026-11-29-storage-architecture-comparison.md` (Design B, approved by the user 2026-11-29)
+
+**Revision 5** (after the build; the code is the ground truth): the lower-epoch slot rule is absorbed only while writing the fence, `Unknown` also covers an owner closing, `NotCommitted` is defined as "safe to resubmit", the fence-chase liveness limitation is documented (§6, non-goals), the probe byte budget is approximate, and the defaults table matches `OwnerConfig::default()`.
 
 **Revision 2** folds in a builder check and a *Philosophy of Software Design* review. §9 lists what changed and why.
 
@@ -35,6 +37,7 @@ Success means:
 - **Storage reclamation:** compaction, retention, trimming, blob GC. Storage `delete` is not part of this slice.
 - **Migration** from the current per-object format. There is no deployed data.
 - **Other backends:** GCS and Azure.
+- **Fence chase (liveness):** without leases, a new owner may fail to fence an old owner that writes continuously, because each fence attempt can lose the slot race. Safety holds (no double-commit, no fork). Deferred to the failover slice, which adds leases.
 - **Linearizable reads.** A fenced zombie may serve stale reads until it next writes.
 
 **Anti-goals** (a failure even if everything else works)
@@ -131,8 +134,8 @@ In `grovefs-storage`: `trait Storage { async fn execute(&self, req: StorageReque
 - **Outcome**, op semantics only:
   - `Committed { seq }`.
   - `Conflict { record }`: the failed requirements and the actual versions.
-  - `NotCommitted`: definitely not in the log, for example a batch failed because the owner was fenced. Safe to resubmit.
-  - `Unknown`: the deadline passed before the owner could resolve the op. Use `outcome(op_id)` to find out.
+  - `NotCommitted`: this submission was not committed by this owner, for example because it was fenced. It is safe to resubmit to a live owner, since exactly-once dedup makes resubmission harmless. It does not mean the `op_id` is absent from the log.
+  - `Unknown`: emitted when the per-op deadline passes, or when the owner closes (fenced or shut down) after the op's batch put was issued. Use `outcome(op_id)` to find out. `op_deadline_us == u64::MAX` disables the deadline.
 - **Conflict records are durable.** A rejected op is written to its batch's segment, marked rejected, together with the failed requirements.
 - **Exactly-once is unconditional in this slice.** The owner keeps every committed or rejected `op_id` and persists the set in checkpoints. A resubmitted `op_id` returns the stored outcome, whether it was found in the log, in the current batch, or in the batch in flight. The retention slice will bound this by `Seq`, never by time.
 - **Read dependencies are on by default.** The `Txn` helper records every read into `reads` automatically. Capture is not configurable in this slice, but it sits behind one internal flag. A later `txn.require_unchanged()` can turn reads into `VersionIs` requirements.
@@ -160,7 +163,7 @@ In `grovefs-storage`: `trait Storage { async fn execute(&self, req: StorageReque
   - the `op_id → outcome` set;
   - a CRC32C.
 - **Finding state without ordered listing.** `List ckpt/` and `List epoch/` return few keys, which the core sorts. The log tail is found by **windowed parallel probing**:
-  - The owner keeps up to `probe_window` Gets in flight (default 32), but never more than `probe_bytes` of segment data buffered (default 64 MiB).
+  - The owner keeps up to `probe_window` Gets in flight (default 32), and keeps buffered segment data within `probe_bytes` (default 64 MiB). The byte budget is approximate: it is checked between windows, not per byte.
   - Segments that arrive out of order wait in a reorder buffer, and are replayed strictly in slot order.
   - The tail ends at the first slot that returns `None` once every slot before it has been read.
 
@@ -224,11 +227,11 @@ owner.outcome(op_id) -> Option<Outcome>;
 | `None` | nothing landed | re-put the identical bytes, with backoff via `WakeAt` |
 | same epoch, different nonce | impossible by construction | close `Corrupt` |
 | higher epoch | we are fenced | close `Fenced`: the in-flight batch and the building batch both ack `NotCommitted` |
-| lower epoch, before our fence segment | a zombie predecessor committed first | replay it as history, revalidate the in-flight *and* building batches (conflicts may become commits and vice versa), re-encode, retry at `s + 1` |
-| lower epoch, after our fence segment | impossible | close `Corrupt` |
+| lower epoch, while writing our fence segment (recovery) | a zombie predecessor committed first | absorb it: replay it as history and retry the fence at `s + 1` |
+| lower epoch, while serving (batch put) | impossible under honest storage: the fence at a lower slot already fenced the predecessor | close `Corrupt` (the sim found none in 10,000 seeds) |
 | GET itself fails | still unknown | retry the GET with backoff |
 
-**Deadlines.** If an op's deadline passes (default 30 s) while its slot is still unresolved, the client is acked `Unknown`. The owner keeps resolving, and `outcome(op_id)` reports the truth once it is known. The owner never writes slot `s + 1` until slot `s` is resolved.
+**Deadlines.** If an op's deadline passes (default 30 s) while its slot is still unresolved, the client is acked `Unknown`. The owner keeps resolving, and `outcome(op_id)` reports the truth once it is known. If the owner closes after the op's batch put was issued, the op is acked `Unknown` as well; after close, `outcome` may stay empty and the client resubmits to a new owner. The owner never writes slot `s + 1` until slot `s` is resolved.
 
 **Checkpoints** are written every K segments or M bytes of log (defaults 1,000 and 256 MiB), off the commit path.
 
@@ -288,15 +291,31 @@ From the spike: branch `spike/storage-measurements`, reports `docs/design/measur
 
 What this changes:
 - **The comparison doc's numbers were too pessimistic for small objects in the same AZ.** S3 Standard puts are ~25 ms, not 50–100 ms. 50–100 ms holds only for MB-sized objects, and probably across AZs, which was not measured. Serial commits reach ~40/s, not ~15/s.
-- **Create-only is atomic on all three backends.** Only SeaweedFS stalls losers, for seconds. Fence collisions must stay rare there, which this design ensures.
+- **Create-only is atomic on all three backends.** Only SeaweedFS stalls losers, for seconds. The design does not make fence collisions rare for an actively-writing zombie: without leases a new owner can chase such a writer indefinitely (see non-goals, "fence chase"). Safety is unaffected.
 - **Batching needs a window on S3 Standard.** At 5,000 ops/s, W = 0 gave p99 232 ms; W = 10 ms brought it to 70 ms.
 - **Cold start is about 1 s at 1M paths** on Standard. That is acceptable, and it sets the checkpoint size budget.
 
-Defaults confirmed from these numbers:
+Defaults confirmed from these numbers (the full table is below):
 - **W = 10 ms.** A per-backend override is expected: 0–5 ms suits Express and SeaweedFS.
 - **Op deadline 30 s.** It comfortably covers SeaweedFS's 6 s loser stalls.
 - **Checkpoint every 1,000 segments or 256 MiB.**
 - **Simulator latency profiles** use the p50/p99 rows above.
+
+`OwnerConfig::default()`:
+
+| Field | Default |
+|---|---|
+| `window_us` | 10,000 (10 ms) |
+| `max_batch_bytes` | 8 MiB |
+| `max_batch_ops` | 10,000 |
+| `inline_threshold` | 16 KiB |
+| `op_deadline_us` | 30,000,000 (30 s; `u64::MAX` disables) |
+| `checkpoint_every_segments` | 1,000 |
+| `checkpoint_every_bytes` | 256 MiB |
+| `probe_window` | 32 |
+| `probe_bytes` | 64 MiB |
+| `backoff_initial_us` | 10,000 (10 ms) |
+| `backoff_max_us` | 1,000,000 (1 s) |
 
 Not measured: cross-AZ clients, contended `If-Match` (irrelevant to this design), large or full buckets, and repeated runs.
 
