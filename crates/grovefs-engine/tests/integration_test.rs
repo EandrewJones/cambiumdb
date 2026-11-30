@@ -160,12 +160,21 @@ async fn demo_walkthrough_runs_on_memory() {
         .await
         .unwrap();
     let text = String::from_utf8(out).unwrap();
-    for needle in ["committed", "conflict", "outcome(", "state_at("] {
-        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
-    }
+    let line = |prefix: &str| {
+        text.lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line starting {prefix:?} in:\n{text}"))
+    };
+    assert!(line("outcome(").contains("Conflict"), "{text}");
+    assert!(line("state_at(").contains("\"a, first draft\""), "{text}");
+    assert!(line("now:").contains("\"a, rewritten by bob\""), "{text}");
+    assert!(
+        text.contains("failed: notes/a.txt required VersionIs"),
+        "{text}"
+    );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn demo_cold_start_and_bench_run_on_memory() {
     let mut out = Vec::new();
     demo::run(
@@ -193,4 +202,5 @@ async fn demo_cold_start_and_bench_run_on_memory() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("open time"), "{text}");
     assert!(text.contains("ack p99"), "{text}");
+    assert!(text.contains("max schedule slip"), "{text}");
 }

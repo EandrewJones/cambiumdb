@@ -201,6 +201,11 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
     writeln!(out, "\n== 3. outcome(op_id) lookup ==").map_err(w)?;
     let id: String = stale_id.0.iter().map(|b| format!("{b:02x}")).collect();
     let found = ns.outcome(stale_id).await.map_err(|e| e.to_string())?;
+    if found.as_ref() != Some(&outcome) {
+        return Err(format!(
+            "outcome lookup returned {found:?}, expected {outcome:?}"
+        ));
+    }
     writeln!(out, "outcome({id}) = {found:?}").map_err(w)?;
     writeln!(
         out,
@@ -226,6 +231,14 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
         .await
         .map_err(|e| e.to_string())?
         .ok_or("missing")?;
+    if old.1 != "a, first draft" || old.1 == now.1 {
+        return Err(format!(
+            "state_at({}) did not show the earlier value: got {:?}, now {:?}",
+            v1.0,
+            String::from_utf8_lossy(&old.1),
+            String::from_utf8_lossy(&now.1)
+        ));
+    }
     writeln!(
         out,
         "state_at({}):  notes/a.txt = {:?}  (version {})",
@@ -237,12 +250,15 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
     Ok(())
 }
 
-fn pct(sorted: &[Duration], p: f64) -> f64 {
+/// The `percent`th percentile (nearest rank) in milliseconds, by integer rank arithmetic.
+fn pct(sorted: &[Duration], percent: usize) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let i = ((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len()) - 1;
-    sorted[i].as_secs_f64() * 1e3
+    let rank = (sorted.len() * percent)
+        .div_ceil(100)
+        .clamp(1, sorted.len());
+    sorted[rank - 1].as_secs_f64() * 1e3
 }
 
 /// Open-loop load: op `i` is scheduled at `i / rate` and its ack latency is measured from that
@@ -267,10 +283,12 @@ async fn bench(
     let total = rate * secs;
     let content = Bytes::from(vec![b'x'; 200]);
     let start = tokio::time::Instant::now() + Duration::from_millis(50);
+    let mut max_slip = Duration::ZERO;
     let mut tasks = Vec::with_capacity(total as usize);
     for i in 0..total {
         let at = start + Duration::from_secs_f64(i as f64 / rate as f64);
         tokio::time::sleep_until(at).await;
+        max_slip = max_slip.max(at.elapsed());
         let ns = ns.clone();
         let content = content.clone();
         tasks.push(tokio::spawn(async move {
@@ -303,14 +321,28 @@ async fn bench(
     writeln!(
         out,
         "| {rate} | {window_ms} | {:.1} | {:.1} | {:.1} | {:.0} | {:.1} | {:.1} |",
-        pct(&lat, 0.5),
-        pct(&lat, 0.99),
-        pct(&lat, 1.0),
+        pct(&lat, 50),
+        pct(&lat, 99),
+        pct(&lat, 100),
         committed as f64 / elapsed,
         segments as f64 / elapsed,
         committed as f64 / segments.max(1) as f64,
     )
     .map_err(w)?;
+    let achieved = committed as f64 / elapsed;
+    writeln!(
+        out,
+        "max schedule slip: {:.1} ms",
+        max_slip.as_secs_f64() * 1e3
+    )
+    .map_err(w)?;
+    if achieved < rate as f64 * 0.99 {
+        writeln!(
+            out,
+            "WARNING: achieved {achieved:.0} ops/s is below 99% of the offered {rate} ops/s"
+        )
+        .map_err(w)?;
+    }
     if failed > 0 {
         writeln!(out, "WARNING: {failed} of {total} ops were not committed").map_err(w)?;
     }
@@ -375,6 +407,21 @@ async fn cold_start(
         out,
         "checkpoint used: {} ({ckpts} checkpoint objects)",
         if ckpts > 0 { "yes" } else { "no" }
+    )
+    .map_err(w)?;
+    let mode = if ckpt_every.is_some() {
+        "checkpoints (--ckpt-every)"
+    } else {
+        "default checkpoint cadence"
+    };
+    writeln!(
+        out,
+        "mode: {mode}; recovery used {}",
+        if ckpts > 0 {
+            "a checkpoint plus log tail"
+        } else {
+            "full log replay"
+        }
     )
     .map_err(w)?;
     writeln!(out, "open time: {:.1} ms", open.as_secs_f64() * 1e3).map_err(w)?;
