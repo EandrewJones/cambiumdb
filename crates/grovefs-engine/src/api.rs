@@ -79,7 +79,7 @@ pub enum ReadError {
     Corrupt(String),
     /// `state_at` was asked for a seq this owner has not committed.
     #[error("seq {requested:?} is beyond the last committed seq {last:?}")]
-    NotCommitted { requested: Seq, last: Seq },
+    BeyondLastSeq { requested: Seq, last: Seq },
 }
 
 impl From<CorruptError> for ReadError {
@@ -296,7 +296,8 @@ impl Fetcher {
     ///
     /// `ckpt/n` is the state as of the end of `log/n`, so its `last_seq` is `log/n`'s header
     /// `last_seq`, which never decreases with `n`. A binary search over the listed numbers
-    /// reads segment headers (each bounded by the batch cap) instead of checkpoints.
+    /// fetches whole segments (each bounded by the batch cap, so up to 8 MiB per step) instead of
+    /// checkpoints; it does not issue ranged Gets of the segment header.
     async fn checkpoint_at(&self, seq: Seq) -> Result<Option<Checkpoint>, ReadError> {
         let mut numbers: Vec<u64> = self
             .list(keys::ckpt_prefix(&self.ns))
@@ -668,7 +669,7 @@ impl NamespaceHandle {
             .await
             .map_err(|e| ReadError::Closed(query_closed(e)))?;
         if seq > last {
-            return Err(ReadError::NotCommitted {
+            return Err(ReadError::BeyondLastSeq {
                 requested: seq,
                 last,
             });
@@ -684,8 +685,14 @@ impl NamespaceHandle {
 
 // ---- transactions -------------------------------------------------------------------------
 
-/// Paths and metadata are validated as they are added, so `commit` fails only when the owner
-/// is closed. Reads see committed state, not this transaction's own writes.
+/// Paths and metadata are validated as they are added. Reads see committed state, not this
+/// transaction's own writes.
+///
+/// **Reads are recorded, not validated.** Each `read` is logged in the op's `reads` for lineage,
+/// but commit does not check that the paths are unchanged. A read-modify-write that must not
+/// lose a concurrent update needs an explicit `require(path, Requirement::VersionIs(v))` with
+/// the version that was read; on `Outcome::Conflict`, re-read and retry with a new transaction
+/// (a fresh op id).
 pub struct Txn<'a> {
     ns: &'a NamespaceHandle,
     op: Op,
@@ -746,12 +753,16 @@ impl Txn<'_> {
         Ok(self)
     }
 
-    /// Submits the op. One with no updates is `NotCommitted`.
-    pub async fn commit(self) -> Result<Outcome, Closed> {
-        if self.op.validate().is_err() {
-            return Ok(Outcome::NotCommitted);
-        }
-        self.ns.inner.driver.submit(self.op).await
+    /// Submits the op, like `NamespaceHandle::submit`: an op with no updates is
+    /// `SubmitError::Invalid` and nothing is sent.
+    pub async fn commit(self) -> Result<Outcome, SubmitError> {
+        self.op.validate().map_err(SubmitError::Invalid)?;
+        self.ns
+            .inner
+            .driver
+            .submit(self.op)
+            .await
+            .map_err(SubmitError::Closed)
     }
 }
 

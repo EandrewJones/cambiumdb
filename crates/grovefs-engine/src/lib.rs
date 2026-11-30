@@ -1,4 +1,4 @@
-//! Tokio driver and Rust API for the log engine.
+#![doc = include_str!("../README.md")]
 pub mod api;
 pub mod demo;
 pub mod driver;

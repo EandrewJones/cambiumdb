@@ -539,3 +539,13 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
 }
+
+#[tokio::test]
+async fn txn_commit_without_updates_is_invalid_like_submit() {
+    let (engine, _) = engine();
+    let ns = engine.open("empty-txn").await.unwrap();
+    let from_txn = ns.txn().commit().await.unwrap_err();
+    let from_submit = ns.submit(OpBuilder::new("t")).await.unwrap_err();
+    assert!(matches!(from_txn, SubmitError::Invalid(_)));
+    assert_eq!(from_txn, from_submit);
+}
