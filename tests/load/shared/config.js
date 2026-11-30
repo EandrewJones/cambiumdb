@@ -10,7 +10,7 @@
 
 export const CONFIG = {
   // Service endpoints
-  BASE_URL: __ENV.BASE_URL || "http://grovefs.grovefs-dev:8080",
+  BASE_URL: __ENV.BASE_URL || "http://cambiumdb.cambiumdb-dev:8080",
   API_KEY_AGENT: __ENV.API_KEY_AGENT || "test-agent-key",
   API_KEY_READER: __ENV.API_KEY_READER || "test-reader-key",
 

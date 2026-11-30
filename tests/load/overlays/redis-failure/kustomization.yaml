@@ -7,7 +7,7 @@ resources:
 patches:
   - target:
       kind: Job
-      name: grovefs-load-test
+      name: cambiumdb-load-test
     patch: |
       - op: replace
         path: /metadata/name

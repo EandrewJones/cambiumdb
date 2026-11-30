@@ -1,4 +1,4 @@
-use grovefs::store::write_tracker::WriteProfile;
+use cambiumdb_server::store::write_tracker::WriteProfile;
 
 #[test]
 fn write_profile_normal_ne_hot() {

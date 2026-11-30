@@ -1,6 +1,6 @@
 //! Domain types shared across the storage layer.
 //!
-//! These types are the internal vocabulary of GroveFS. Transport
+//! These types are the internal vocabulary of CambiumDB. Transport
 //! layers (HTTP, gRPC) convert to/from these types at the boundary.
 //!
 //! ## `Bytes` (for non-Rust readers)

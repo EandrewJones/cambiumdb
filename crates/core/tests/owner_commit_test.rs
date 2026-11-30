@@ -1,0 +1,977 @@
+//! Owner serving, S5-S8: group commit, immediate validation, blobs, segment commit, acks and
+//! exactly-once delivery.
+mod support;
+
+use bytes::Bytes;
+use cambiumdb_core::encoding::{decode_segment, segment_hash};
+use cambiumdb_core::index::fetch_for;
+use cambiumdb_core::keys;
+use cambiumdb_core::owner::{CloseReason, Owner};
+use cambiumdb_core::storage::{PutOutcome, StorageError, StorageResponse};
+use cambiumdb_core::types::*;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use support::*;
+
+const WINDOW: u64 = 10_000;
+
+/// No op deadline: these tests hold requests across long simulated time, and deadlines (with
+/// their wake-ups) are covered by `owner_resolve_test`.
+fn cfg() -> OwnerConfig {
+    OwnerConfig {
+        op_deadline_us: u64::MAX,
+        ..OwnerConfig::default()
+    }
+}
+
+fn oid(n: u32) -> OpId {
+    let mut id = [0xA0; 16];
+    id[..4].copy_from_slice(&n.to_le_bytes());
+    OpId(id)
+}
+
+fn put(content: &[u8]) -> Update {
+    Update::Put {
+        content: Bytes::copy_from_slice(content),
+        metadata: Metadata::new(),
+    }
+}
+
+/// An op that writes each `(path, update)` and requires each `(path, requirement)`.
+fn op(n: u32, updates: Vec<(&str, Update)>, reqs: Vec<(&str, Requirement)>) -> Op {
+    Op {
+        op_id: oid(n),
+        origin: "test".into(),
+        requirements: reqs.into_iter().map(|(p, r)| (path(p), r)).collect(),
+        updates: updates.into_iter().map(|(p, u)| (path(p), u)).collect(),
+        reads: BTreeMap::new(),
+    }
+}
+
+fn put_op(n: u32, p: &str, content: &[u8]) -> Op {
+    op(n, vec![(p, put(content))], vec![])
+}
+
+/// Recovers a fresh namespace: epoch 1, fence at slot 1. Batches start at slot 2.
+fn serving() -> (ScriptedStorage, Owner) {
+    let mut s = ScriptedStorage::new();
+    let owner = s.start(cfg(), &ns(), US);
+    assert_eq!(owner.phase_name(), "serving");
+    (s, owner)
+}
+
+fn serving_with(config: OwnerConfig) -> (ScriptedStorage, Owner) {
+    let mut s = ScriptedStorage::new();
+    let owner = s.start(config, &ns(), US);
+    assert_eq!(owner.phase_name(), "serving");
+    (s, owner)
+}
+
+fn seg_at(s: &ScriptedStorage, slot: u64) -> Segment {
+    let b = s
+        .objects
+        .get(&keys::log(&ns(), SegNo(slot)))
+        .unwrap_or_else(|| panic!("no segment at slot {slot}"));
+    decode_segment(b).expect("segment decodes")
+}
+
+fn log_key(slot: u64) -> cambiumdb_core::storage::Key {
+    keys::log(&ns(), SegNo(slot))
+}
+
+fn segment_puts_issued(s: &ScriptedStorage, slot: u64) -> usize {
+    let k = log_key(slot);
+    s.count_issued(|r| is_put_to(r, &k))
+}
+
+fn committed(seq: u64) -> Outcome {
+    Outcome::Committed { seq: Seq(seq) }
+}
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+/// Reads the bytes an index entry points at, out of the scripted store.
+fn read_entry(s: &ScriptedStorage, owner: &Owner, p: &str) -> Bytes {
+    let e = owner.index().get(&path(p)).expect("entry");
+    let (key, range) = fetch_for(&ns(), e).expect("not a tombstone");
+    let obj = s.objects.get(&key).expect("object exists");
+    match range {
+        None => obj.clone(),
+        Some(r) => obj.slice(r.start as usize..r.end as usize),
+    }
+}
+
+#[test]
+fn single_op_commits_after_window_with_seq_1() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"hello"), ClientTag(1));
+    assert_eq!(
+        segment_puts_issued(&s, 2),
+        0,
+        "nothing is put before the window"
+    );
+    assert!(s.acks.is_empty());
+    assert_eq!(
+        s.wakes.last(),
+        Some(&Instant(WINDOW)),
+        "the first op arms the window"
+    );
+
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    assert_eq!(s.now, Instant(WINDOW));
+
+    let seg = seg_at(&s, 2);
+    let h = &seg.header;
+    assert_eq!(h.segment, SegNo(2));
+    assert_eq!(h.epoch, Epoch(1));
+    assert_eq!(h.writer.instance, US);
+    assert_eq!((h.first_seq, h.last_seq), (Seq(1), Seq(1)));
+    assert_eq!(h.prev_hash, segment_hash(&s.objects[&log_key(1)]));
+    assert_eq!(seg.entries.len(), 1);
+    assert_eq!(seg.entries[0].op_id, oid(1));
+    assert_eq!(seg.entries[0].status, LogStatus::Committed { seq: Seq(1) });
+
+    let idx = owner.index();
+    assert_eq!(idx.last_seq(), Seq(1));
+    assert_eq!(idx.last_segment(), SegNo(2));
+    assert_eq!(idx.last_hash(), segment_hash(&s.objects[&log_key(2)]));
+    assert_eq!(idx.version(&path("a")), Seq(1));
+    assert_eq!(read_entry(&s, &owner, "a"), Bytes::from_static(b"hello"));
+    assert!(!s.objects.contains_key(&log_key(3)));
+}
+
+#[test]
+fn three_ops_in_window_share_one_segment() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.now = Instant(3_000);
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(2));
+    s.now = Instant(6_000);
+    s.submit(&mut owner, put_op(3, "a", b"3"), ClientTag(3));
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, None);
+    assert_eq!(segment_puts_issued(&s, 2), 1);
+    assert_eq!(segment_puts_issued(&s, 3), 0);
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (ClientTag(2), committed(2)),
+            (ClientTag(3), committed(3)),
+        ]
+    );
+    let seg = seg_at(&s, 2);
+    assert_eq!(
+        (seg.header.first_seq, seg.header.last_seq),
+        (Seq(1), Seq(3))
+    );
+    assert_eq!(seg.entries.len(), 3);
+    assert_eq!(owner.index().version(&path("a")), Seq(3));
+    assert_eq!(owner.index().version(&path("b")), Seq(2));
+    assert_eq!(read_entry(&s, &owner, "a"), Bytes::from_static(b"3"));
+    assert_eq!(read_entry(&s, &owner, "b"), Bytes::from_static(b"2"));
+}
+
+#[test]
+fn cap_closes_batch_early_at_10000_ops() {
+    let (mut s, mut owner) = serving();
+    for n in 1..=10_000u32 {
+        s.submit(&mut owner, put_op(n, "a", b"x"), ClientTag(u64::from(n)));
+    }
+    assert_eq!(s.now, Instant(0));
+    assert_eq!(
+        segment_puts_issued(&s, 2),
+        1,
+        "the 10,000th op closes the batch without waiting for the window"
+    );
+    s.submit(&mut owner, put_op(10_001, "a", b"y"), ClientTag(10_001));
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, None);
+    let first = seg_at(&s, 2);
+    assert_eq!(first.entries.len(), 10_000);
+    assert_eq!(
+        (first.header.first_seq, first.header.last_seq),
+        (Seq(1), Seq(10_000))
+    );
+    let second = seg_at(&s, 3);
+    assert_eq!(second.entries.len(), 1);
+    assert_eq!(second.header.first_seq, Seq(10_001));
+    assert_eq!(s.acks.len(), 10_001);
+    for (i, (tag, outcome)) in s.acks.iter().enumerate() {
+        assert_eq!(tag.0, i as u64 + 1);
+        assert_eq!(*outcome, committed(i as u64 + 1));
+    }
+}
+
+#[test]
+fn byte_cap_closes_batch_before_it_would_be_exceeded() {
+    let config = OwnerConfig {
+        max_batch_bytes: 4_000,
+        ..cfg()
+    };
+    let (mut s, mut owner) = serving_with(config);
+    let body = [7u8; 1_500];
+    for n in 1..=3 {
+        s.submit(&mut owner, put_op(n, "a", &body), ClientTag(u64::from(n)));
+    }
+    assert_eq!(
+        segment_puts_issued(&s, 2),
+        1,
+        "the third op would exceed 4,000 bytes, so the batch closes first"
+    );
+    s.run(&mut owner);
+    assert_eq!(seg_at(&s, 2).entries.len(), 2);
+    assert_eq!(seg_at(&s, 3).entries.len(), 1);
+    assert_eq!(s.acks.len(), 3);
+}
+
+#[test]
+fn multi_path_op_is_atomic() {
+    let (mut s, mut owner) = serving();
+    s.submit(
+        &mut owner,
+        op(1, vec![("a", put(b"A")), ("b", put(b"B"))], vec![]),
+        ClientTag(1),
+    );
+    s.run(&mut owner);
+
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    let seg = seg_at(&s, 2);
+    assert_eq!(seg.entries.len(), 1);
+    assert_eq!(seg.entries[0].updates.len(), 2);
+    assert_eq!(
+        (seg.header.first_seq, seg.header.last_seq),
+        (Seq(1), Seq(1))
+    );
+    let idx = owner.index();
+    assert_eq!(idx.version(&path("a")), Seq(1));
+    assert_eq!(idx.version(&path("b")), Seq(1));
+    assert_eq!(read_entry(&s, &owner, "a"), Bytes::from_static(b"A"));
+    assert_eq!(read_entry(&s, &owner, "b"), Bytes::from_static(b"B"));
+}
+
+#[test]
+fn stale_version_requirement_conflicts_and_is_logged_as_rejected() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"v1"), ClientTag(1));
+    s.run(&mut owner);
+    s.submit(&mut owner, put_op(2, "a", b"v2"), ClientTag(2));
+    s.run(&mut owner);
+    assert_eq!(owner.index().version(&path("a")), Seq(2));
+
+    // Written against v1, which is stale.
+    s.submit(
+        &mut owner,
+        op(
+            3,
+            vec![("a", put(b"v3"))],
+            vec![("a", Requirement::VersionIs(Seq(1)))],
+        ),
+        ClientTag(3),
+    );
+    s.run(&mut owner);
+
+    let record = ConflictRecord {
+        failed: vec![FailedRequirement {
+            path: path("a"),
+            required: Requirement::VersionIs(Seq(1)),
+            actual: Seq(2),
+            actual_live: true,
+        }],
+    };
+    assert_eq!(
+        s.acks.last(),
+        Some(&(
+            ClientTag(3),
+            Outcome::Conflict {
+                record: record.clone()
+            }
+        ))
+    );
+    let seg = seg_at(&s, 4);
+    assert_eq!(seg.entries.len(), 1);
+    assert_eq!(seg.entries[0].op_id, oid(3));
+    assert_eq!(
+        seg.entries[0].status,
+        LogStatus::Rejected {
+            record: record.clone()
+        }
+    );
+    // A rejected entry consumes no seq: first = prev last + 1, last = prev last.
+    assert_eq!(
+        (seg.header.first_seq, seg.header.last_seq),
+        (Seq(3), Seq(2))
+    );
+    assert_eq!(owner.index().version(&path("a")), Seq(2));
+    assert_eq!(read_entry(&s, &owner, "a"), Bytes::from_static(b"v2"));
+    assert_eq!(owner.outcome(&oid(3)), Some(Outcome::Conflict { record }));
+}
+
+#[test]
+fn requirement_sees_earlier_op_in_same_batch() {
+    let (mut s, mut owner) = serving();
+    // All five ops land in one window, so every check after the first sees earlier ops of
+    // the building batch only.
+    s.submit(
+        &mut owner,
+        op(1, vec![("a", put(b"1"))], vec![("a", Requirement::Absent)]),
+        ClientTag(1),
+    );
+    s.submit(
+        &mut owner,
+        op(2, vec![("a", put(b"2"))], vec![("a", Requirement::Absent)]),
+        ClientTag(2),
+    );
+    s.submit(
+        &mut owner,
+        op(
+            3,
+            vec![("a", put(b"3"))],
+            vec![("a", Requirement::VersionIs(Seq(1)))],
+        ),
+        ClientTag(3),
+    );
+    s.submit(
+        &mut owner,
+        op(
+            4,
+            vec![("a", Update::Delete)],
+            vec![("a", Requirement::Exists)],
+        ),
+        ClientTag(4),
+    );
+    s.submit(
+        &mut owner,
+        op(
+            5,
+            vec![("b", put(b"5"))],
+            vec![("a", Requirement::VersionIs(Seq(3)))],
+        ),
+        ClientTag(5),
+    );
+    s.submit(
+        &mut owner,
+        op(6, vec![("c", put(b"6"))], vec![("a", Requirement::Exists)]),
+        ClientTag(6),
+    );
+    s.run(&mut owner);
+
+    let conflict = |actual: u64, live: bool, required: Requirement| Outcome::Conflict {
+        record: ConflictRecord {
+            failed: vec![FailedRequirement {
+                path: path("a"),
+                required,
+                actual: Seq(actual),
+                actual_live: live,
+            }],
+        },
+    };
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            // op 1 made "a" live at seq 1.
+            (ClientTag(2), conflict(1, true, Requirement::Absent)),
+            // op 2 was rejected and consumed no seq.
+            (ClientTag(3), committed(2)),
+            (ClientTag(4), committed(3)),
+            // The tombstone left by op 4 has version 3.
+            (ClientTag(5), committed(4)),
+            (ClientTag(6), conflict(3, false, Requirement::Exists)),
+        ]
+    );
+    let seg = seg_at(&s, 2);
+    assert_eq!(seg.entries.len(), 6);
+    assert_eq!(
+        (seg.header.first_seq, seg.header.last_seq),
+        (Seq(1), Seq(4))
+    );
+    let idx = owner.index();
+    assert_eq!(idx.version(&path("a")), Seq(3));
+    assert_eq!(idx.get(&path("a")).unwrap().location, Location::Tombstone);
+    assert_eq!(idx.version(&path("b")), Seq(4));
+    assert!(idx.get(&path("c")).is_none());
+}
+
+#[test]
+fn requirement_sees_inflight_batch() {
+    let (mut s, mut owner) = serving();
+    let k2 = log_key(2);
+    s.on(move |r| is_put_to(r, &k2), Action::Hold);
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1, "op 1's segment is in flight");
+
+    s.submit(
+        &mut owner,
+        op(2, vec![("a", put(b"2"))], vec![("a", Requirement::Absent)]),
+        ClientTag(2),
+    );
+    s.submit(
+        &mut owner,
+        op(
+            3,
+            vec![("a", put(b"3"))],
+            vec![("a", Requirement::VersionIs(Seq(1)))],
+        ),
+        ClientTag(3),
+    );
+    s.release_held();
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, None);
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (
+                ClientTag(2),
+                Outcome::Conflict {
+                    record: ConflictRecord {
+                        failed: vec![FailedRequirement {
+                            path: path("a"),
+                            required: Requirement::Absent,
+                            actual: Seq(1),
+                            actual_live: true,
+                        }],
+                    },
+                }
+            ),
+            (ClientTag(3), committed(2)),
+        ]
+    );
+    assert_eq!(seg_at(&s, 3).entries.len(), 2);
+}
+
+#[test]
+fn requirement_semantics_against_committed_state() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "live", b"x"), ClientTag(1));
+    s.submit(&mut owner, put_op(2, "dead", b"x"), ClientTag(2));
+    s.submit(
+        &mut owner,
+        op(3, vec![("dead", Update::Delete)], vec![]),
+        ClientTag(3),
+    );
+    s.run(&mut owner);
+    assert_eq!(s.acks.len(), 3);
+
+    // Each op is checked against committed state only (one per batch, after the last commit).
+    let cases: Vec<(&str, Requirement, bool)> = vec![
+        ("never", Requirement::Absent, true),
+        ("never", Requirement::Exists, false),
+        ("never", Requirement::VersionIs(Seq(0)), true),
+        ("dead", Requirement::Absent, true),
+        ("dead", Requirement::Exists, false),
+        ("dead", Requirement::VersionIs(Seq(3)), true),
+        ("dead", Requirement::VersionIs(Seq(2)), false),
+        ("live", Requirement::Absent, false),
+        ("live", Requirement::Exists, true),
+        ("live", Requirement::VersionIs(Seq(1)), true),
+        ("live", Requirement::VersionIs(Seq(0)), false),
+    ];
+    // The ops write "z" only when they commit; a rejected op leaves it alone. Each case checks
+    // a path that no other case changes.
+    for (i, (p, req, holds)) in cases.into_iter().enumerate() {
+        let n = 100 + i as u32;
+        let before = owner.index().last_seq();
+        s.submit(
+            &mut owner,
+            op(n, vec![("z", put(b"z"))], vec![(p, req)]),
+            ClientTag(u64::from(n)),
+        );
+        s.run(&mut owner);
+        let (_, outcome) = s.acks.last().unwrap();
+        assert_eq!(
+            matches!(outcome, Outcome::Committed { .. }),
+            holds,
+            "{req:?} on {p}: {outcome:?}"
+        );
+        if holds {
+            assert_eq!(*outcome, committed(before.0 + 1));
+        }
+    }
+}
+
+#[test]
+fn ops_during_inflight_go_to_next_segment() {
+    let (mut s, mut owner) = serving();
+    let k2 = log_key(2);
+    s.on(move |r| is_put_to(r, &k2), Action::Hold);
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1, "segment 2 is in flight");
+
+    s.submit(&mut owner, put_op(2, "a", b"2"), ClientTag(2));
+    s.submit(&mut owner, put_op(3, "b", b"3"), ClientTag(3));
+    s.now = Instant(s.now.0 + 5 * WINDOW);
+    s.run(&mut owner);
+    assert_eq!(
+        segment_puts_issued(&s, 3),
+        0,
+        "only one segment put is in flight at a time"
+    );
+    assert!(s.acks.is_empty(), "nothing is acked before it is durable");
+
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (ClientTag(2), committed(2)),
+            (ClientTag(3), committed(3)),
+        ]
+    );
+    assert_eq!(seg_at(&s, 2).entries.len(), 1);
+    let next = seg_at(&s, 3);
+    assert_eq!(next.entries.len(), 2);
+    assert_eq!(
+        (next.header.first_seq, next.header.last_seq),
+        (Seq(2), Seq(3))
+    );
+    assert_eq!(next.header.prev_hash, segment_hash(&s.objects[&log_key(2)]));
+    assert_ne!(
+        seg_at(&s, 2).header.writer,
+        next.header.writer,
+        "every batch gets a fresh token"
+    );
+    assert_eq!(owner.index().version(&path("a")), Seq(2));
+}
+
+#[test]
+fn large_update_writes_blob_before_segment() {
+    let (mut s, mut owner) = serving();
+    let threshold = cfg().inline_threshold as usize;
+    let big = vec![0xB1; threshold + 1];
+    let edge = vec![0xE6; threshold];
+    let hash = sha(&big);
+    let blob_key = keys::blob(&ns(), &hash);
+    let bk = blob_key.clone();
+    s.on(move |r| is_put_to(r, &bk), Action::Hold);
+
+    // Two paths carry the same large content: one blob put serves both.
+    s.submit(
+        &mut owner,
+        op(
+            1,
+            vec![
+                ("big", put(&big)),
+                ("big2", put(&big)),
+                ("edge", put(&edge)),
+            ],
+            vec![],
+        ),
+        ClientTag(1),
+    );
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1, "the blob put is outstanding");
+    assert_eq!(segment_puts_issued(&s, 2), 0, "no segment before its blobs");
+
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    assert_eq!(s.count_issued(|r| is_put_to(r, &blob_key)), 1);
+    let blob_at = s.issued.iter().position(|r| is_put_to(r, &blob_key));
+    let seg_put_at = s.issued.iter().position(|r| is_put_to(r, &log_key(2)));
+    assert!(blob_at < seg_put_at);
+    assert_eq!(s.objects[&blob_key], Bytes::from(big.clone()));
+
+    let seg = seg_at(&s, 2);
+    let ups = &seg.entries[0].updates;
+    match &ups[&path("big")] {
+        LoggedUpdate::Put {
+            content: Content::Blob { hash: h, size },
+            ..
+        } => {
+            assert_eq!(*h, hash);
+            assert_eq!(*size, big.len() as u64);
+        }
+        other => panic!("expected a blob reference, got {other:?}"),
+    }
+    assert!(matches!(
+        &ups[&path("edge")],
+        LoggedUpdate::Put {
+            content: Content::Inline { .. },
+            ..
+        }
+    ));
+    let idx = owner.index();
+    assert_eq!(
+        idx.get(&path("big")).unwrap().location,
+        Location::Blob { hash }
+    );
+    assert_eq!(idx.get(&path("big")).unwrap().size, big.len() as u64);
+    assert_eq!(read_entry(&s, &owner, "big"), Bytes::from(big.clone()));
+    assert_eq!(read_entry(&s, &owner, "big2"), Bytes::from(big));
+    assert_eq!(read_entry(&s, &owner, "edge"), Bytes::from(edge));
+}
+
+#[test]
+fn transient_blob_put_is_retried_after_backoff() {
+    let (mut s, mut owner) = serving();
+    let big = vec![1u8; cfg().inline_threshold as usize + 1];
+    let blob_key = keys::blob(&ns(), &sha(&big));
+    let bk = blob_key.clone();
+    s.on(
+        move |r| is_put_to(r, &bk),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Transient))),
+    );
+    let bk = blob_key.clone();
+    s.on(
+        move |r| is_put_to(r, &bk),
+        Action::ApplyThen(StorageResponse::Put(Err(StorageError::Ambiguous))),
+    );
+    s.submit(&mut owner, put_op(1, "big", &big), ClientTag(1));
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, None);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    // Transient, then Ambiguous (landed), then AlreadyExists: stored.
+    assert_eq!(s.count_issued(|r| is_put_to(r, &blob_key)), 3);
+    assert!(s
+        .wakes
+        .contains(&Instant(WINDOW + cfg().backoff_initial_us)));
+    assert!(s
+        .wakes
+        .contains(&Instant(WINDOW + 3 * cfg().backoff_initial_us)));
+    assert_eq!(read_entry(&s, &owner, "big"), Bytes::from(big));
+}
+
+#[test]
+fn duplicate_op_id_in_building_batch_is_not_logged_twice() {
+    let (mut s, mut owner) = serving();
+    let original = put_op(1, "a", b"original");
+    s.submit(&mut owner, original.clone(), ClientTag(1));
+    s.submit(&mut owner, original.clone(), ClientTag(2));
+    // Same op_id, different body: still the same op as far as exactly-once is concerned.
+    s.submit(&mut owner, put_op(1, "b", b"impostor"), ClientTag(3));
+
+    // And a duplicate while the original's segment is in flight.
+    let k2 = log_key(2);
+    s.on(move |r| is_put_to(r, &k2), Action::Hold);
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1);
+    assert_eq!(owner.outcome(&oid(1)), None, "not durable yet");
+    s.submit(&mut owner, original.clone(), ClientTag(4));
+    s.now = Instant(s.now.0 + 5 * WINDOW);
+    s.run(&mut owner);
+    assert!(s.acks.is_empty());
+
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (ClientTag(2), committed(1)),
+            (ClientTag(3), committed(1)),
+            (ClientTag(4), committed(1)),
+        ]
+    );
+    let seg = seg_at(&s, 2);
+    assert_eq!(seg.entries.len(), 1);
+    assert_eq!(
+        (seg.header.first_seq, seg.header.last_seq),
+        (Seq(1), Seq(1))
+    );
+    assert!(owner.index().get(&path("b")).is_none());
+    assert_eq!(
+        segment_puts_issued(&s, 3),
+        0,
+        "a duplicate never enters a batch"
+    );
+}
+
+#[test]
+fn duplicate_op_id_after_commit_returns_stored_outcome() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.submit(
+        &mut owner,
+        op(2, vec![("a", put(b"2"))], vec![("a", Requirement::Absent)]),
+        ClientTag(2),
+    );
+    s.run(&mut owner);
+    let conflict = s.acks[1].1.clone();
+    assert!(matches!(conflict, Outcome::Conflict { .. }));
+    let issued_before = s.issued.len();
+
+    // Acked at once from the index, with no window and no storage traffic.
+    s.submit(&mut owner, put_op(1, "a", b"again"), ClientTag(11));
+    s.submit(&mut owner, put_op(2, "a", b"again"), ClientTag(12));
+    assert_eq!(
+        s.acks[2..],
+        [(ClientTag(11), committed(1)), (ClientTag(12), conflict)]
+    );
+    s.run(&mut owner);
+    assert_eq!(s.issued.len(), issued_before);
+    assert_eq!(owner.index().version(&path("a")), Seq(1));
+}
+
+#[test]
+fn orphan_blob_then_resubmit_commits() {
+    let mut s = ScriptedStorage::new();
+    let mut first = s.start(cfg(), &ns(), US);
+    let big = vec![0x0B; cfg().inline_threshold as usize + 100];
+    let blob_key = keys::blob(&ns(), &sha(&big));
+    let big_op = put_op(1, "big", &big);
+
+    // The blob lands, then the owner dies before its segment does.
+    let k2 = log_key(2);
+    s.on(
+        move |r| is_put_to(r, &k2),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Permanent(
+            "disk on fire".into(),
+        )))),
+    );
+    s.submit(&mut first, big_op.clone(), ClientTag(1));
+    s.run(&mut first);
+    assert_eq!(
+        s.closed,
+        Some(CloseReason::StoragePermanent("disk on fire".into()))
+    );
+    assert!(s.objects.contains_key(&blob_key), "orphan blob left behind");
+    assert!(!s.objects.contains_key(&log_key(2)));
+    assert_eq!(s.acks.len(), 1);
+    assert_eq!(
+        s.acks[0].1,
+        Outcome::Unknown,
+        "the segment put was issued, so it may have landed"
+    );
+
+    // A new owner recovers past the orphan, and the client resubmits the same op.
+    s.closed = None;
+    s.acks.clear();
+    let mut second = s.start(cfg(), &ns(), InstanceId([0x22; 16]));
+    assert_eq!(second.phase_name(), "serving");
+    assert_eq!(second.index().last_segment(), SegNo(2), "fence at slot 2");
+    let answered_before = s.answered.len();
+    s.submit(&mut second, big_op, ClientTag(2));
+    s.run(&mut second);
+
+    assert_eq!(s.closed, None);
+    assert_eq!(s.acks, vec![(ClientTag(2), committed(1))]);
+    let blob_answers: Vec<_> = s.answered[answered_before..]
+        .iter()
+        .filter(|(r, _)| is_put_to(r, &blob_key))
+        .map(|(_, resp)| resp.clone())
+        .collect();
+    assert_eq!(
+        blob_answers,
+        vec![StorageResponse::Put(Ok(PutOutcome::AlreadyExists))]
+    );
+    assert_eq!(seg_at(&s, 3).header.epoch, Epoch(2));
+    assert_eq!(read_entry(&s, &second, "big"), Bytes::from(big));
+}
+
+#[test]
+fn outcome_lookup_returns_committed_seq() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(2));
+    assert_eq!(owner.outcome(&oid(2)), None, "pending, not yet durable");
+    s.run(&mut owner);
+    assert_eq!(owner.outcome(&oid(1)), Some(committed(1)));
+    assert_eq!(owner.outcome(&oid(2)), Some(committed(2)));
+    assert_eq!(owner.outcome(&oid(99)), None);
+}
+
+#[test]
+fn submit_during_recovery_is_served_after_fence() {
+    let mut s = ScriptedStorage::new();
+    let k1 = log_key(1);
+    s.on(move |r| is_put_to(r, &k1), Action::Hold);
+    let mut owner = s.start(cfg(), &ns(), US);
+    assert_eq!(owner.phase_name(), "write_fence");
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(2));
+    s.release_held();
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, None);
+    assert_eq!(
+        s.acks,
+        vec![(ClientTag(1), committed(1)), (ClientTag(2), committed(2))]
+    );
+    assert_eq!(seg_at(&s, 2).entries.len(), 2);
+}
+
+#[test]
+fn invalid_op_is_acked_not_committed_and_not_logged() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, op(1, vec![], vec![]), ClientTag(1));
+    assert_eq!(s.acks, vec![(ClientTag(1), Outcome::NotCommitted)]);
+    s.run(&mut owner);
+    assert_eq!(segment_puts_issued(&s, 2), 0);
+    assert_eq!(owner.outcome(&oid(1)), None);
+}
+
+#[test]
+fn malformed_resubmit_of_known_op_id_gets_original_outcome() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.run(&mut owner);
+
+    // Committed already: the malformed body (no updates) is irrelevant.
+    s.submit(&mut owner, op(1, vec![], vec![]), ClientTag(2));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(2), committed(1))));
+
+    // Pending in the building batch: attached to the original, acked when it commits.
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(3));
+    let huge = Metadata::from([("k".to_string(), "v".repeat(5_000))]);
+    s.submit(
+        &mut owner,
+        op(
+            2,
+            vec![(
+                "b",
+                Update::Put {
+                    content: Bytes::new(),
+                    metadata: huge,
+                },
+            )],
+            vec![],
+        ),
+        ClientTag(4),
+    );
+    s.run(&mut owner);
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (ClientTag(2), committed(1)),
+            (ClientTag(3), committed(2)),
+            (ClientTag(4), committed(2)),
+        ]
+    );
+    assert_eq!(seg_at(&s, 3).entries.len(), 1);
+}
+
+#[test]
+fn close_during_blob_stage_acks_everything_not_committed_in_order() {
+    let (mut s, mut owner) = serving();
+    let big = vec![9u8; cfg().inline_threshold as usize + 1];
+    let blob_key = keys::blob(&ns(), &sha(&big));
+    let bk = blob_key.clone();
+    s.on(move |r| is_put_to(r, &bk), Action::Hold);
+    s.submit(&mut owner, put_op(1, "big", &big), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1, "the batch is in its blob stage");
+
+    // Building batch: two new ops and a duplicate of the in-flight op.
+    s.submit(&mut owner, put_op(2, "a", b"2"), ClientTag(2));
+    s.submit(&mut owner, put_op(1, "big", &big), ClientTag(3));
+    s.submit(&mut owner, put_op(4, "b", b"4"), ClientTag(4));
+    let bk = blob_key.clone();
+    s.on(
+        move |r| is_put_to(r, &bk),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Permanent(
+            "gone".into(),
+        )))),
+    );
+    s.release_held();
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, Some(CloseReason::StoragePermanent("gone".into())));
+    assert_eq!(segment_puts_issued(&s, 2), 0);
+    // In-flight first (original, then its duplicate), then building in arrival order.
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), Outcome::NotCommitted),
+            (ClientTag(3), Outcome::NotCommitted),
+            (ClientTag(2), Outcome::NotCommitted),
+            (ClientTag(4), Outcome::NotCommitted),
+        ]
+    );
+}
+
+#[test]
+fn close_after_segment_put_acks_inflight_unknown_and_building_not_committed() {
+    let (mut s, mut owner) = serving();
+    let k2 = log_key(2);
+    s.on(move |r| is_put_to(r, &k2), Action::Hold);
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1);
+    s.submit(&mut owner, put_op(2, "a", b"2"), ClientTag(2));
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(3));
+    let k2 = log_key(2);
+    s.on(
+        move |r| is_put_to(r, &k2),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Permanent(
+            "gone".into(),
+        )))),
+    );
+    s.release_held();
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, Some(CloseReason::StoragePermanent("gone".into())));
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), Outcome::Unknown),
+            (ClientTag(3), Outcome::Unknown),
+            (ClientTag(2), Outcome::NotCommitted),
+        ]
+    );
+}
+
+#[test]
+fn live_index_matches_recovered_index() {
+    let (mut s, mut owner) = serving();
+    let big = vec![0x5A; cfg().inline_threshold as usize + 7];
+    s.submit(&mut owner, put_op(1, "a", b"inline"), ClientTag(1));
+    s.submit(&mut owner, put_op(2, "big", &big), ClientTag(2));
+    s.run(&mut owner);
+    s.submit(
+        &mut owner,
+        op(3, vec![("a", Update::Delete), ("c", put(b"c"))], vec![]),
+        ClientTag(3),
+    );
+    s.submit(
+        &mut owner,
+        op(4, vec![("d", put(b"d"))], vec![("a", Requirement::Exists)]),
+        ClientTag(4),
+    );
+    s.run(&mut owner);
+    s.submit(&mut owner, put_op(5, "big2", &big), ClientTag(5));
+    s.submit(&mut owner, put_op(6, "c", b"c2"), ClientTag(6));
+    s.run(&mut owner);
+    assert_eq!(s.acks.len(), 6);
+    assert_eq!(owner.index().last_segment(), SegNo(4));
+
+    let fresh = s.start(cfg(), &ns(), InstanceId([0x33; 16]));
+    assert_eq!(s.closed, None);
+    assert_eq!(fresh.phase_name(), "serving");
+
+    // The fresh owner's index is the live one plus its own fence at slot 5.
+    let fence_bytes = s.objects[&log_key(5)].clone();
+    let fence = decode_segment(&fence_bytes).unwrap();
+    assert!(fence.entries.is_empty());
+    assert_eq!(fence.header.prev_hash, owner.index().last_hash());
+    let mut expected = owner.index().clone();
+    expected
+        .apply_chained(&fence, segment_hash(&fence_bytes))
+        .expect("fence extends the live chain");
+    assert_eq!(fresh.index(), &expected);
+    assert_eq!(fresh.index().last_seq(), owner.index().last_seq());
+    assert_eq!(fresh.index().outcomes(), owner.index().outcomes());
+    for p in ["a", "big", "big2", "c", "d"] {
+        assert_eq!(
+            fresh.index().get(&path(p)),
+            owner.index().get(&path(p)),
+            "{p}"
+        );
+    }
+}

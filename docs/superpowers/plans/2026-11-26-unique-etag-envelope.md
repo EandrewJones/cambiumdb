@@ -6,7 +6,7 @@
 
 **Architecture:**
 - `L3Store` wraps every body it puts in a fixed 20-byte frame: 4 magic bytes, then a fresh 16-byte nonce, then the content.
-- It marks framed objects with the S3 metadata entry `grovefs-format: 1`, and strips the frame on read.
+- It marks framed objects with the S3 metadata entry `cambiumdb-format: 1`, and strips the frame on read.
 - Framing lives entirely inside `l3.rs` plus a pure `frame.rs`. Callers keep seeing content bytes and content sizes.
 - A `PathLocks` map in `Store` serialises commits to the same path within one process. It is for efficiency only; correctness stays with the S3 conditional put.
 
@@ -15,24 +15,24 @@
 **Spec:**
 - Decisions made in conversation on 2026-11-25/26, building on `docs/superpowers/plans/2026-11-25-s3-commit-point.md` (the prior plan; its Global Constraints still apply).
 - If-Match compares ETags, and for normal uploads the ETag is MD5(body). So identical bodies fence identically: same-content rewrites can both commit, and content ABA (X → Y → X) lets a stale ETag pass. The fix is to make the bodies unique.
-- The bucket is private storage: nothing reads it except GroveFS, so the on-disk format is ours to choose.
+- The bucket is private storage: nothing reads it except CambiumDB, so the on-disk format is ours to choose.
 - Distributed locks were rejected (they need fencing that S3 can only provide via the ETag). The in-process lock only removes same-instance races.
 
 ## Global Constraints
 
 - Branch `s3-commit-point`. Commit per task. **Never push.**
-- Frame layout: `b"GFS\x01"` (4 bytes) followed by 16 nonce bytes (`Uuid::new_v4().as_bytes()`, fresh per put call), then the content. `FRAME_LEN = 20`.
-- Metadata marker: key `grovefs-format`, value `1`. An object without it is unframed and returned as-is. No migration step; an unframed object becomes framed on its next write.
+- Frame layout: `b"CDB\x01"` (4 bytes) followed by 16 nonce bytes (`Uuid::new_v4().as_bytes()`, fresh per put call), then the content. `FRAME_LEN = 20`.
+- Metadata marker: key `cambiumdb-format`, value `1`. An object without it is unframed and returned as-is. No migration step; an unframed object becomes framed on its next write.
 - Framing never changes `ObjectMeta.size` or `Object.content` as callers see them. Sizes are content sizes.
-- The `grovefs-commit-id` metadata and the commit protocol in `commit.rs` are unchanged. The nonce is independent of the commit id.
+- The `cambiumdb-commit-id` metadata and the commit protocol in `commit.rs` are unchanged. The nonce is independent of the commit id.
 - Tests get S3 via `common::shared_s3_client().await` (fresh client per call; never cache a client in a static).
 - Verification gate for every task: `cargo fmt -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --test unit`, `cargo test --test integration`.
 
 ## Review Focus
 
 1. **Empty content:** a framed empty body is exactly 20 bytes and reads back as empty with size 0. Test `encode_decode_empty` (Task 1).
-2. **Legacy body that happens to start with the magic:** an unframed object (no `grovefs-format`) whose body begins `GFS\x01` must be returned byte-for-byte. Test `unframed_object_with_magic_prefix_is_read_as_is` (Task 1).
-3. **Corrupt framed object:** `grovefs-format: 1` with a body shorter than 20 bytes or with wrong magic is an error, never silently truncated content. Test `malformed_frame_is_an_error` (Task 1).
+2. **Legacy body that happens to start with the magic:** an unframed object (no `cambiumdb-format`) whose body begins `CDB\x01` must be returned byte-for-byte. Test `unframed_object_with_magic_prefix_is_read_as_is` (Task 1).
+3. **Corrupt framed object:** `cambiumdb-format: 1` with a body shorter than 20 bytes or with wrong magic is an error, never silently truncated content. Test `malformed_frame_is_an_error` (Task 1).
 4. **Cancelled lock waiter:** a request dropped while waiting for a path lock must not leak a map entry. Test `cancelled_waiter_does_not_leak` (Task 2).
 5. **Failed write releases the lock:** a `VersionConflict` must not hold the path lock. Test `failed_conditional_write_releases_lock` (Task 2).
 
@@ -47,16 +47,16 @@
 - Docs: `ARCHITECTURE.md`
 
 **Interfaces:**
-- Produces in `grovefs::store::frame`:
-  - `pub const MAGIC: [u8; 4] = *b"GFS\x01";`
+- Produces in `cambiumdb_server::store::frame`:
+  - `pub const MAGIC: [u8; 4] = *b"CDB\x01";`
   - `pub const FRAME_LEN: usize = 20;`
-  - `pub const FORMAT_KEY: &str = "grovefs-format";`
+  - `pub const FORMAT_KEY: &str = "cambiumdb-format";`
   - `pub const FORMAT_V1: &str = "1";`
   - `pub fn encode(content: &Bytes) -> Bytes` (fresh nonce each call, one allocation)
   - `pub fn decode(stored: Bytes) -> Result<Bytes, FrameError>` (zero-copy `stored.slice(FRAME_LEN..)`)
   - `pub fn content_size(stored_size: u64) -> u64` (saturating subtract of `FRAME_LEN`)
   - `#[derive(Debug, thiserror::Error)] pub enum FrameError { #[error("frame too short")] TooShort, #[error("bad frame magic")] BadMagic }`
-- Produces in `l3.rs`: `L3Error::CorruptFrame { path: String, reason: FrameError }` with message `stored object {path} has a malformed GroveFS frame: {reason}`.
+- Produces in `l3.rs`: `L3Error::CorruptFrame { path: String, reason: FrameError }` with message `stored object {path} has a malformed CambiumDB frame: {reason}`.
 - Signatures of `put`, `put_conditional`, `get`, `head`, `exists` and `list` are unchanged.
 
 - [ ] **Step 1: Write failing unit tests** in `tests/unit/frame_test.rs`:
@@ -78,8 +78,8 @@
     - `head(..).meta.size == 11`.
     - `exists(..).size == 11`.
     - The `list` entry for the key has `size == 11`.
-  - `unframed_object_with_magic_prefix_is_read_as_is`: write `b"GFS\x01legacy-body-bytes"` with the raw SDK client (`common::shared_s3_client().await.put_object()`, no metadata). `get` must return those exact bytes.
-  - `malformed_frame_is_an_error`: write `b"short"` with the raw SDK client and metadata `grovefs-format=1`. `get` must return `Err(L3Error::CorruptFrame { .. })`.
+  - `unframed_object_with_magic_prefix_is_read_as_is`: write `b"CDB\x01legacy-body-bytes"` with the raw SDK client (`common::shared_s3_client().await.put_object()`, no metadata). `get` must return those exact bytes.
+  - `malformed_frame_is_an_error`: write `b"short"` with the raw SDK client and metadata `cambiumdb-format=1`. `get` must return `Err(L3Error::CorruptFrame { .. })`.
 
   And in `tests/integration/commit_test.rs`:
   - `concurrent_same_content_cas_has_one_winner`:
@@ -103,11 +103,11 @@
 
 - [ ] **Step 6: Update `ARCHITECTURE.md`.**
   - Add a "Storage format" subsection under the write path covering:
-    - the frame layout and the `grovefs-format` marker;
+    - the frame layout and the `cambiumdb-format` marker;
     - why the frame exists: If-Match compares ETags, an ETag is a content hash, so identical bodies would fence identically;
     - that unframed objects are read as-is and framed on their next write;
     - the S3-fallback LIST size note;
-    - that the bucket is GroveFS-private, so other tools must go through the API.
+    - that the bucket is CambiumDB-private, so other tools must go through the API.
   - Remove any wording that treats same-content or content-ABA as an open limitation.
 
 - [ ] **Step 7: Commit**
@@ -128,7 +128,7 @@
 - Docs: `ARCHITECTURE.md`
 
 **Interfaces:**
-- Produces in `grovefs::store::path_locks`:
+- Produces in `cambiumdb_server::store::path_locks`:
   - `#[derive(Default)] pub struct PathLocks`
   - `pub async fn lock(&self, path: &str) -> PathGuard`
   - `pub fn len(&self) -> usize`

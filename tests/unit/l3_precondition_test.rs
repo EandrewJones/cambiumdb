@@ -1,6 +1,6 @@
 //! How `put_conditional` recognises a lost conditional write.
 
-use grovefs::store::l3::is_precondition_failure;
+use cambiumdb_server::store::l3::is_precondition_failure;
 
 #[test]
 fn http_412_is_a_precondition_failure() {

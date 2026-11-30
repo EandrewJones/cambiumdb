@@ -4,7 +4,7 @@
 
 **Goal:** Build the log-on-object-storage engine as a library: a sans-IO owner core, a three-request storage contract with Memory/LocalFs/S3 backends, a tokio driver with a Rust API, and a deterministic simulator that exercises the real core.
 
-**Architecture:** `grovefs-core` holds every decision: the data model, encoding, `Index`/`replay`, the `Owner` state machine, and conformance checks. It does no I/O and reads no clock. `grovefs-storage` executes storage requests. `grovefs-engine` pumps owners on tokio. `grovefs-sim` pumps the same owners with a seeded scheduler and fault-injecting storage. Tasks are grouped into **waves**: tasks in one wave touch disjoint files and may run concurrently, each in its own git worktree, merged in task order at the end of the wave.
+**Architecture:** `cambiumdb-core` holds every decision: the data model, encoding, `Index`/`replay`, the `Owner` state machine, and conformance checks. It does no I/O and reads no clock. `cambiumdb-storage` executes storage requests. `cambiumdb-engine` pumps owners on tokio. `cambiumdb-sim` pumps the same owners with a seeded scheduler and fault-injecting storage. Tasks are grouped into **waves**: tasks in one wave touch disjoint files and may run concurrently, each in its own git worktree, merged in task order at the end of the wave.
 
 **Tech Stack:** Rust 1.94 (edition 2021), tokio, object_store 0.14 (S3), async-trait, bytes, serde, sha2, crc32c, rand + rand_chacha (sim and engine only), testcontainers 0.27 with SeaweedFS 4.55.
 
@@ -12,17 +12,17 @@
 
 ## Global Constraints
 
-- The repo becomes a Cargo workspace; the existing `grovefs` crate at the root keeps building and its tests keep passing unchanged.
-- `grovefs-core` has no tokio, no `std::time`, no `rand`, no filesystem or network access. It must build with `cargo build -p grovefs-core --target wasm32-unknown-unknown`.
+- The repo becomes a Cargo workspace; the existing `cambiumdb` crate at the root keeps building and its tests keep passing unchanged.
+- `cambiumdb-core` has no tokio, no `std::time`, no `rand`, no filesystem or network access. It must build with `cargo build -p cambiumdb-core --target wasm32-unknown-unknown`.
 - Time enters the core only as `Instant(u64)` (microseconds) passed into `Owner::new` / `Owner::handle`.
 - Keys: `ns/<n>/epoch/<20-digit>`, `ns/<n>/log/<20-digit>`, `ns/<n>/blob/<sha256 hex>`, `ns/<n>/ckpt/<20-digit>`; numbers are zero-padded to 20 digits.
 - Namespace names: `[a-z0-9._-]`, 1–128 bytes. Metadata: at most 4 KiB encoded.
 - Defaults (`OwnerConfig::default()`): window 10 ms, batch cap 8 MiB or 10,000 ops, inline threshold 16 KiB, op deadline 30 s, checkpoint every 1,000 segments or 256 MiB, probe window 32 Gets, probe budget 64 MiB, backoff 10 ms doubling to 1 s.
-- Segment header: magic `b"GFSL"`, format version `1`, namespace, segment number, epoch, writer token `(instance_id: [u8;16], batch_counter: u64)`, first and last `Seq`, the previous segment's SHA-256, and a CRC32C of the body. A checkpoint carries a CRC32C.
+- Segment header: magic `b"CDBL"`, format version `1`, namespace, segment number, epoch, writer token `(instance_id: [u8;16], batch_counter: u64)`, first and last `Seq`, the previous segment's SHA-256, and a CRC32C of the body. A checkpoint carries a CRC32C.
 - Exactly-once is unconditional. Every committed or rejected `op_id` is remembered and stored in checkpoints.
 - Backends make one attempt per request. The S3 backend sets `object_store` retries to 0 and maps a timed-out or interrupted put to `StorageError::Ambiguous`.
 - Never push. Commit on the feature branch only. Every commit message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-- Verification gate for every task: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p <crate(s) touched>`. Run the root crate's tests too (`cargo test -p grovefs --test unit`) when `Cargo.toml` at the root changes.
+- Verification gate for every task: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p <crate(s) touched>`. Run the root crate's tests too (`cargo test -p cambiumdb-server --test unit`) when `Cargo.toml` at the root changes.
 
 ## Review Focus
 
@@ -44,24 +44,24 @@
 | 3 | T12 Rust API and T14 simulator on the real owner, in parallel; then T13 engine integration + demo + bench once T12 is merged | T4–T11 |
 | 4 | T15 docs (README section, ARCHITECTURE note, crate READMEs) | T12–T14 |
 
-T1 creates every module file as an empty stub and declares it in each crate's `lib.rs`, so parallel tasks never edit the same `lib.rs` line. A task adds dependencies only to its own crate's `Cargo.toml`. If two tasks in one wave add a dependency to the same crate (T4 and T5 both touch `grovefs-storage`), the merge keeps both lines.
+T1 creates every module file as an empty stub and declares it in each crate's `lib.rs`, so parallel tasks never edit the same `lib.rs` line. A task adds dependencies only to its own crate's `Cargo.toml`. If two tasks in one wave add a dependency to the same crate (T4 and T5 both touch `cambiumdb-storage`), the merge keeps both lines.
 
 ---
 
 ### Task 1: Workspace, shared types, interface stubs
 
 **Files:**
-- Modify: `Cargo.toml` (add `[workspace]` with members `".", "crates/grovefs-core", "crates/grovefs-storage", "crates/grovefs-engine", "crates/grovefs-sim"`; `resolver = "2"`)
-- Create: `crates/grovefs-core/{Cargo.toml, src/lib.rs, src/types.rs, src/storage.rs, src/owner/mod.rs, src/encoding.rs, src/index.rs, src/keys.rs, src/conformance.rs}`
-- Create: `crates/grovefs-storage/{Cargo.toml, src/lib.rs, src/memory.rs, src/localfs.rs, src/s3.rs, src/conformance.rs}`
-- Create: `crates/grovefs-engine/{Cargo.toml, src/lib.rs, src/driver.rs, src/api.rs}`
-- Create: `crates/grovefs-sim/{Cargo.toml, src/lib.rs, src/main.rs}`
-- Test: `crates/grovefs-core/tests/types_test.rs`
+- Modify: `Cargo.toml` (add `[workspace]` with members `".", "crates/core", "crates/storage", "crates/engine", "crates/sim"`; `resolver = "2"`)
+- Create: `crates/core/{Cargo.toml, src/lib.rs, src/types.rs, src/storage.rs, src/owner/mod.rs, src/encoding.rs, src/index.rs, src/keys.rs, src/conformance.rs}`
+- Create: `crates/storage/{Cargo.toml, src/lib.rs, src/memory.rs, src/localfs.rs, src/s3.rs, src/conformance.rs}`
+- Create: `crates/engine/{Cargo.toml, src/lib.rs, src/driver.rs, src/api.rs}`
+- Create: `crates/sim/{Cargo.toml, src/lib.rs, src/main.rs}`
+- Test: `crates/core/tests/types_test.rs`
 
 **Interfaces (Produces; every later task codes against these exact names):**
 
 ```rust
-// grovefs-core::types
+// cambiumdb-core::types
 pub struct Instant(pub u64);            // µs, monotonic, from the caller
 pub struct Seq(pub u64);                // 0 = never written
 pub struct SegNo(pub u64);
@@ -99,17 +99,17 @@ pub struct OwnerConfig { pub window_us: u64, pub max_batch_bytes: u64, pub max_b
 
 pub struct CorruptError { pub reason: String }   // used by encoding (T2), index/replay (T3), owner
 
-// grovefs-core::storage
+// cambiumdb-core::storage
 pub struct Key(String);   // Key::new(String) -> Result<Key, NameError>: UTF-8, ≤1024 bytes, no ".."
 pub enum StorageRequest { PutIfAbsent { key: Key, bytes: Bytes }, Get { key: Key, range: Option<Range<u64>> }, List { prefix: Key } }
 pub enum PutOutcome { Created, AlreadyExists }
 pub enum StorageError { Transient, Ambiguous, Permanent(String) }
 pub enum StorageResponse { Put(Result<PutOutcome, StorageError>), Get(Result<Option<Bytes>, StorageError>), List(Result<Vec<Key>, StorageError>) }
 
-// grovefs-core::conformance (type only; Task 4 implements check)
+// cambiumdb-core::conformance (type only; Task 4 implements check)
 pub struct TraceEvent { pub req: StorageRequest, pub resp: StorageResponse, pub start: Instant, pub end: Instant }
 
-// grovefs-core::owner (stubs with todo!() bodies; Task 7 fills them)
+// cambiumdb-core::owner (stubs with todo!() bodies; Task 7 fills them)
 pub enum Input { Submit { op: Op, tag: ClientTag }, Tick, Storage { req: ReqId, resp: StorageResponse } }
 pub enum CloseReason { Fenced, Corrupt(String), StoragePermanent(String) }
 pub enum Output { Storage { req: ReqId, request: StorageRequest }, Ack { tag: ClientTag, outcome: Outcome },
@@ -123,17 +123,17 @@ impl Owner {
 }
 impl StateMachine for Owner { .. }
 
-// grovefs-core::index (stub; Task 3 fills)
+// cambiumdb-core::index (stub; Task 3 fills)
 pub struct Index { /* private */ }
 
-// grovefs-storage
+// cambiumdb-storage
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync { async fn execute(&self, req: StorageRequest) -> StorageResponse; }
 ```
 
 All types derive `Debug, Clone, PartialEq, Eq` (plus `Ord, Hash` on ids, `Path` and `Key`), and `serde::{Serialize, Deserialize}` where they appear in a segment or checkpoint.
 
-- [ ] **Step 1: Write the failing tests** in `crates/grovefs-core/tests/types_test.rs`
+- [ ] **Step 1: Write the failing tests** in `crates/core/tests/types_test.rs`
 
 ```rust
 #[test] fn namespace_rejects_uppercase_slash_and_empty() {
@@ -156,20 +156,20 @@ All types derive `Debug, Clone, PartialEq, Eq` (plus `Ord, Hash` on ids, `Path` 
 
 Also add `pub fn validate(&self) -> Result<(), NameError>` on `Op` (metadata size, non-empty `updates`).
 
-- [ ] **Step 2: Run and see it fail.** `cargo test -p grovefs-core --test types_test` → compile errors (types don't exist).
+- [ ] **Step 2: Run and see it fail.** `cargo test -p cambiumdb-core --test types_test` → compile errors (types don't exist).
 - [ ] **Step 3: Implement** the workspace, the four crates, the types above, the empty module stubs, and `todo!()` bodies for `Owner`. Run `rustup target add wasm32-unknown-unknown`.
 - [ ] **Step 4: Verify.**
-  - `cargo test -p grovefs-core --test types_test` → 5 passed.
-  - `cargo build -p grovefs-core --target wasm32-unknown-unknown` → ok.
+  - `cargo test -p cambiumdb-core --test types_test` → 5 passed.
+  - `cargo build -p cambiumdb-core --target wasm32-unknown-unknown` → ok.
   - `cargo build --workspace` → ok.
-  - `cargo test -p grovefs --test unit` → 113 passed.
+  - `cargo test -p cambiumdb-server --test unit` → 113 passed.
 - [ ] **Step 5: Commit** with message `feat(core): workspace, shared types and interface stubs for the log engine`.
 
 ---
 
 ### Task 2: Segment and checkpoint encoding, key naming (wave 1)
 
-**Files:** Modify `crates/grovefs-core/src/encoding.rs`, `src/keys.rs`. Test `crates/grovefs-core/tests/encoding_test.rs`.
+**Files:** Modify `crates/core/src/encoding.rs`, `src/keys.rs`. Test `crates/core/tests/encoding_test.rs`.
 
 **Interfaces:**
 - Consumes: the T1 types.
@@ -181,7 +181,7 @@ Also add `pub fn validate(&self) -> Result<(), NameError>` on `Op` (metadata siz
   - `CorruptError` is defined in Task 1; use it, don't redefine it.
   - `keys::{epoch(&Namespace, Epoch) -> Key, log(&Namespace, SegNo) -> Key, blob(&Namespace, &[u8;32]) -> Key, ckpt(&Namespace, SegNo) -> Key, parse_number(&Key) -> Option<u64>}` plus prefix helpers `epoch_prefix`, `log_prefix`, `ckpt_prefix`.
 
-Encoding is the builder's choice: postcard, bincode, or hand-rolled are all fine. It must be versioned (magic `GFSL` + version 1) and checksummed (CRC32C over everything after the header CRC field).
+Encoding is the builder's choice: postcard, bincode, or hand-rolled are all fine. It must be versioned (magic `CDBL` + version 1) and checksummed (CRC32C over everything after the header CRC field).
 
 - [ ] **Step 1: Write the failing tests:**
   - `segment_round_trips_with_inline_ranges`: an inline Put's bytes equal `encoded[range]`.
@@ -191,7 +191,7 @@ Encoding is the builder's choice: postcard, bincode, or hand-rolled are all fine
   - `checkpoint_round_trips_including_outcomes`.
   - `keys_are_zero_padded_to_20_digits`: `keys::log(&ns, SegNo(7))` is `"ns/<n>/log/00000000000000000007"`, and `parse_number` returns 7.
   - `blob_key_is_lowercase_hex`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test encoding_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test encoding_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify** that test plus the wasm32 build.
 - [ ] **Step 5: Commit** with message `feat(core): versioned, checksummed segment and checkpoint encoding`.
@@ -200,7 +200,7 @@ Encoding is the builder's choice: postcard, bincode, or hand-rolled are all fine
 
 ### Task 3: Index, validation, replay, fetch_for (wave 1)
 
-**Files:** Modify `crates/grovefs-core/src/index.rs`. Test `crates/grovefs-core/tests/index_test.rs`.
+**Files:** Modify `crates/core/src/index.rs`. Test `crates/core/tests/index_test.rs`.
 
 **Interfaces:**
 - Consumes: the T1 types. Works on decoded `Segment`/`Checkpoint` values only, never on bytes.
@@ -232,7 +232,7 @@ Requirement semantics (spec §5.3, confirmed):
   - `replay_from_checkpoint_equals_replay_from_scratch`.
   - `fetch_for_inline_gives_segment_key_and_range`.
   - `fetch_for_tombstone_is_none`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test index_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test index_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify** that test plus the wasm32 build.
 - [ ] **Step 5: Commit** with message `feat(core): Index with requirement checks, replay and fetch_for`.
@@ -242,17 +242,17 @@ Requirement semantics (spec §5.3, confirmed):
 ### Task 4: Conformance checker, Memory and LocalFs backends (wave 1)
 
 **Files:**
-- Modify `crates/grovefs-core/src/conformance.rs`.
-- Modify `crates/grovefs-storage/src/{memory.rs, localfs.rs, conformance.rs}`.
-- Tests: `crates/grovefs-core/tests/conformance_test.rs` and `crates/grovefs-storage/tests/backends_test.rs`.
+- Modify `crates/core/src/conformance.rs`.
+- Modify `crates/storage/src/{memory.rs, localfs.rs, conformance.rs}`.
+- Tests: `crates/core/tests/conformance_test.rs` and `crates/storage/tests/backends_test.rs`.
 
 **Interfaces:**
 - Consumes: the T1 storage vocabulary and the `Storage` trait.
 - Produces:
-  - `grovefs_core::conformance::{check(&[TraceEvent]) -> Result<(), Violation>, Violation { property: u8, detail: String }}` (`TraceEvent` is defined in Task 1).
-  - `grovefs_storage::{MemoryStorage::new(), LocalFsStorage::new(root: PathBuf) -> io::Result<Self>}`.
-  - `grovefs_storage::conformance::run_suite(storage: Arc<dyn Storage>, prefix: &str) -> Vec<TraceEvent>`. It runs the spec §5.2 scenarios and returns the trace. Callers then assert that `check(&trace)` is Ok.
-  - `grovefs_storage::conformance::RecordingStorage<S>`: a wrapper that records a trace from any `Storage`.
+  - `cambiumdb_core::conformance::{check(&[TraceEvent]) -> Result<(), Violation>, Violation { property: u8, detail: String }}` (`TraceEvent` is defined in Task 1).
+  - `cambiumdb_storage::{MemoryStorage::new(), LocalFsStorage::new(root: PathBuf) -> io::Result<Self>}`.
+  - `cambiumdb_storage::conformance::run_suite(storage: Arc<dyn Storage>, prefix: &str) -> Vec<TraceEvent>`. It runs the spec §5.2 scenarios and returns the trace. Callers then assert that `check(&trace)` is Ok.
+  - `cambiumdb_storage::conformance::RecordingStorage<S>`: a wrapper that records a trace from any `Storage`.
 
 The `check` properties (numbering from spec §5.2):
 1. At most one `Created` per key.
@@ -275,7 +275,7 @@ The `check` properties (numbering from spec §5.2):
     - `localfs_passes_suite` (tempdir);
     - `localfs_racing_creators_one_winner`, with 8 tokio tasks racing one key 100 times;
     - `list_returns_all_keys_unordered_ok`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test conformance_test` and `cargo test -p grovefs-storage --test backends_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test conformance_test` and `cargo test -p cambiumdb-storage --test backends_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify** both commands, and confirm the core still builds for wasm32.
 - [ ] **Step 5: Commit** with message `feat(storage): conformance checker, Memory and LocalFs backends`.
@@ -285,8 +285,8 @@ The `check` properties (numbering from spec §5.2):
 ### Task 5: S3 backend on object_store, with verification (wave 1)
 
 **Files:**
-- Modify `crates/grovefs-storage/src/s3.rs` and `crates/grovefs-storage/Cargo.toml`, adding `object_store = { version = "0.14", features = ["aws"] }`.
-- Test `crates/grovefs-storage/tests/s3_test.rs`. It starts its own SeaweedFS `chrislusf/seaweedfs:4.55` via testcontainers; copy the startup pattern from `tests/common/mod.rs:136-170`.
+- Modify `crates/storage/src/s3.rs` and `crates/storage/Cargo.toml`, adding `object_store = { version = "0.14", features = ["aws"] }`.
+- Test `crates/storage/tests/s3_test.rs`. It starts its own SeaweedFS `chrislusf/seaweedfs:4.55` via testcontainers; copy the startup pattern from `tests/common/mod.rs:136-170`.
 
 **Interfaces:**
 - Consumes: the `Storage` trait, and `run_suite`/`check` from T4. If T4 has not merged yet, write the test against those names; it compiles after the wave merge.
@@ -306,7 +306,7 @@ Required behaviour:
   - `put_timeout_maps_to_ambiguous`: point the client at a local TCP listener that accepts and never responds, with `request_timeout` 200 ms. A put must return `Err(Ambiguous)`.
   - `get_timeout_maps_to_transient`.
   - `wrong_credentials_are_permanent`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-storage --test s3_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-storage --test s3_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify.** If `seaweedfs_passes_conformance_suite` or `put_timeout_maps_to_ambiguous` cannot pass with object_store, stop and report `DONE_WITH_CONCERNS` with the failing evidence. The fallback to `aws-sdk-s3` is a controller ruling (spec §5.2), not an implementer choice.
 - [ ] **Step 5: Commit** with message `feat(storage): S3 backend on object_store with create-only puts and honest errors`.
@@ -315,7 +315,7 @@ Required behaviour:
 
 ### Task 6: Tokio driver against a mock machine (wave 1)
 
-**Files:** Modify `crates/grovefs-engine/src/driver.rs`. Test `crates/grovefs-engine/tests/driver_test.rs`.
+**Files:** Modify `crates/engine/src/driver.rs`. Test `crates/engine/tests/driver_test.rs`.
 
 **Interfaces:**
 - Consumes: `StateMachine`, `Input`, `Output`, `Storage`, `Instant`.
@@ -341,7 +341,7 @@ Mechanics (spec §5.6):
   - `wake_at_produces_one_tick_after_deadline` (tokio paused time);
   - `closed_fails_pending_and_future_submits`;
   - `query_sees_machine_state`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-engine --test driver_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-engine --test driver_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify.**
 - [ ] **Step 5: Commit** with message `feat(engine): mechanical tokio driver for core state machines`.
@@ -351,8 +351,8 @@ Mechanics (spec §5.6):
 ### Task 11: Simulator harness against a mock machine (wave 1)
 
 **Files:**
-- Modify `crates/grovefs-sim/src/lib.rs` and add `src/{scheduler.rs, storage_model.rs, faults.rs, workload.rs}`; declare them only in `grovefs-sim/src/lib.rs`, which this task owns.
-- Test `crates/grovefs-sim/tests/harness_test.rs`.
+- Modify `crates/sim/src/lib.rs` and add `src/{scheduler.rs, storage_model.rs, faults.rs, workload.rs}`; declare them only in `cambiumdb-sim/src/lib.rs`, which this task owns.
+- Test `crates/sim/tests/harness_test.rs`.
 
 **Interfaces:**
 - Consumes: `StateMachine`, the storage vocabulary, `conformance::TraceEvent` (from T4; same merge note as T5).
@@ -379,7 +379,7 @@ Determinism:
   - `injected_ambiguous_put_still_lands_when_configured`: the storage model state shows the object.
   - `model_trace_passes_conformance_check`: 500 random requests, then `conformance::check` is Ok.
   - `mock_machine_wakeups_fire_in_time_order`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-sim --test harness_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-sim --test harness_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify.**
 - [ ] **Step 5: Commit** with message `feat(sim): deterministic scheduler, fault-injecting storage model`.
@@ -389,10 +389,10 @@ Determinism:
 ### Task 7: Owner recovery, S1–S4 (wave 2)
 
 **Files:**
-- Modify `crates/grovefs-core/src/owner/mod.rs`.
+- Modify `crates/core/src/owner/mod.rs`.
 - Create `src/owner/{recovery.rs, state.rs}`.
-- Test `crates/grovefs-core/tests/owner_recovery_test.rs`.
-- Add a test helper `crates/grovefs-core/tests/support/mod.rs` containing `ScriptedStorage`. It answers the owner's requests from an in-memory map (with optional per-request overrides), and drives `handle`/`poll` to quiescence.
+- Test `crates/core/tests/owner_recovery_test.rs`.
+- Add a test helper `crates/core/tests/support/mod.rs` containing `ScriptedStorage`. It answers the owner's requests from an in-memory map (with optional per-request overrides), and drives `handle`/`poll` to quiescence.
 
 **Interfaces:**
 - Consumes: T2 encoding and keys, T3 `Index`/`replay`.
@@ -426,7 +426,7 @@ Behaviour, per spec §5.5 recovery and the state machine (T1–T8):
   - `corrupt_segment_closes_corrupt`.
   - `fence_collision_with_lower_epoch_absorbs_and_retries_next_slot`.
   - `permanent_error_closes`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test owner_recovery_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test owner_recovery_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify,** plus the wasm32 build.
 - [ ] **Step 5: Commit** with message `feat(core): owner recovery with epoch claim, parallel tail probe and fence`.
@@ -436,9 +436,9 @@ Behaviour, per spec §5.5 recovery and the state machine (T1–T8):
 ### Task 8: Owner serving: batching, blobs, commit, acks, idempotency (wave 2)
 
 **Files:**
-- Modify `crates/grovefs-core/src/owner/{mod.rs, state.rs}`.
+- Modify `crates/core/src/owner/{mod.rs, state.rs}`.
 - Create `src/owner/commit.rs`.
-- Test `crates/grovefs-core/tests/owner_commit_test.rs`.
+- Test `crates/core/tests/owner_commit_test.rs`.
 
 **Interfaces:**
 - Consumes: T7 (`new_serving`, `ScriptedStorage`).
@@ -469,7 +469,7 @@ Behaviour (spec §5.5, group commit):
   - `duplicate_op_id_after_commit_returns_stored_outcome`.
   - `orphan_blob_then_resubmit_commits`: Review Focus 3.
   - `outcome_lookup_returns_committed_seq`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test owner_commit_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test owner_commit_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify,** plus the T7 tests and the wasm32 build.
 - [ ] **Step 5: Commit** with message `feat(core): group commit with immediate validation, blobs and exactly-once acks`.
@@ -479,9 +479,9 @@ Behaviour (spec §5.5, group commit):
 ### Task 9: Owner slot rule, backoff and deadlines, S9–S10 (wave 2)
 
 **Files:**
-- Create `crates/grovefs-core/src/owner/resolve.rs`.
+- Create `crates/core/src/owner/resolve.rs`.
 - Modify `owner/{mod.rs, commit.rs, recovery.rs}`.
-- Test `crates/grovefs-core/tests/owner_resolve_test.rs`.
+- Test `crates/core/tests/owner_resolve_test.rs`.
 
 **Interfaces:**
 - Consumes: T7 and T8.
@@ -514,7 +514,7 @@ Behaviour:
   - `failing_get_retries_with_doubling_backoff_capped_at_1s`.
   - `deadline_acks_unknown_then_outcome_resolves`.
   - `next_slot_not_written_while_unresolved`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test owner_resolve_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test owner_resolve_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify,** plus all owner tests and the wasm32 build.
 - [ ] **Step 5: Commit** with message `feat(core): slot rule, backoff and op deadlines`.
@@ -524,9 +524,9 @@ Behaviour:
 ### Task 10: Checkpointer side machine (wave 2)
 
 **Files:**
-- Create `crates/grovefs-core/src/owner/checkpoint.rs`.
+- Create `crates/core/src/owner/checkpoint.rs`.
 - Modify `owner/mod.rs`.
-- Test `crates/grovefs-core/tests/owner_checkpoint_test.rs`.
+- Test `crates/core/tests/owner_checkpoint_test.rs`.
 
 **Interfaces:**
 - Consumes: T8 and T9.
@@ -541,7 +541,7 @@ Behaviour:
   - `checkpoint_does_not_block_commit_in_flight`.
   - `recovery_after_checkpoint_probes_only_tail`: count the Gets.
   - `failed_checkpoint_retries_later`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-core --test owner_checkpoint_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-core --test owner_checkpoint_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify,** plus all core tests and the wasm32 build.
 - [ ] **Step 5: Commit** with message `feat(core): periodic checkpoints off the commit path`.
@@ -550,7 +550,7 @@ Behaviour:
 
 ### Task 12: Rust API (wave 3)
 
-**Files:** Modify `crates/grovefs-engine/src/api.rs`. Test `crates/grovefs-engine/tests/api_test.rs`.
+**Files:** Modify `crates/engine/src/api.rs`. Test `crates/engine/tests/api_test.rs`.
 
 **Interfaces:**
 - Consumes: T6 `Driver`, the real `Owner`, T3 `fetch_for`/`replay`, `Storage`.
@@ -575,7 +575,7 @@ Behaviour:
   - `reopen_after_drop_recovers_state`.
   - `invalid_namespace_name_is_open_error`.
   - `closed_namespace_rejects_submit`: two engines open the same namespace; after the second fences the first, the first returns `Closed`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-engine --test api_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-engine --test api_test`.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Verify.**
 - [ ] **Step 5: Commit** with message `feat(engine): Rust API with txn read tracking, outcome lookup and state_at`.
@@ -585,24 +585,24 @@ Behaviour:
 ### Task 13: Engine integration, demo CLI, bench mode (wave 3)
 
 **Files:**
-- Create `crates/grovefs-engine/src/bin/grovefs-demo.rs`.
-- Test `crates/grovefs-engine/tests/integration_test.rs`, with SeaweedFS via testcontainers using the T5 helper pattern.
+- Create `crates/engine/src/bin/cambiumdb-demo.rs`.
+- Test `crates/engine/tests/integration_test.rs`, with SeaweedFS via testcontainers using the T5 helper pattern.
 
 **Interfaces:**
 - Consumes: T12, T5.
 - Produces:
-  - `grovefs-demo walkthrough --backend memory|localfs:<dir>|s3:<bucket>`, which prints a multi-path commit, a conflict record, an `outcome(op_id)` lookup and a `state_at` read.
-  - `grovefs-demo bench --backend ... --rate <ops/s> --secs <n> --window-ms <w>`, which prints p50/p99 ack latency, ops/s and segments/s. Its output is shaped like the spike's M3 so the numbers can be compared.
-  - `grovefs-demo cold-start --backend ... --paths <n>`, which prints the open time (M4 equivalent).
+  - `cambiumdb-demo walkthrough --backend memory|localfs:<dir>|s3:<bucket>`, which prints a multi-path commit, a conflict record, an `outcome(op_id)` lookup and a `state_at` read.
+  - `cambiumdb-demo bench --backend ... --rate <ops/s> --secs <n> --window-ms <w>`, which prints p50/p99 ack latency, ops/s and segments/s. Its output is shaped like the spike's M3 so the numbers can be compared.
+  - `cambiumdb-demo cold-start --backend ... --paths <n>`, which prints the open time (M4 equivalent).
 
 - [ ] **Step 1: Write the failing tests:**
   - `seaweedfs_end_to_end_commit_and_recover`.
   - `localfs_end_to_end_commit_and_recover`.
   - `inline_threshold_boundaries_round_trip`: Review Focus 4, with sizes 0, 16384 and 16385 on all three backends.
   - `demo_walkthrough_runs_on_memory`: run the binary via `assert_cmd`, or call its `run()` fn.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-engine --test integration_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-engine --test integration_test`.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Verify.** Also run `cargo run -p grovefs-engine --bin grovefs-demo -- bench --backend memory --rate 1000 --secs 5 --window-ms 10` and paste the output into the report.
+- [ ] **Step 4: Verify.** Also run `cargo run -p cambiumdb-engine --bin cambiumdb-demo -- bench --backend memory --rate 1000 --secs 5 --window-ms 10` and paste the output into the report.
 - [ ] **Step 5: Commit** with message `feat(engine): end-to-end tests, demo walkthrough and bench`.
 
 ---
@@ -610,16 +610,16 @@ Behaviour:
 ### Task 14: Simulator on the real owner, with invariants (wave 3)
 
 **Files:**
-- Create `crates/grovefs-sim/src/{invariants.rs, real.rs}`.
+- Create `crates/sim/src/{invariants.rs, real.rs}`.
 - Modify `src/main.rs`.
-- Test `crates/grovefs-sim/tests/sim_test.rs`.
+- Test `crates/sim/tests/sim_test.rs`.
 
 **Interfaces:**
 - Consumes: the T11 `Sim`, the real `Owner`, T2 decode, T3 `replay`, T4 `conformance::check`.
 - Produces:
   - `check_invariants(storage: &StorageModel, acks: &[...], closed: &[...], trace: &[TraceEvent]) -> Result<(), InvariantViolation { id: u8, detail: String }>`, covering spec §5.7 invariants 1–10.
   - `run_seed(seed, profile, zombie: bool) -> Result<SimReport, InvariantViolation>`.
-  - The CLI: `grovefs-sim run --seeds A..B [--profile s3-standard] [--zombie]` and `grovefs-sim replay --seed S --trace`.
+  - The CLI: `cambiumdb-sim run --seeds A..B [--profile s3-standard] [--zombie]` and `cambiumdb-sim replay --seed S --trace`.
 - **Crash modelling:** with probability `crash_rate` per step, drop the owner and start a new one with a fresh `InstanceId`. A zombie run starts a second owner while the first keeps running.
 - **Retries:** clients resubmit `Unknown` and `NotCommitted` ops with the same `op_id`.
 
@@ -629,9 +629,9 @@ Behaviour:
   - `crash_heavy_seeds_pass_invariant_5`, with `crash_rate` 0.01.
   - `injected_bug_is_caught`: wrap the owner so it drops one Ack's op from the log by mutating the storage model. Invariant 1 must fire, proving the checker isn't vacuous.
   - `replay_reproduces_identical_trace`.
-- [ ] **Step 2: Run and see it fail:** `cargo test -p grovefs-sim --test sim_test`.
+- [ ] **Step 2: Run and see it fail:** `cargo test -p cambiumdb-sim --test sim_test`.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Verify.** Also run `cargo run -p grovefs-sim --release -- run --seeds 0..10000` and `-- run --seeds 0..2000 --zombie`; both must exit 0. Report the counts and wall time.
+- [ ] **Step 4: Verify.** Also run `cargo run -p cambiumdb-sim --release -- run --seeds 0..10000` and `-- run --seeds 0..2000 --zombie`; both must exit 0. Report the counts and wall time.
 - [ ] **Step 5: Commit** with message `feat(sim): invariant-checked simulation of the real owner, with crashes and zombies`.
 
 ---
@@ -646,6 +646,6 @@ Behaviour:
 - [ ] **Step 1: Write the docs.** Point to the spec and to the demo commands. Do not claim service integration.
 - [ ] **Step 2: Verify.**
   - `cargo test --workspace`, with all suites passing; this needs docker for the S3 tests.
-  - `cargo build -p grovefs-core --target wasm32-unknown-unknown`.
-  - `cargo test -p grovefs --test unit` passes.
+  - `cargo build -p cambiumdb-core --target wasm32-unknown-unknown`.
+  - `cargo test -p cambiumdb-server --test unit` passes.
 - [ ] **Step 3: Commit** with message `docs: log engine crates overview`.

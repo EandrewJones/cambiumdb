@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use grovefs::store::StoreError;
-use grovefs::transport::http::AppError;
+use cambiumdb_server::store::StoreError;
+use cambiumdb_server::transport::http::AppError;
 
 fn status_of(err: StoreError) -> StatusCode {
     AppError::from(err).into_response().status()

@@ -66,7 +66,7 @@ deps:
 deps-down:
 	docker compose down
 
-# Run grovefs locally against `make deps`, loading settings from .env
+# Run cambiumdb locally against `make deps`, loading settings from .env
 # (copy .env.example to get started).
 dev: $(PROTOC) deps
 	set -a && . ./.env && set +a && cargo run

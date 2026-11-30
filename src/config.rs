@@ -1,22 +1,22 @@
-//! Service configuration, loaded from `GROVEFS_`-prefixed environment
+//! Service configuration, loaded from `CAMBIUMDB_`-prefixed environment
 //! variables via [`envy`].
 //!
-//! Every field maps to `GROVEFS_<FIELD_NAME>`, e.g. `redis_url` ←
-//! `GROVEFS_REDIS_URL`. Required env vars (service exits immediately if any
-//! are missing): `GROVEFS_REDIS_URL`, `GROVEFS_S3_BUCKET`, `GROVEFS_S3_REGION`,
-//! `GROVEFS_AUTH_CLIENTS`.
+//! Every field maps to `CAMBIUMDB_<FIELD_NAME>`, e.g. `redis_url` ←
+//! `CAMBIUMDB_REDIS_URL`. Required env vars (service exits immediately if any
+//! are missing): `CAMBIUMDB_REDIS_URL`, `CAMBIUMDB_S3_BUCKET`, `CAMBIUMDB_S3_REGION`,
+//! `CAMBIUMDB_AUTH_CLIENTS`.
 
 use serde::Deserialize;
 
-/// Prefix shared by every GroveFS environment variable.
-pub const ENV_PREFIX: &str = "GROVEFS_";
+/// Prefix shared by every CambiumDB environment variable.
+pub const ENV_PREFIX: &str = "CAMBIUMDB_";
 
 /// Env vars that must be set — the service refuses to start without them.
 const REQUIRED_ENV_VARS: &[&str] = &[
-    "GROVEFS_REDIS_URL",
-    "GROVEFS_S3_BUCKET",
-    "GROVEFS_S3_REGION",
-    "GROVEFS_AUTH_CLIENTS",
+    "CAMBIUMDB_REDIS_URL",
+    "CAMBIUMDB_S3_BUCKET",
+    "CAMBIUMDB_S3_REGION",
+    "CAMBIUMDB_AUTH_CLIENTS",
 ];
 
 /// Check that all required env vars are present. Returns the names of any that
@@ -35,13 +35,13 @@ pub fn validate_env() -> Result<(), Vec<&'static str>> {
 }
 
 impl Config {
-    /// Load configuration from the process environment (`GROVEFS_*` vars).
+    /// Load configuration from the process environment (`CAMBIUMDB_*` vars).
     pub fn from_env() -> Result<Self, envy::Error> {
         envy::prefixed(ENV_PREFIX).from_env()
     }
 
     /// Load configuration from an explicit set of `(name, value)` pairs.
-    /// Names must include the `GROVEFS_` prefix. Useful in tests.
+    /// Names must include the `CAMBIUMDB_` prefix. Useful in tests.
     pub fn from_vars<I>(vars: I) -> Result<Self, envy::Error>
     where
         I: IntoIterator<Item = (String, String)>,
@@ -72,16 +72,16 @@ pub enum AuthKeySource {
     AwsSsm,
 }
 
-/// Service configuration loaded from `GROVEFS_`-prefixed environment variables.
+/// Service configuration loaded from `CAMBIUMDB_`-prefixed environment variables.
 ///
-/// `envy` maps `GROVEFS_SCREAMING_SNAKE_CASE` env vars to these `snake_case`
-/// fields — e.g. `GROVEFS_REDIS_URL` → `redis_url`. Use [`Config::from_env`]
+/// `envy` maps `CAMBIUMDB_SCREAMING_SNAKE_CASE` env vars to these `snake_case`
+/// fields — e.g. `CAMBIUMDB_REDIS_URL` → `redis_url`. Use [`Config::from_env`]
 /// rather than calling `envy` directly so the prefix is applied.
 ///
 /// Required env vars (no defaults — service fails fast if missing):
-/// - `GROVEFS_REDIS_URL`
-/// - `GROVEFS_S3_BUCKET`
-/// - `GROVEFS_S3_REGION`
+/// - `CAMBIUMDB_REDIS_URL`
+/// - `CAMBIUMDB_S3_BUCKET`
+/// - `CAMBIUMDB_S3_REGION`
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub redis_url: String,
@@ -198,7 +198,7 @@ fn default_flush_max_concurrent_puts() -> usize {
     8
 }
 fn default_auth_ssm_prefix() -> String {
-    "/grovefs/".to_string()
+    "/cambiumdb/".to_string()
 }
 fn default_true() -> bool {
     true

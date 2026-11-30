@@ -1,7 +1,7 @@
 //! Storage frame: a magic + fresh nonce prefix that makes every write's ETag unique.
 
 use bytes::Bytes;
-use grovefs::store::frame::{content_size, decode, encode, FrameError, FRAME_LEN};
+use cambiumdb_server::store::frame::{content_size, decode, encode, FrameError, FRAME_LEN};
 
 #[test]
 fn encode_decode_round_trip() {

@@ -1,4 +1,4 @@
-//! # GroveFS
+//! # CambiumDB
 //!
 //! A distributed content store with a 3-tier read-through cache and dual
 //! HTTP/gRPC transports.

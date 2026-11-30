@@ -1,5 +1,7 @@
 use super::common;
-use grovefs::store::write_tracker::{WriteFrequencyTracker, WriteProfile, WriteTrackerConfig};
+use cambiumdb_server::store::write_tracker::{
+    WriteFrequencyTracker, WriteProfile, WriteTrackerConfig,
+};
 
 /// Helper to create a tracker with test-friendly settings.
 async fn test_tracker(threshold: u32, window_seconds: u64) -> WriteFrequencyTracker {

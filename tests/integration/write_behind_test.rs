@@ -212,7 +212,7 @@ async fn write_behind_is_committed_synchronously() {
         .expect("write-behind object should already be in S3");
     let stored = head
         .metadata()
-        .and_then(|m| m.get("grovefs-version"))
-        .expect("grovefs-version metadata");
+        .and_then(|m| m.get("cambiumdb-version"))
+        .expect("cambiumdb-version metadata");
     assert_eq!(stored, &version.to_string());
 }

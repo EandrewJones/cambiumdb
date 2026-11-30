@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use grovefs::store::flush::FlushEntry;
-use grovefs::store::types::ObjectMeta;
+use cambiumdb_server::store::flush::FlushEntry;
+use cambiumdb_server::store::types::ObjectMeta;
 
 #[test]
 fn flush_entry_creation() {
@@ -39,7 +39,7 @@ fn flush_entry_preserves_content_bytes() {
 
 #[test]
 fn dedup_keeps_highest_version() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let entries = vec![
         FlushEntry {
@@ -101,7 +101,7 @@ fn dedup_keeps_highest_version() {
 
 #[test]
 fn dedup_single_entry_unchanged() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let entries = vec![FlushEntry {
         path: "only.md".to_string(),
@@ -123,7 +123,7 @@ fn dedup_single_entry_unchanged() {
 
 #[test]
 fn dedup_empty_vec_returns_empty() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let entries: Vec<FlushEntry> = vec![];
     let deduped = dedup_entries(entries);
@@ -132,7 +132,7 @@ fn dedup_empty_vec_returns_empty() {
 
 #[test]
 fn dedup_multiple_distinct_paths_all_kept() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let entries = vec![
         FlushEntry {
@@ -243,7 +243,7 @@ async fn channel_closes_when_sender_dropped() {
 
 #[test]
 fn dedup_preserves_content_of_highest_version() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let entries = vec![
         FlushEntry {
@@ -306,7 +306,7 @@ fn flush_entry_zero_length_content() {
 
 #[test]
 fn dedup_non_monotonic_versions_keeps_highest() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let entries = vec![
         FlushEntry {
@@ -363,7 +363,7 @@ fn dedup_non_monotonic_versions_keeps_highest() {
 
 #[test]
 fn dedup_many_paths() {
-    use grovefs::store::flush::dedup_entries;
+    use cambiumdb_server::store::flush::dedup_entries;
 
     let mut entries = Vec::with_capacity(1000);
     for path_idx in 0..100 {

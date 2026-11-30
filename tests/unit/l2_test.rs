@@ -1,4 +1,4 @@
-use grovefs::store::circuit_breaker::CircuitBreaker;
+use cambiumdb_server::store::circuit_breaker::CircuitBreaker;
 use std::time::Duration;
 
 #[tokio::test]

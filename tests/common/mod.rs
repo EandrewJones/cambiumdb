@@ -1,9 +1,9 @@
 use aws_sdk_s3::Client as S3Client;
-use grovefs::auth::policy::{AuthConfig, ClientPolicy};
-use grovefs::auth::AuthLayer;
-use grovefs::config::Config;
-use grovefs::store::Store;
-use grovefs::transport;
+use cambiumdb_server::auth::policy::{AuthConfig, ClientPolicy};
+use cambiumdb_server::auth::AuthLayer;
+use cambiumdb_server::config::Config;
+use cambiumdb_server::store::Store;
+use cambiumdb_server::transport;
 use std::sync::Arc;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -216,8 +216,8 @@ async fn shared_infra() -> &'static SharedInfra {
                 s3_region: "us-east-1".to_string(),
                 s3_endpoint: None,
                 s3_force_path_style: false,
-                auth_key_source: grovefs::config::AuthKeySource::Env,
-                auth_ssm_prefix: "/grovefs/".to_string(),
+                auth_key_source: cambiumdb_server::config::AuthKeySource::Env,
+                auth_ssm_prefix: "/cambiumdb/".to_string(),
                 http_port: 0,
                 grpc_port: 0,
                 l1_max_size_mb: 10,
@@ -226,7 +226,7 @@ async fn shared_infra() -> &'static SharedInfra {
                 flush_interval_seconds: 5,
                 flush_batch_size: 50,
                 flush_max_concurrent_puts: 8,
-                transport: grovefs::config::TransportMode::Both,
+                transport: cambiumdb_server::config::TransportMode::Both,
                 metadata_index_enabled: true,
                 auto_compress_text: true,
                 pubsub_enabled: true,
@@ -283,7 +283,7 @@ async fn start_http_and_grpc(store: Arc<Store>, auth_layer: AuthLayer) -> (Strin
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
-        .set_serving::<transport::grpc::proto::grove_fs_server::GroveFsServer<
+        .set_serving::<transport::grpc::proto::cambium_db_server::CambiumDbServer<
             transport::grpc::GrpcService,
         >>()
         .await;
@@ -414,10 +414,10 @@ pub async fn redis_connection() -> redis::aio::ConnectionManager {
     redis::aio::ConnectionManager::new(client).await.unwrap()
 }
 
-/// Build an [`L2Cache`](grovefs::store::l2::L2Cache) on the shared Redis, for
+/// Build an [`L2Cache`](cambiumdb_server::store::l2::L2Cache) on the shared Redis, for
 /// driving the cache tier directly.
-pub async fn l2_cache() -> grovefs::store::l2::L2Cache {
-    grovefs::store::l2::L2Cache::new(&shared_infra().await.redis.url)
+pub async fn l2_cache() -> cambiumdb_server::store::l2::L2Cache {
+    cambiumdb_server::store::l2::L2Cache::new(&shared_infra().await.redis.url)
         .await
         .unwrap()
 }

@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use grovefs::store::l1::L1Cache;
-use grovefs::store::types::{CacheEntry, CacheWrite, ObjectMeta};
+use cambiumdb_server::store::l1::L1Cache;
+use cambiumdb_server::store::types::{CacheEntry, CacheWrite, ObjectMeta};
 
 fn make_entry(path: &str, content: &[u8], version: u64) -> CacheEntry {
     CacheEntry::new(

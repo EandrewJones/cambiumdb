@@ -1,14 +1,14 @@
-use grovefs::config::{AuthKeySource, Config, TransportMode};
+use cambiumdb_server::config::{AuthKeySource, Config, TransportMode};
 
 /// The three required config env vars — everything else has defaults.
 fn required_vars() -> Vec<(String, String)> {
     vec![
         (
-            "GROVEFS_REDIS_URL".to_string(),
+            "CAMBIUMDB_REDIS_URL".to_string(),
             "redis://127.0.0.1:6379".to_string(),
         ),
-        ("GROVEFS_S3_BUCKET".to_string(), "grovefs".to_string()),
-        ("GROVEFS_S3_REGION".to_string(), "us-east-1".to_string()),
+        ("CAMBIUMDB_S3_BUCKET".to_string(), "cambiumdb".to_string()),
+        ("CAMBIUMDB_S3_REGION".to_string(), "us-east-1".to_string()),
     ]
 }
 
@@ -23,7 +23,7 @@ fn config_defaults() {
     let config: Config = Config::from_vars(required_vars()).unwrap();
 
     assert_eq!(config.redis_url, "redis://127.0.0.1:6379");
-    assert_eq!(config.s3_bucket, "grovefs");
+    assert_eq!(config.s3_bucket, "cambiumdb");
     assert_eq!(config.s3_region, "us-east-1");
     assert_eq!(config.http_port, 8080);
     assert_eq!(config.grpc_port, 50051);
@@ -36,7 +36,7 @@ fn config_defaults() {
     assert_eq!(config.s3_endpoint, None);
     assert!(!config.s3_force_path_style);
     assert_eq!(config.auth_key_source, AuthKeySource::Env);
-    assert_eq!(config.auth_ssm_prefix, "/grovefs/");
+    assert_eq!(config.auth_ssm_prefix, "/cambiumdb/");
     assert!(config.metadata_index_enabled);
     assert!(config.auto_compress_text);
     assert!(config.pubsub_enabled);
@@ -48,39 +48,42 @@ fn config_defaults() {
 fn config_custom_values() {
     let vars = vec![
         (
-            "GROVEFS_REDIS_URL".to_string(),
+            "CAMBIUMDB_REDIS_URL".to_string(),
             "redis://custom:6380".to_string(),
         ),
-        ("GROVEFS_S3_BUCKET".to_string(), "my-bucket".to_string()),
-        ("GROVEFS_S3_REGION".to_string(), "eu-west-1".to_string()),
-        ("GROVEFS_HTTP_PORT".to_string(), "9090".to_string()),
-        ("GROVEFS_GRPC_PORT".to_string(), "50052".to_string()),
-        ("GROVEFS_L1_MAX_SIZE_MB".to_string(), "512".to_string()),
+        ("CAMBIUMDB_S3_BUCKET".to_string(), "my-bucket".to_string()),
+        ("CAMBIUMDB_S3_REGION".to_string(), "eu-west-1".to_string()),
+        ("CAMBIUMDB_HTTP_PORT".to_string(), "9090".to_string()),
+        ("CAMBIUMDB_GRPC_PORT".to_string(), "50052".to_string()),
+        ("CAMBIUMDB_L1_MAX_SIZE_MB".to_string(), "512".to_string()),
         (
-            "GROVEFS_L1_DEFAULT_TTL_SECONDS".to_string(),
+            "CAMBIUMDB_L1_DEFAULT_TTL_SECONDS".to_string(),
             "30".to_string(),
         ),
         (
-            "GROVEFS_DEFAULT_TTL_SECONDS".to_string(),
+            "CAMBIUMDB_DEFAULT_TTL_SECONDS".to_string(),
             "7200".to_string(),
         ),
         (
-            "GROVEFS_FLUSH_INTERVAL_SECONDS".to_string(),
+            "CAMBIUMDB_FLUSH_INTERVAL_SECONDS".to_string(),
             "10".to_string(),
         ),
-        ("GROVEFS_FLUSH_BATCH_SIZE".to_string(), "100".to_string()),
-        ("GROVEFS_TRANSPORT".to_string(), "grpc".to_string()),
+        ("CAMBIUMDB_FLUSH_BATCH_SIZE".to_string(), "100".to_string()),
+        ("CAMBIUMDB_TRANSPORT".to_string(), "grpc".to_string()),
         (
-            "GROVEFS_S3_ENDPOINT".to_string(),
+            "CAMBIUMDB_S3_ENDPOINT".to_string(),
             "http://minio:9000".to_string(),
         ),
         (
-            "GROVEFS_S3_FORCE_PATH_STYLE".to_string(),
+            "CAMBIUMDB_S3_FORCE_PATH_STYLE".to_string(),
             "true".to_string(),
         ),
-        ("GROVEFS_AUTH_KEY_SOURCE".to_string(), "aws-ssm".to_string()),
         (
-            "GROVEFS_AUTH_SSM_PREFIX".to_string(),
+            "CAMBIUMDB_AUTH_KEY_SOURCE".to_string(),
+            "aws-ssm".to_string(),
+        ),
+        (
+            "CAMBIUMDB_AUTH_SSM_PREFIX".to_string(),
             "/acme/prod/".to_string(),
         ),
     ];
@@ -107,7 +110,10 @@ fn config_custom_values() {
 #[test]
 fn config_invalid_port_fails() {
     let mut vars = required_vars();
-    vars.push(("GROVEFS_HTTP_PORT".to_string(), "not_a_number".to_string()));
+    vars.push((
+        "CAMBIUMDB_HTTP_PORT".to_string(),
+        "not_a_number".to_string(),
+    ));
 
     let result = Config::from_vars(vars);
     assert!(result.is_err());
@@ -116,7 +122,7 @@ fn config_invalid_port_fails() {
 #[test]
 fn config_transport_http() {
     let mut vars = required_vars();
-    vars.push(("GROVEFS_TRANSPORT".to_string(), "http".to_string()));
+    vars.push(("CAMBIUMDB_TRANSPORT".to_string(), "http".to_string()));
     let config: Config = Config::from_vars(vars).unwrap();
     assert_eq!(config.transport, TransportMode::Http);
 }
@@ -124,7 +130,7 @@ fn config_transport_http() {
 #[test]
 fn config_transport_both() {
     let mut vars = required_vars();
-    vars.push(("GROVEFS_TRANSPORT".to_string(), "both".to_string()));
+    vars.push(("CAMBIUMDB_TRANSPORT".to_string(), "both".to_string()));
     let config: Config = Config::from_vars(vars).unwrap();
     assert_eq!(config.transport, TransportMode::Both);
 }
@@ -132,7 +138,7 @@ fn config_transport_both() {
 #[test]
 fn config_transport_invalid_fails() {
     let mut vars = required_vars();
-    vars.push(("GROVEFS_TRANSPORT".to_string(), "websocket".to_string()));
+    vars.push(("CAMBIUMDB_TRANSPORT".to_string(), "websocket".to_string()));
     let result = Config::from_vars(vars);
     assert!(result.is_err());
 }

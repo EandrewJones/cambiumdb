@@ -13,8 +13,8 @@ RUN cargo build --release --features "${FEATURES}"
 FROM ghcr.io/grpc-ecosystem/grpc-health-probe:v0.4.35 AS grpc-health-probe
 
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=builder /app/target/release/grovefs /usr/local/bin/
+COPY --from=builder /app/target/release/cambiumdb /usr/local/bin/
 COPY --from=grpc-health-probe /ko-app/grpc-health-probe /usr/local/bin/
 EXPOSE 8080 50051
 USER nonroot
-ENTRYPOINT ["grovefs"]
+ENTRYPOINT ["cambiumdb"]
