@@ -2,12 +2,15 @@
 //! requests, delivers its wake-ups and resolves client calls. It makes no
 //! decisions: no retries, no backoff, no interpretation of responses.
 use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
 use grovefs_core::owner::{CloseReason, Input, Output, StateMachine};
+use grovefs_core::storage::StorageResponse;
 use grovefs_core::types::{ClientTag, Instant, Op, Outcome, ReqId};
 use grovefs_storage::Storage;
 use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,10 +48,19 @@ impl Clock for SystemClock {
     }
 }
 
-/// The state machine closed; every pending and future call fails with this.
+/// Why the driver stopped serving calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedBy {
+    /// The state machine decided to close.
+    Owner(CloseReason),
+    /// The driver itself stopped: a panic, or shutdown after the last handle dropped.
+    Driver(String),
+}
+
+/// The driver closed; every pending and future call fails with this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Closed {
-    pub reason: CloseReason,
+    pub reason: ClosedBy,
 }
 
 impl std::fmt::Display for Closed {
@@ -58,6 +70,25 @@ impl std::fmt::Display for Closed {
 }
 
 impl std::error::Error for Closed {}
+
+/// Why a `query` failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    Closed(Closed),
+    /// The query closure panicked; the driver keeps running.
+    Panicked(String),
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryError::Closed(c) => c.fmt(f),
+            QueryError::Panicked(m) => write!(f, "query panicked: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
 
 type QueryFn<M> = Box<dyn FnOnce(&M) + Send>;
 
@@ -71,30 +102,50 @@ enum Command<M> {
 }
 
 struct Shared {
-    closed: Mutex<Option<CloseReason>>,
+    closed: Mutex<Option<ClosedBy>>,
     next_tag: AtomicU64,
 }
 
-pub struct DriverHandle<M> {
-    tx: mpsc::UnboundedSender<Command<M>>,
-    shared: Arc<Shared>,
-    _m: PhantomData<fn() -> M>,
-}
-
 impl Shared {
+    /// Records the first close reason; later ones are ignored.
+    fn set_closed(&self, reason: ClosedBy) {
+        let mut g = self.closed.lock().unwrap();
+        if g.is_none() {
+            *g = Some(reason);
+        }
+    }
+
     fn closed_err(&self) -> Closed {
         let reason = self
             .closed
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| CloseReason::StoragePermanent("driver task ended".into()));
+            .unwrap_or_else(|| ClosedBy::Driver("driver task ended".into()));
         Closed { reason }
     }
 }
 
+fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic".to_string()
+    }
+}
+
+/// Dropping the last handle shuts the driver down: it stops accepting
+/// commands and lets in-flight storage requests finish.
+pub struct DriverHandle<M> {
+    tx: mpsc::UnboundedSender<Command<M>>,
+    shared: Arc<Shared>,
+    _m: PhantomData<fn() -> M>,
+}
+
 impl<M> DriverHandle<M> {
-    pub fn closed(&self) -> Option<CloseReason> {
+    pub fn closed(&self) -> Option<ClosedBy> {
         self.shared.closed.lock().unwrap().clone()
     }
 
@@ -111,30 +162,35 @@ impl<M> DriverHandle<M> {
         }
     }
 
-    /// Run `f` against the machine inside the driver task.
+    /// Run `f` against the machine inside the driver task. A panic in `f`
+    /// fails only this call.
     pub fn query<R: Send + 'static>(
         &self,
         f: impl FnOnce(&M) -> R + Send + 'static,
-    ) -> impl Future<Output = Result<R, Closed>> + 'static {
+    ) -> impl Future<Output = Result<R, QueryError>> + 'static {
         let (reply, rx) = oneshot::channel();
         let cmd = Command::Query(Box::new(move |m: &M| {
-            let _ = reply.send(f(m));
+            let r = catch_unwind(AssertUnwindSafe(|| f(m))).map_err(panic_message);
+            let _ = reply.send(r);
         }));
         let sent = self.tx.send(cmd).is_ok();
         let shared = self.shared.clone();
         async move {
             if !sent {
-                return Err(shared.closed_err());
+                return Err(QueryError::Closed(shared.closed_err()));
             }
-            rx.await.map_err(|_| shared.closed_err())
+            match rx.await {
+                Ok(Ok(r)) => Ok(r),
+                Ok(Err(msg)) => Err(QueryError::Panicked(msg)),
+                Err(_) => Err(QueryError::Closed(shared.closed_err())),
+            }
         }
     }
 }
 
 pub struct Driver;
 
-type StorageFuture =
-    Pin<Box<dyn Future<Output = (ReqId, grovefs_core::storage::StorageResponse)> + Send>>;
+type StorageFuture = Pin<Box<dyn Future<Output = (ReqId, Result<StorageResponse, String>)> + Send>>;
 
 impl Driver {
     pub fn spawn<M: StateMachine + Send + 'static>(
@@ -167,6 +223,21 @@ impl Driver {
     }
 }
 
+/// Fallback for an unexpected unwind (e.g. a panicking `Clock`): records the
+/// close reason before the task's pending replies are dropped.
+struct CloseGuard(Arc<Shared>);
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        let why = if std::thread::panicking() {
+            "panic in driver task"
+        } else {
+            "driver task ended"
+        };
+        self.0.set_closed(ClosedBy::Driver(why.into()));
+    }
+}
+
 struct Task<M> {
     machine: M,
     storage: Arc<dyn Storage>,
@@ -179,14 +250,17 @@ struct Task<M> {
 }
 
 impl<M: StateMachine + Send + 'static> Task<M> {
-    /// Handles one output. Returns false once the machine has closed.
-    fn apply(&mut self, out: Output) -> bool {
+    /// Handles one output. `Some(reason)` means the driver must stop.
+    fn apply(&mut self, out: Output) -> Option<ClosedBy> {
         match out {
             Output::Storage { req, request } => {
                 let storage = self.storage.clone();
-                self.in_flight.push(Box::pin(
-                    async move { (req, storage.execute(request).await) },
-                ));
+                self.in_flight.push(Box::pin(async move {
+                    let r = AssertUnwindSafe(storage.execute(request))
+                        .catch_unwind()
+                        .await;
+                    (req, r.map_err(panic_message))
+                }));
             }
             Output::Ack { tag, outcome } => {
                 if let Some(reply) = self.pending.remove(&tag) {
@@ -194,67 +268,85 @@ impl<M: StateMachine + Send + 'static> Task<M> {
                 }
             }
             Output::WakeAt(t) => self.wake = Some(t),
-            Output::Closed { reason } => {
-                *self.shared.closed.lock().unwrap() = Some(reason);
-                return false;
-            }
+            Output::Closed { reason } => return Some(ClosedBy::Owner(reason)),
         }
-        true
+        None
     }
 
-    /// Drains the machine's outputs. Returns false once it has closed.
-    fn drain(&mut self) -> bool {
-        while let Some(out) = self.machine.poll() {
-            if !self.apply(out) {
-                return false;
+    fn drain(&mut self) -> Option<ClosedBy> {
+        loop {
+            let out = match catch_unwind(AssertUnwindSafe(|| self.machine.poll())) {
+                Ok(Some(out)) => out,
+                Ok(None) => return None,
+                Err(p) => return Some(ClosedBy::Driver(format!("panic: {}", panic_message(p)))),
+            };
+            if let Some(r) = self.apply(out) {
+                return Some(r);
             }
         }
-        true
     }
 
-    fn feed(&mut self, input: Input) -> bool {
+    fn feed(&mut self, input: Input) -> Option<ClosedBy> {
         let now = self.clock.now();
-        self.machine.handle(input, now);
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| self.machine.handle(input, now))) {
+            return Some(ClosedBy::Driver(format!("panic: {}", panic_message(p))));
+        }
         self.drain()
     }
 
+    /// Publishes the reason, fails every pending call, stops accepting
+    /// commands, then lets in-flight storage requests finish. A put is never
+    /// cancelled mid-request; its response is discarded.
+    async fn shutdown(&mut self, reason: ClosedBy) {
+        self.shared.set_closed(reason);
+        self.pending.clear();
+        self.rx.close();
+        while self.in_flight.next().await.is_some() {}
+    }
+
     async fn run(mut self, initial: Vec<Output>) {
+        let _guard = CloseGuard(self.shared.clone());
+        let mut stop = None;
         for out in initial {
-            if !self.apply(out) {
-                return;
+            if let Some(r) = self.apply(out) {
+                stop = Some(r);
+                break;
             }
         }
-        if !self.drain() {
-            return;
+        if stop.is_none() {
+            stop = self.drain();
         }
-        loop {
+        while stop.is_none() {
             let sleep = self.wake.map(|t| {
                 let micros = t.0.saturating_sub(self.clock.now().0);
                 Box::pin(tokio::time::sleep(Duration::from_micros(micros)))
             });
-            let alive = tokio::select! {
+            stop = tokio::select! {
                 cmd = self.rx.recv() => match cmd {
-                    None => return,
+                    None => Some(ClosedBy::Driver("shut down".into())),
                     Some(Command::Submit { op, tag, reply }) => {
                         self.pending.insert(tag, reply);
                         self.feed(Input::Submit { op, tag })
                     }
                     Some(Command::Query(f)) => {
                         f(&self.machine);
-                        true
+                        None
                     }
                 },
-                Some((req, resp)) = self.in_flight.next(), if !self.in_flight.is_empty() => {
-                    self.feed(Input::Storage { req, resp })
+                Some((req, res)) = self.in_flight.next(), if !self.in_flight.is_empty() => {
+                    match res {
+                        Ok(resp) => self.feed(Input::Storage { req, resp }),
+                        Err(msg) => Some(ClosedBy::Driver(format!("panic: {msg}"))),
+                    }
                 }
                 _ = async { sleep.unwrap().await }, if sleep.is_some() => {
                     self.wake = None;
                     self.feed(Input::Tick)
                 }
             };
-            if !alive {
-                return;
-            }
+        }
+        if let Some(reason) = stop {
+            self.shutdown(reason).await;
         }
     }
 }
