@@ -1949,6 +1949,8 @@ dependencies = [
  "grovefs-core",
  "grovefs-storage",
  "rand 0.10.1",
+ "tempfile",
+ "testcontainers",
  "thiserror 2.0.18",
  "tokio",
 ]
