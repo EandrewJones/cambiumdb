@@ -1944,7 +1944,9 @@ dependencies = [
 name = "grovefs-sim"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "grovefs-core",
+ "rand_chacha 0.9.0",
 ]
 
 [[package]]
