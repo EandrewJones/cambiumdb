@@ -1,1 +1,217 @@
-//! Stub; filled by a later task.
+//! Local-filesystem backend.
+//!
+//! Layout: a key maps to the nested path `<root>/objects/<key>`, one directory per `/`
+//! segment (builder's choice; it makes `List` a directory walk). Keys that cannot be a plain
+//! relative path (empty, leading or trailing `/`, empty or `.` segments, NUL) are refused with
+//! `Permanent`. As with any hierarchical layout, a key that is a path prefix of another key
+//! (`a` and `a/b`) cannot coexist; the engine's keys never do that.
+//!
+//! Create-only is atomic and durable:
+//! 1. write the bytes to a uniquely named file under `<root>/tmp` and fsync it;
+//! 2. `link()` it to the final path. `link` fails with `EEXIST` if the target exists, so exactly
+//!    one racing creator wins, and the object appears fully written or not at all (unlike a bare
+//!    `O_CREAT|O_EXCL`, which would expose a partially written file to readers);
+//! 3. unlink the temp name, then fsync the object's directory (and the parents of any
+//!    directories we created) so the new name survives a crash.
+//!
+//! A failure before the `link` did not take effect (`Permanent`). A failure after a successful
+//! `link` is reported as `Ambiguous`: the object is visible, but we cannot promise durability.
+use crate::Storage;
+use bytes::Bytes;
+use grovefs_core::conformance::slice_range;
+use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+pub struct LocalFsStorage {
+    objects: Arc<PathBuf>,
+    tmp: Arc<PathBuf>,
+}
+
+impl LocalFsStorage {
+    pub fn new(root: PathBuf) -> io::Result<Self> {
+        let objects = root.join("objects");
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&objects)?;
+        fs::create_dir_all(&tmp)?;
+        sync_dir(&root)?;
+        Ok(LocalFsStorage {
+            objects: Arc::new(objects),
+            tmp: Arc::new(tmp),
+        })
+    }
+
+    fn path_of(&self, key: &Key) -> Result<PathBuf, StorageError> {
+        let s = key.as_str();
+        let bad = s.is_empty()
+            || s.contains('\0')
+            || s.split('/').any(|seg| seg.is_empty() || seg == ".");
+        if bad {
+            return Err(StorageError::Permanent(format!(
+                "key {s:?} is not representable as a file path"
+            )));
+        }
+        Ok(self.objects.join(s))
+    }
+
+    fn put(&self, key: &Key, bytes: &[u8]) -> Result<PutOutcome, StorageError> {
+        let dest = self.path_of(key)?;
+        let perm = |e: io::Error| StorageError::Permanent(e.to_string());
+        let tmp_path = self.tmp.join(format!(
+            "{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write = || -> io::Result<()> {
+            let mut f = File::create_new(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(perm(e));
+        }
+        let parent = dest.parent().expect("object paths have a parent");
+        let created_dirs = match create_dirs(parent) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(perm(e));
+            }
+        };
+        let linked = fs::hard_link(&tmp_path, &dest);
+        let _ = fs::remove_file(&tmp_path);
+        match linked {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(PutOutcome::AlreadyExists),
+            Err(e) => Err(perm(e)),
+            Ok(()) => {
+                // The object is visible now; failing to make it durable leaves its fate unknown.
+                let durable = sync_dir(parent).and_then(|()| {
+                    created_dirs
+                        .iter()
+                        .try_for_each(|d| sync_dir(d.parent().unwrap_or(d)))
+                });
+                durable
+                    .map(|()| PutOutcome::Created)
+                    .map_err(|_| StorageError::Ambiguous)
+            }
+        }
+    }
+
+    fn get(
+        &self,
+        key: &Key,
+        range: &Option<std::ops::Range<u64>>,
+    ) -> Result<Option<Bytes>, StorageError> {
+        let path = self.path_of(key)?;
+        match fs::read(&path) {
+            Ok(data) => Ok(Some(Bytes::copy_from_slice(slice_range(&data, range)))),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(StorageError::Permanent(e.to_string())),
+        }
+    }
+
+    fn list(&self, prefix: &Key) -> Result<Vec<Key>, StorageError> {
+        let p = prefix.as_str();
+        // Walk from the deepest whole directory in the prefix, then filter by string prefix.
+        let start = match p.rfind('/') {
+            Some(i) => self.objects.join(&p[..i]),
+            None => (*self.objects).clone(),
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![start];
+        while let Some(dir) = stack.pop() {
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(StorageError::Permanent(e.to_string())),
+            };
+            for entry in rd {
+                let entry = entry.map_err(|e| StorageError::Permanent(e.to_string()))?;
+                let path = entry.path();
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| StorageError::Permanent(e.to_string()))?;
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(&*self.objects) {
+                    let name = rel
+                        .to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/");
+                    if name.starts_with(p) {
+                        if let Ok(k) = Key::new(name) {
+                            out.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Create `dir` and its missing ancestors; return the ones we created.
+fn create_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.exists() {
+            break;
+        }
+        missing.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    fs::create_dir_all(dir)?;
+    Ok(missing)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[async_trait::async_trait]
+impl Storage for LocalFsStorage {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        let this = self.clone();
+        let is_put = matches!(req, StorageRequest::PutIfAbsent { .. });
+        let is_get = matches!(req, StorageRequest::Get { .. });
+        let joined = tokio::task::spawn_blocking(move || match req {
+            StorageRequest::PutIfAbsent { key, bytes } => {
+                StorageResponse::Put(this.put(&key, &bytes))
+            }
+            StorageRequest::Get { key, range } => StorageResponse::Get(this.get(&key, &range)),
+            StorageRequest::List { prefix } => StorageResponse::List(this.list(&prefix)),
+        })
+        .await;
+        joined.unwrap_or_else(|e| {
+            // The blocking task panicked. A put may or may not have happened.
+            if is_put {
+                StorageResponse::Put(Err(StorageError::Ambiguous))
+            } else if is_get {
+                StorageResponse::Get(Err(StorageError::Permanent(e.to_string())))
+            } else {
+                StorageResponse::List(Err(StorageError::Permanent(e.to_string())))
+            }
+        })
+    }
+}

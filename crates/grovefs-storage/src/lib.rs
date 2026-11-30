@@ -4,6 +4,9 @@ pub mod localfs;
 pub mod memory;
 pub mod s3;
 
+pub use localfs::LocalFsStorage;
+pub use memory::MemoryStorage;
+
 use grovefs_core::storage::{StorageRequest, StorageResponse};
 
 /// One attempt per request; backends never retry or resolve ambiguity.
