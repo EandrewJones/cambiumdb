@@ -225,3 +225,114 @@ fn fetch_for_tombstone_is_none() {
     let i = index();
     assert!(fetch_for(&ns(), i.get(&p("a")).unwrap()).is_none());
 }
+
+fn fence(no: u64, first: u64, last: u64, epoch: u64, prev: [u8; 32]) -> Segment {
+    let mut s = seg(no, first, last, prev, vec![]);
+    s.header.epoch = Epoch(epoch);
+    s
+}
+
+#[test]
+fn fence_segment_applies() {
+    let mut i = index();
+    i.set_last_hash(h(12));
+    i.apply_segment(&fence(3, 4, 3, 1, h(12))).unwrap();
+    assert_eq!(i.last_seq(), Seq(3));
+    assert_eq!(i.last_segment(), SegNo(3));
+    let mut i = index();
+    i.apply_segment(&fence(3, 4, 3, 7, h(12))).unwrap();
+    assert_eq!(i.epoch_seen_max(), Epoch(7));
+    // a fence whose last_seq claims seqs it does not carry is corrupt
+    assert!(index().apply_segment(&fence(3, 4, 4, 1, h(12))).is_err());
+}
+
+#[test]
+fn skipped_seq_is_corrupt() {
+    let mut i = Index::empty();
+    // last_seq 5 but only seq 1 committed
+    let s = seg(
+        1,
+        1,
+        5,
+        [0; 32],
+        vec![committed(1, 1, vec![("a", put(0..1))])],
+    );
+    assert!(i.apply_segment(&s).is_err());
+    // seq 1 then 3
+    let s = seg(
+        1,
+        1,
+        3,
+        [0; 32],
+        vec![
+            committed(1, 1, vec![("a", put(0..1))]),
+            committed(2, 3, vec![("b", put(0..1))]),
+        ],
+    );
+    assert!(i.apply_segment(&s).is_err());
+    assert_eq!(i, Index::empty());
+}
+
+#[test]
+fn duplicate_seq_is_corrupt() {
+    let mut i = Index::empty();
+    let s = seg(
+        1,
+        1,
+        2,
+        [0; 32],
+        vec![
+            committed(1, 1, vec![("a", put(0..1))]),
+            committed(2, 1, vec![("b", put(0..1))]),
+        ],
+    );
+    assert!(i.apply_segment(&s).is_err());
+}
+
+#[test]
+fn duplicate_op_id_is_corrupt() {
+    // within a segment
+    let mut i = Index::empty();
+    let s = seg(
+        1,
+        1,
+        2,
+        [0; 32],
+        vec![
+            committed(1, 1, vec![("a", put(0..1))]),
+            committed(1, 2, vec![("b", put(0..1))]),
+        ],
+    );
+    assert!(i.apply_segment(&s).is_err());
+    assert_eq!(i, Index::empty());
+    // across segments
+    let mut dup = three();
+    dup[1].0.entries = vec![committed(1, 3, vec![("a", LoggedUpdate::Delete)])];
+    assert!(replay(None, dup).is_err());
+    // against a checkpoint's outcomes
+    let ck = replay(None, vec![three()[0].clone()])
+        .unwrap()
+        .to_checkpoint(&ns());
+    let mut next = three()[1].clone();
+    next.0.entries = vec![committed(2, 3, vec![("a", LoggedUpdate::Delete)])];
+    assert!(replay(Some(ck), vec![next]).is_err());
+}
+
+#[test]
+fn epoch_decrease_is_corrupt() {
+    let mut i = Index::empty();
+    let mut s1 = seg(
+        1,
+        1,
+        1,
+        [0; 32],
+        vec![committed(1, 1, vec![("a", put(0..1))])],
+    );
+    s1.header.epoch = Epoch(5);
+    i.apply_segment(&s1).unwrap();
+    let mut s2 = seg(2, 2, 2, h(1), vec![committed(2, 2, vec![("b", put(0..1))])]);
+    s2.header.epoch = Epoch(4);
+    assert!(i.apply_segment(&s2).is_err());
+    s2.header.epoch = Epoch(5);
+    assert!(i.apply_segment(&s2).is_ok());
+}

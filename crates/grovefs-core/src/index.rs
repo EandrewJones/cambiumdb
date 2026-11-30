@@ -107,18 +107,36 @@ impl Index {
                 self.last_seq.0, h.first_seq.0
             )));
         }
-        if h.last_seq.0 < self.last_seq.0 {
-            return Err(corrupt("segment last_seq precedes its first_seq"));
+        if h.epoch < self.epoch_seen_max {
+            return Err(corrupt(format!(
+                "epoch decreased: saw {}, segment has {}",
+                self.epoch_seen_max.0, h.epoch.0
+            )));
         }
+        // Rejected entries consume no seq, so committed seqs must be exactly
+        // first_seq, first_seq+1, ... and last_seq must be the final one (a fence has none).
+        let mut next = h.first_seq.0;
+        let mut seen = std::collections::BTreeSet::new();
         for e in &seg.entries {
+            if self.outcomes.contains_key(&e.op_id) || !seen.insert(e.op_id) {
+                return Err(corrupt("duplicate op_id in log"));
+            }
             if let LogStatus::Committed { seq } = &e.status {
-                if *seq < h.first_seq || *seq > h.last_seq {
+                if seq.0 != next {
                     return Err(corrupt(format!(
-                        "entry seq {} outside segment range",
-                        seq.0
+                        "committed seq {} where {} expected",
+                        seq.0, next
                     )));
                 }
+                next += 1;
             }
+        }
+        if h.last_seq.0 + 1 != next {
+            return Err(corrupt(format!(
+                "header last_seq {} does not match committed entries (expected {})",
+                h.last_seq.0,
+                next - 1
+            )));
         }
         for e in &seg.entries {
             match &e.status {
