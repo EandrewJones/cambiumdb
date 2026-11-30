@@ -332,6 +332,11 @@ Defaults confirmed from these numbers (the full table is below):
 
 Not measured: cross-AZ clients, contended `If-Match` (irrelevant to this design), large or full buckets, and repeated runs.
 
+## Known limitations
+
+- **A corrupt newest checkpoint makes the namespace unopenable.** Recovery closes `Corrupt` on a CRC, decode, namespace or chain mismatch in the newest checkpoint, even though the log is intact and a checkpoint is only an optimisation. This slice has no `delete` to clear it. Falling back to the next-older checkpoint and then to a full replay is a tracked follow-up.
+- Simulator sweeps should use the `sweep` cargo profile (`cargo run --profile sweep -p grovefs-sim -- run ...`), which is release speed with debug assertions, so core's `debug_assert!`s are active.
+
 ## 7. Left to the builder
 
 - Binary encodings, as long as they are versioned and checksummed as above.

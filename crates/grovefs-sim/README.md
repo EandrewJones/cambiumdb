@@ -7,10 +7,11 @@ Design: [`docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md`](../..
 ## Example
 
 ```sh
-# sweep seeds 0..1000 on 4 worker threads (the default)
-cargo run -p grovefs-sim -- run --seeds 0..1000
+# sweep seeds 0..1000 on 4 worker threads (the default). The `sweep` profile is release speed
+# with debug assertions on, so core's debug_assert!s are checked too.
+cargo run --profile sweep -p grovefs-sim -- run --seeds 0..1000
 # the same with a zombie owner
-cargo run -p grovefs-sim -- run --seeds 0..1000 --zombie
+cargo run --profile sweep -p grovefs-sim -- run --seeds 0..1000 --zombie
 # replay one seed and print its trace
 cargo run -p grovefs-sim -- replay --seed 42 --trace
 ```
