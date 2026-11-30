@@ -39,9 +39,9 @@
 | Wave | Tasks (run concurrently within a wave) | Needs |
 |---|---|---|
 | 0 | T1 workspace + shared types + interface stubs | — |
-| 1 | T2 encoding · T3 Index/replay · T4 Memory/LocalFs + conformance · T5 S3 backend · T6 driver (mock machine) · T11 sim harness (mock machine) | T1 |
+| 1 | T2 encoding · T3 Index/replay · T4 Memory/LocalFs + conformance · T6 driver (mock machine) · T11 sim harness (mock machine); then T5 S3 backend once T4 is merged | T1 (T5 also needs T4) |
 | 2 | T7 owner recovery → T8 owner serving → T9 owner slot rule + deadlines → T10 checkpointer (sequential: same module) | T2, T3 |
-| 3 | T12 Rust API · T13 engine integration tests + demo CLI + bench · T14 simulator on the real owner | T4–T11 |
+| 3 | T12 Rust API and T14 simulator on the real owner, in parallel; then T13 engine integration + demo + bench once T12 is merged | T4–T11 |
 | 4 | T15 docs (README section, ARCHITECTURE note, crate READMEs) | T12–T14 |
 
 T1 creates every module file as an empty stub and declares it in each crate's `lib.rs`, so parallel tasks never edit the same `lib.rs` line. A task adds dependencies only to its own crate's `Cargo.toml`. If two tasks in one wave add a dependency to the same crate (T4 and T5 both touch `grovefs-storage`), the merge keeps both lines.
@@ -97,12 +97,17 @@ pub struct OwnerConfig { pub window_us: u64, pub max_batch_bytes: u64, pub max_b
   pub op_deadline_us: u64, pub checkpoint_every_segments: u64, pub checkpoint_every_bytes: u64,
   pub probe_window: u32, pub probe_bytes: u64, pub backoff_initial_us: u64, pub backoff_max_us: u64 }  // Default = Global Constraints values
 
+pub struct CorruptError { pub reason: String }   // used by encoding (T2), index/replay (T3), owner
+
 // grovefs-core::storage
 pub struct Key(String);   // Key::new(String) -> Result<Key, NameError>: UTF-8, ≤1024 bytes, no ".."
 pub enum StorageRequest { PutIfAbsent { key: Key, bytes: Bytes }, Get { key: Key, range: Option<Range<u64>> }, List { prefix: Key } }
 pub enum PutOutcome { Created, AlreadyExists }
 pub enum StorageError { Transient, Ambiguous, Permanent(String) }
 pub enum StorageResponse { Put(Result<PutOutcome, StorageError>), Get(Result<Option<Bytes>, StorageError>), List(Result<Vec<Key>, StorageError>) }
+
+// grovefs-core::conformance (type only; Task 4 implements check)
+pub struct TraceEvent { pub req: StorageRequest, pub resp: StorageResponse, pub start: Instant, pub end: Instant }
 
 // grovefs-core::owner (stubs with todo!() bodies; Task 7 fills them)
 pub enum Input { Submit { op: Op, tag: ClientTag }, Tick, Storage { req: ReqId, resp: StorageResponse } }
@@ -173,7 +178,7 @@ Also add `pub fn validate(&self) -> Result<(), NameError>` on `Op` (metadata siz
   - `decode_segment(&[u8]) -> Result<Segment, CorruptError>`.
   - `segment_hash(&[u8]) -> [u8; 32]` (SHA-256 of the full encoded segment).
   - `encode_checkpoint(&Checkpoint) -> Bytes` and `decode_checkpoint(&[u8]) -> Result<Checkpoint, CorruptError>`.
-  - `CorruptError { reason: String }`.
+  - `CorruptError` is defined in Task 1; use it, don't redefine it.
   - `keys::{epoch(&Namespace, Epoch) -> Key, log(&Namespace, SegNo) -> Key, blob(&Namespace, &[u8;32]) -> Key, ckpt(&Namespace, SegNo) -> Key, parse_number(&Key) -> Option<u64>}` plus prefix helpers `epoch_prefix`, `log_prefix`, `ckpt_prefix`.
 
 Encoding is the builder's choice: postcard, bincode, or hand-rolled are all fine. It must be versioned (magic `GFSL` + version 1) and checksummed (CRC32C over everything after the header CRC field).
@@ -244,7 +249,7 @@ Requirement semantics (spec §5.3, confirmed):
 **Interfaces:**
 - Consumes: the T1 storage vocabulary and the `Storage` trait.
 - Produces:
-  - `grovefs_core::conformance::{TraceEvent { req: StorageRequest, resp: StorageResponse, start: Instant, end: Instant }, check(&[TraceEvent]) -> Result<(), Violation>, Violation { property: u8, detail: String }}`.
+  - `grovefs_core::conformance::{check(&[TraceEvent]) -> Result<(), Violation>, Violation { property: u8, detail: String }}` (`TraceEvent` is defined in Task 1).
   - `grovefs_storage::{MemoryStorage::new(), LocalFsStorage::new(root: PathBuf) -> io::Result<Self>}`.
   - `grovefs_storage::conformance::run_suite(storage: Arc<dyn Storage>, prefix: &str) -> Vec<TraceEvent>`. It runs the spec §5.2 scenarios and returns the trace. Callers then assert that `check(&trace)` is Ok.
   - `grovefs_storage::conformance::RecordingStorage<S>`: a wrapper that records a trace from any `Storage`.
@@ -330,7 +335,7 @@ Mechanics (spec §5.6):
 - No retries and no backoff in the driver.
 
 - [ ] **Step 1: Write the failing tests** with a hand-written `MockMachine` that records inputs and emits scripted outputs:
-  - `each_storage_output_executes_exactly_once` (counts calls on a `MemoryStorage` wrapper);
+  - `each_storage_output_executes_exactly_once` (counts calls on an in-test `CountingStorage` stub; do not depend on Task 4's backends);
   - `storage_response_is_fed_back_with_same_req_id`;
   - `ack_resolves_the_matching_submit`;
   - `wake_at_produces_one_tick_after_deadline` (tokio paused time);
