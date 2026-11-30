@@ -223,3 +223,37 @@ async fn server_errors_on_put_are_ambiguous_and_on_get_transient() {
         );
     }
 }
+
+#[tokio::test]
+async fn put_409_conflict_is_transient() {
+    let (endpoint, hits) = canned_server("409 Conflict").await;
+    let s = S3Storage::new(cfg(&endpoint)).unwrap();
+    assert_eq!(
+        s.execute(put_req("a")).await,
+        StorageResponse::Put(Err(StorageError::Transient))
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn put_412_is_already_exists_and_408_timeouts_classify() {
+    let (e, _) = canned_server("412 Precondition Failed").await;
+    let s = S3Storage::new(cfg(&e)).unwrap();
+    assert_eq!(
+        s.execute(put_req("a")).await,
+        StorageResponse::Put(Ok(PutOutcome::AlreadyExists))
+    );
+    let (e, _) = canned_server("408 Request Timeout").await;
+    let s = S3Storage::new(cfg(&e)).unwrap();
+    assert_eq!(
+        s.execute(put_req("a")).await,
+        StorageResponse::Put(Err(StorageError::Ambiguous))
+    );
+    let r = s
+        .execute(StorageRequest::Get {
+            key: k("a"),
+            range: None,
+        })
+        .await;
+    assert_eq!(r, StorageResponse::Get(Err(StorageError::Transient)));
+}

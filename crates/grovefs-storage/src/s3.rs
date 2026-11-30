@@ -107,7 +107,7 @@ fn cause(e: &OsError) -> Cause {
 
 fn put_error(e: &OsError) -> StorageError {
     match cause(e) {
-        Cause::Status(s) if (400..500).contains(&s) && s != 429 => {
+        Cause::Status(s) if (400..500).contains(&s) && s != 429 && s != 408 => {
             StorageError::Permanent(e.to_string())
         }
         // Timeout, reset, 5xx, throttling, or something we cannot classify: the server may
@@ -119,7 +119,7 @@ fn put_error(e: &OsError) -> StorageError {
 fn read_error(e: &OsError) -> StorageError {
     match cause(e) {
         Cause::Transport => StorageError::Transient,
-        Cause::Status(s) if s >= 500 || s == 429 => StorageError::Transient,
+        Cause::Status(s) if s >= 500 || s == 429 || s == 408 => StorageError::Transient,
         _ => StorageError::Permanent(e.to_string()),
     }
 }
@@ -136,7 +136,13 @@ impl S3Storage {
             .await
         {
             Ok(_) => Ok(PutOutcome::Created),
-            Err(OsError::AlreadyExists { .. }) => Ok(PutOutcome::AlreadyExists),
+            // object_store maps 412, 304 and 409 all to AlreadyExists. Only 412/304 mean the
+            // slot is occupied; a 409 ConditionalRequestConflict means a concurrent conditional
+            // write is in flight and this request did not apply.
+            Err(e @ OsError::AlreadyExists { .. }) => match cause(&e) {
+                Cause::Status(409) => Err(StorageError::Transient),
+                _ => Ok(PutOutcome::AlreadyExists),
+            },
             Err(e) => Err(put_error(&e)),
         }
     }
@@ -211,6 +217,71 @@ impl Storage for S3Storage {
             }
             StorageRequest::Get { key, range } => StorageResponse::Get(self.get(&key, range).await),
             StorageRequest::List { prefix } => StorageResponse::List(self.list(&prefix).await),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serve one canned response on a loopback port; returns the endpoint.
+    fn canned(status: &'static str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Guards the text-parsing of statuses against an upstream object_store rewording: real
+    /// errors from a real client must still yield their status.
+    #[tokio::test]
+    async fn status_parser_reads_real_object_store_errors() {
+        for (line, code) in [
+            ("503 Slow Down", 503u16),
+            ("409 Conflict", 409),
+            ("412 Precondition Failed", 412),
+            ("403 Forbidden", 403),
+            ("408 Request Timeout", 408),
+        ] {
+            let s = S3Storage::new(S3Config {
+                bucket: "b".into(),
+                region: "us-east-1".into(),
+                endpoint: Some(canned(line)),
+                allow_http: true,
+                access_key: Some("a".into()),
+                secret_key: Some("b".into()),
+                express: false,
+                request_timeout: Duration::from_secs(5),
+            })
+            .unwrap();
+            let e = s
+                .store
+                .put_opts(
+                    &Path::from("k"),
+                    PutPayload::from_static(b"x"),
+                    PutOptions {
+                        mode: PutMode::Create,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(cause(&e), Cause::Status(c) if c == code),
+                "{line}: {e:?}"
+            );
         }
     }
 }
