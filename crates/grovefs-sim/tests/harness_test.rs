@@ -1,8 +1,9 @@
 use bytes::Bytes;
 use grovefs_core::owner::{Input, Output, StateMachine};
 use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
-use grovefs_core::types::{ClientTag, Instant, Outcome, ReqId, Seq};
+use grovefs_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId, Seq};
 use grovefs_sim::{FaultRates, LatencyProfile, Sim, SimConfig};
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
@@ -15,6 +16,7 @@ fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
         paths: 16,
         zombie: false,
         crash_rate: 0.0,
+        max_steps: 1_000_000,
     }
 }
 
@@ -32,6 +34,7 @@ struct Mock {
     tags: Vec<(ReqId, ClientTag)>,
     ticks: Vec<Instant>,
     wake_on_submit: Vec<u64>,
+    fixed_req: bool,
 }
 
 impl Mock {
@@ -41,6 +44,7 @@ impl Mock {
             tags: vec![],
             ticks: vec![],
             wake_on_submit,
+            fixed_req: false,
         };
         (m, vec![])
     }
@@ -55,7 +59,7 @@ impl StateMachine for Mock {
         match input {
             Input::Submit { tag, .. } => {
                 let n = tag.0;
-                let req = ReqId(n);
+                let req = ReqId(if self.fixed_req { 0 } else { n });
                 let request = match n % 3 {
                     0 => StorageRequest::PutIfAbsent {
                         key: key(n % 20),
@@ -156,11 +160,77 @@ fn clean_put_creates_object() {
 #[test]
 fn mock_machine_wakeups_fire_in_time_order() {
     let wakes = vec![9_000_000, 3_000_000, 5_000_000, 3_000_000];
-    let mut sim = Sim::new(cfg(3, 1, FaultRates::none()), |_| Mock::new(wakes.clone()));
+    let mut sim = Sim::new(cfg(3, 1, FaultRates::none()), move |_| {
+        Mock::new(wakes.clone())
+    });
     let report = sim.run();
     assert_eq!(report.acks.len(), 1);
-    let fired: Vec<u64> = sim.machine().ticks.iter().map(|t| t.0).collect();
+    let fired: Vec<u64> = sim.machine(0).unwrap().ticks.iter().map(|t| t.0).collect();
     assert_eq!(fired, vec![3_000_000, 3_000_000, 5_000_000, 9_000_000]);
+}
+
+fn blank_op() -> Op {
+    Op {
+        op_id: OpId([0; 16]),
+        origin: "t".into(),
+        requirements: BTreeMap::new(),
+        updates: BTreeMap::new(),
+        reads: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn stale_completion_after_crash_is_not_delivered_but_effect_applies() {
+    // Tag 0 is a put to k/0.
+    let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_| Mock::new(vec![]));
+    assert!(sim.step()); // the submit; the put is now in flight
+    assert!(sim.trace().is_empty());
+    sim.crash(0, Instant(0));
+    assert!(sim.machine(0).is_none());
+    let report = sim.run();
+    assert!(sim.storage().contains(&key(0)));
+    assert_eq!(report.trace_len, 1);
+    assert!(report.acks.is_empty());
+}
+
+#[test]
+fn restarted_owner_does_not_receive_dead_owners_responses() {
+    let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_| Mock::new(vec![]));
+    assert!(sim.step());
+    sim.crash(0, Instant(0));
+    let fresh = sim.start_owner(Instant(0));
+    assert_eq!(fresh, 1);
+    sim.run();
+    assert!(sim.acks().is_empty());
+    assert!(sim.machine(fresh).unwrap().tags.is_empty());
+}
+
+#[test]
+fn two_owners_req_ids_do_not_collide() {
+    let mk = |_| {
+        let (mut m, o) = Mock::new(vec![]);
+        m.fixed_req = true;
+        (m, o)
+    };
+    let mut sim = Sim::new(cfg(1, 0, FaultRates::none()), mk);
+    let second = sim.start_owner(Instant(0));
+    sim.submit(0, Instant(10), ClientTag(10), blank_op());
+    sim.submit(second, Instant(10), ClientTag(20), blank_op());
+    let report = sim.run();
+    // Both used ReqId(0); each owner got exactly its own response.
+    let mut acked: Vec<u64> = report.acks.iter().map(|a| a.0 .0).collect();
+    acked.sort();
+    assert_eq!(acked, vec![10, 20]);
+}
+
+#[test]
+fn step_cap_stops_run() {
+    let mut c = cfg(1, 50, FaultRates::none());
+    c.max_steps = 10;
+    let mut sim = Sim::new(c, |_| Mock::new(vec![]));
+    let report = sim.run();
+    assert_eq!(report.steps, 10);
+    assert!(report.hit_step_cap);
 }
 
 #[cfg(feature = "conformance-check")]
