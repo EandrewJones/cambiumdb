@@ -252,6 +252,8 @@ pub struct OwnerConfig {
     pub max_batch_bytes: u64,
     pub max_batch_ops: u32,
     pub inline_threshold: u32,
+    /// A submission still unresolved this long after arrival is acked `Unknown`. `u64::MAX`
+    /// means no deadline.
     pub op_deadline_us: u64,
     pub checkpoint_every_segments: u64,
     pub checkpoint_every_bytes: u64,

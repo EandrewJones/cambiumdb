@@ -1932,6 +1932,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "grovefs-core",
  "postcard",
  "serde",
  "sha2 0.11.0",
