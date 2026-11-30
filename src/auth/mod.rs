@@ -137,9 +137,9 @@ where
                 }
             };
 
-            // For gRPC requests (path starts with a service method like /grovefs.v1.GroveFs/),
+            // For gRPC requests (path starts with a service method like /cambiumdb.v1.CambiumDb/),
             // skip path/operation checks — those happen in handlers.
-            let is_grpc = path.starts_with("/grovefs.");
+            let is_grpc = path.starts_with("/cambiumdb.");
 
             if !is_grpc {
                 // Extract content path from URI (strip `/v1/objects/` prefix)

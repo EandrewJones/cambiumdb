@@ -1,31 +1,31 @@
-# Self-contained dev overlay: GroveFS + in-cluster Redis and SeaweedFS (S3).
+# Self-contained dev overlay: CambiumDB + in-cluster Redis and SeaweedFS (S3).
 # Not for production — no persistence guarantees, static dev credentials.
 #   kubectl apply -k deploy/k8s/overlays/dev
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: grovefs-dev
+namespace: cambiumdb-dev
 resources:
   - namespace.yaml
   - ../../base
   - deps.yaml
 images:
-  - name: ghcr.io/example/grovefs
-    newName: grovefs
+  - name: ghcr.io/example/cambiumdb
+    newName: cambiumdb
     newTag: dev
 replicas:
-  - name: grovefs
+  - name: cambiumdb
     count: 1
 configMapGenerator:
-  - name: grovefs-config
+  - name: cambiumdb-config
     behavior: merge
     literals:
-      - GROVEFS_S3_ENDPOINT=http://seaweedfs:8333
-      - GROVEFS_S3_FORCE_PATH_STYLE=true
+      - CAMBIUMDB_S3_ENDPOINT=http://seaweedfs:8333
+      - CAMBIUMDB_S3_FORCE_PATH_STYLE=true
 secretGenerator:
-  - name: grovefs-secrets
+  - name: cambiumdb-secrets
     literals:
-      - GROVEFS_REDIS_URL=redis://redis:6379
-      - GROVEFS_AUTH_CLIENTS=[{"name":"dev","key_env":"GROVEFS_DEV_KEY"}]
-      - GROVEFS_DEV_KEY=dev-key
+      - CAMBIUMDB_REDIS_URL=redis://redis:6379
+      - CAMBIUMDB_AUTH_CLIENTS=[{"name":"dev","key_env":"CAMBIUMDB_DEV_KEY"}]
+      - CAMBIUMDB_DEV_KEY=dev-key
       - AWS_ACCESS_KEY_ID=dev
       - AWS_SECRET_ACCESS_KEY=dev

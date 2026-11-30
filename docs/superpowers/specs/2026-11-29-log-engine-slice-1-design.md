@@ -19,7 +19,7 @@
 
 ## 1. Intent
 
-GroveFS is moving from cache tiers over per-object S3 compare-and-swap (Design A) to a **log on object storage with one owner per namespace** (Design B). This first slice builds the engine as a library plus a deterministic simulator. It does not wire the engine into the existing HTTP/gRPC service.
+CambiumDB is moving from cache tiers over per-object S3 compare-and-swap (Design A) to a **log on object storage with one owner per namespace** (Design B). This first slice builds the engine as a library plus a deterministic simulator. It does not wire the engine into the existing HTTP/gRPC service.
 
 Why this slice first:
 - **It is the core both project tracks need.** The product needs multi-writer agent memory with multi-path preconditions, conflict records, and an op log for audit and rollback. The learning track needs a deterministic simulator, later compiled to WASM for blog posts.
@@ -59,8 +59,8 @@ Success means:
 
 ## 3. Constraints
 
-- **Workspace.** Rust, edition 2021. The repo becomes a Cargo workspace, and the existing `grovefs` crate keeps building and passing its tests unchanged.
-- **Pure core.** `grovefs-core` has no tokio, no `std::time`, no `rand`, and no filesystem or network access. It must compile for `wasm32-unknown-unknown`.
+- **Workspace.** Rust, edition 2021. The repo becomes a Cargo workspace, and the existing `cambiumdb` crate keeps building and passing its tests unchanged.
+- **Pure core.** `cambiumdb-core` has no tokio, no `std::time`, no `rand`, and no filesystem or network access. It must compile for `wasm32-unknown-unknown`.
 - **On-disk format.** The bucket is private storage that nothing bypasses, so the format is ours. It must be versioned and checksummed.
 - **Backends must enforce create-only writes.** SeaweedFS ≥ 4.55 and AWS S3 (Standard and Express) do. The conformance suite generalizes today's `backend_check` probe.
 - **S3 Express listing.** On directory buckets, `ListObjectsV2` returns keys out of lexicographic order and does not support `StartAfter` (AWS ListObjectsV2 reference, checked 2026-11-29). The design therefore never depends on list order or on `after`.
@@ -79,16 +79,16 @@ Success means:
 
 | Crate | Contents | Depends on |
 |---|---|---|
-| `grovefs-core` | Storage vocabulary (§5.2), data model, segment and checkpoint encoding, pure `Index` and `replay`, the `Owner` state machine, conformance properties as trace checks | `bytes`, `serde`, an encoding crate, `sha2`, `crc32c` (no I/O) |
-| `grovefs-storage` | Async `Storage` trait over core's vocabulary; `Memory`, `LocalFs` and `S3` backends; the conformance test suite | core, tokio, object_store |
-| `grovefs-engine` | Tokio driver: one task per open namespace, executes storage requests, owns the content cache; the Rust API | core, storage |
-| `grovefs-sim` | Seeded scheduler, fault-injecting storage model, workload generator, invariant checker, run/replay CLI | core only |
+| `cambiumdb-core` | Storage vocabulary (§5.2), data model, segment and checkpoint encoding, pure `Index` and `replay`, the `Owner` state machine, conformance properties as trace checks | `bytes`, `serde`, an encoding crate, `sha2`, `crc32c` (no I/O) |
+| `cambiumdb-storage` | Async `Storage` trait over core's vocabulary; `Memory`, `LocalFs` and `S3` backends; the conformance test suite | core, tokio, object_store |
+| `cambiumdb-engine` | Tokio driver: one task per open namespace, executes storage requests, owns the content cache; the Rust API | core, storage |
+| `cambiumdb-sim` | Seeded scheduler, fault-injecting storage model, workload generator, invariant checker, run/replay CLI | core only |
 
 The storage vocabulary lives in core, so the driver's dispatch is a trivial `match` with no translation layer. The simulator's storage model implements the same vocabulary, and its traces are checked against the same conformance properties as the real backends.
 
 ### 5.2 Storage contract
 
-In `grovefs-core` (types only):
+In `cambiumdb-core` (types only):
 
 ```rust
 pub struct Key(String);                        // validated: no "..", UTF-8, ≤ 1024 bytes
@@ -109,13 +109,13 @@ pub enum StorageError {
 }
 ```
 
-In `grovefs-storage`: `trait Storage { async fn execute(&self, req: StorageRequest) -> StorageResponse; }`. Typed convenience methods are fine as sugar over it.
+In `cambiumdb-storage`: `trait Storage { async fn execute(&self, req: StorageRequest) -> StorageResponse; }`. Typed convenience methods are fine as sugar over it.
 
 - **Backends are honest and dumb.** A backend makes one attempt per request. It reports `Ambiguous` when a put's effect is unknown and never resolves it itself. It drains list pagination internally and returns every key under the prefix. ETags, status codes and SDK errors stay inside the backend.
 - **Backends:**
   - `Memory`: a map behind a mutex.
   - `LocalFs`: `O_CREAT|O_EXCL`, write, fsync the file and its directory.
-  - `S3`: the `object_store` crate (Apache Arrow; MIT/Apache-2.0, same as GroveFS), using `PutMode::Create` (`If-None-Match: *`) with `S3ConditionalPut::ETagMatch`. Its internal retries are disabled (`max_retries = 0`), and a timed-out or interrupted put is mapped to `Ambiguous`. That keeps ambiguity resolution in core, where the simulator exercises it. It works with general-purpose buckets, directory buckets (`s3_express`) and SeaweedFS.
+  - `S3`: the `object_store` crate (Apache Arrow; MIT/Apache-2.0, same as CambiumDB), using `PutMode::Create` (`If-None-Match: *`) with `S3ConditionalPut::ETagMatch`. Its internal retries are disabled (`max_retries = 0`), and a timed-out or interrupted put is mapped to `Ambiguous`. That keeps ambiguity resolution in core, where the simulator exercises it. It works with general-purpose buckets, directory buckets (`s3_express`) and SeaweedFS.
   - **Verify first.** The plan's first storage task runs the conformance suite against SeaweedFS and checks that a timed-out put surfaces as `Ambiguous`. If either fails, the S3 backend falls back to `aws-sdk-s3`. Nothing above the `Storage` trait changes either way.
 - **No mutable manifest and no `delete`.** All objects are written once.
 - **Conformance properties (seven).** Written once in core as checks over a request/response trace, run by the test suite against every backend (S3 via SeaweedFS testcontainers in CI) and by the simulator against its model:
@@ -248,7 +248,7 @@ owner.outcome(op_id) -> Option<Outcome>;
 
 **Checkpoints** are written every K segments or M bytes of log (defaults 1,000 and 256 MiB), off the commit path. The count is the whole uncheckpointed tail: recovery seeds it with the segments replayed after the loaded checkpoint plus the owner's fence, and the trigger is checked after each commit. A checkpoint is encoded on the commit path (a latency spike on the driver task every K segments); that is accepted for this slice. The fix is a separate checkpointer that builds checkpoints by replaying, so the owner never encodes; it belongs to the compaction and retention slice (#9).
 
-### 5.6 Driver and Rust API (`grovefs-engine`)
+### 5.6 Driver and Rust API (`cambiumdb-engine`)
 
 - One tokio task per open namespace runs its owner. Idle namespaces cost no timers.
 - **The driver is mechanical.** For each `Output::Storage` it calls `storage.execute(request)` once and feeds the response back. It sleeps until `WakeAt`. It makes no retry, backoff or ambiguity decisions.
@@ -266,7 +266,7 @@ let snapshot = ns.state_at(seq).await?;                  // Result<Snapshot, Rea
 
 `Closed` is terminal; `SubmitError::Closed` means the outcome is unknown, so resubmit the same op id to a live owner. A closed namespace handle stays closed, and the driver never reopens it automatically.
 
-### 5.7 Simulator (`grovefs-sim`)
+### 5.7 Simulator (`cambiumdb-sim`)
 
 - **Setup:** a seeded RNG and a simulated clock. One owner, or two to model a zombie (both start, and the RNG chooses interleavings). N clients generate random multi-path ops with requirements, some of them deliberately stale, and some resubmit `op_id`s.
 - **Storage model:** implements core's storage vocabulary and the conformance properties. Fault injection includes:
@@ -286,7 +286,7 @@ let snapshot = ns.state_at(seq).await?;                  // Result<Snapshot, Rea
   8. After a fence segment for epoch e, no segment from an epoch below e follows it.
   9. Every `Unknown` eventually resolves via `outcome(op_id)` to the log's truth.
   10. Storage traces satisfy the conformance properties.
-- **CLI:** `grovefs-sim run --seeds 0..10000`, `grovefs-sim replay --seed S --trace`. CI runs a fixed seed range.
+- **CLI:** `cambiumdb-sim run --seeds 0..10000`, `cambiumdb-sim replay --seed S --trace`. CI runs a fixed seed range.
 
 ## 6. Measurements
 
@@ -335,7 +335,7 @@ Not measured: cross-AZ clients, contended `If-Match` (irrelevant to this design)
 ## Known limitations
 
 - **A corrupt newest checkpoint makes the namespace unopenable.** Recovery closes `Corrupt` on a CRC, decode, namespace or chain mismatch in the newest checkpoint, even though the log is intact and a checkpoint is only an optimisation. This slice has no `delete` to clear it. Falling back to the next-older checkpoint and then to a full replay is a tracked follow-up.
-- Simulator sweeps should use the `sweep` cargo profile (`cargo run --profile sweep -p grovefs-sim -- run ...`), which is release speed with debug assertions, so core's `debug_assert!`s are active.
+- Simulator sweeps should use the `sweep` cargo profile (`cargo run --profile sweep -p cambiumdb-sim -- run ...`), which is release speed with debug assertions, so core's `debug_assert!`s are active.
 
 ## 7. Left to the builder
 

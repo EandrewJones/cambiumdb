@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::OnceCell;
 
 /// Prefix for probe objects; each probe uses fresh keys and deletes them.
-const PROBE_PREFIX: &str = ".grovefs/probe/";
+const PROBE_PREFIX: &str = ".cambiumdb/probe/";
 
 /// Number of simultaneous conditional puts per round of the concurrent check.
 const CONCURRENT_PUTS: usize = 8;

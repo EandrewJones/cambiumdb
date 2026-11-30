@@ -1,0 +1,146 @@
+//! Non-vacuity: each deliberate owner bug (core's `mutation-testing` feature) is caught by the
+//! invariant checker in most seeds where it can bite. Thresholds are set below what was
+//! measured; see the Task 14 report.
+use cambiumdb_core::mutation::{self, Mutation};
+use cambiumdb_core::owner::CloseReason;
+use cambiumdb_core::types::Outcome;
+use cambiumdb_sim::real;
+use cambiumdb_sim::LatencyProfile;
+
+/// The outcome of running some seeds with a mutation on.
+struct Caught {
+    /// Seeds where the clean run gives the bug a chance to bite.
+    eligible: usize,
+    /// Eligible seeds whose mutated run fails the check.
+    caught: usize,
+    /// The invariants that fired, over all seeds.
+    ids: Vec<u8>,
+}
+
+/// Runs each seed clean (for `eligible`) and with `m` on.
+fn run_mutated(
+    m: Mutation,
+    seeds: std::ops::Range<u64>,
+    zombie: bool,
+    eligible: impl Fn(&real::RealRun) -> bool,
+) -> Caught {
+    let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie);
+    let mut c = Caught {
+        eligible: 0,
+        caught: 0,
+        ids: Vec::new(),
+    };
+    for seed in seeds {
+        mutation::set(None);
+        let clean = real::simulate(cfg(seed));
+        clean.check().expect("the clean run passes");
+        let can_bite = eligible(&clean);
+        mutation::set(Some(m));
+        let result = real::simulate(cfg(seed)).check();
+        mutation::set(None);
+        if let Err(v) = result {
+            if !c.ids.contains(&v.id) {
+                c.ids.push(v.id);
+            }
+            if can_bite {
+                c.caught += 1;
+            }
+        }
+        if can_bite {
+            c.eligible += 1;
+        }
+    }
+    c.ids.sort();
+    eprintln!(
+        "{m:?} zombie={zombie}: caught {}/{} eligible, invariants {:?}",
+        c.caught, c.eligible, c.ids
+    );
+    c
+}
+
+fn committed_something(run: &real::RealRun) -> bool {
+    run.report
+        .acks
+        .iter()
+        .any(|(_, o, _)| matches!(o, Outcome::Committed { .. }))
+}
+
+fn has(run: &real::RealRun, kind: &str) -> bool {
+    run.sim
+        .storage()
+        .objects()
+        .keys()
+        .any(|k| k.as_str().contains(kind))
+}
+
+fn fenced(run: &real::RealRun) -> bool {
+    run.report.closed.contains(&CloseReason::Fenced)
+}
+
+#[test]
+fn ack_before_durable_is_caught() {
+    // Measured: 100/100. Checked per step, an early ack is caught in every seed that commits.
+    let c = run_mutated(
+        Mutation::AckBeforeDurable,
+        0..100,
+        false,
+        committed_something,
+    );
+    assert!(c.eligible >= 95, "eligible {}", c.eligible);
+    assert_eq!(c.caught, c.eligible);
+    assert_eq!(c.ids, vec![1]);
+}
+
+#[test]
+fn checkpoint_without_outcomes_is_caught() {
+    // Measured: 82/82 seeds that write a checkpoint.
+    let c = run_mutated(Mutation::CheckpointOmitsOutcomes, 0..100, false, |r| {
+        has(r, "/ckpt/")
+    });
+    assert!(c.eligible >= 60, "eligible {}", c.eligible);
+    assert!(
+        c.caught * 100 >= c.eligible * 95,
+        "caught {}/{}",
+        c.caught,
+        c.eligible
+    );
+    assert!(c.ids.contains(&5));
+}
+
+#[test]
+fn segment_before_blobs_is_caught() {
+    // Measured: 74/78 seeds that write a blob (the rest reuse a stored blob or diverge).
+    let c = run_mutated(Mutation::SegmentBeforeBlobs, 0..100, false, |r| {
+        has(r, "/blob/")
+    });
+    assert!(c.eligible >= 60, "eligible {}", c.eligible);
+    assert!(
+        c.caught * 100 >= c.eligible * 85,
+        "caught {}/{}",
+        c.caught,
+        c.eligible
+    );
+    assert_eq!(c.ids, vec![3]);
+}
+
+#[test]
+fn higher_epoch_absorbed_is_caught() {
+    // Measured: 32/38 zombie seeds where an owner is fenced (the mutated run can diverge
+    // before the fencing write).
+    let c = run_mutated(Mutation::HigherEpochAbsorbable, 0..100, true, fenced);
+    assert!(c.eligible >= 30, "eligible {}", c.eligible);
+    assert!(
+        c.caught * 100 >= c.eligible * 75,
+        "caught {}/{}",
+        c.caught,
+        c.eligible
+    );
+    assert!(c.ids.contains(&8));
+}
+#[test]
+fn no_mutation_passes() {
+    mutation::set(None);
+    for seed in 0..20 {
+        real::run_seed(seed, LatencyProfile::s3_standard(), true).expect("clean");
+    }
+}

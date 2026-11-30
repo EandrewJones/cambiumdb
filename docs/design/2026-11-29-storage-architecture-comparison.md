@@ -18,7 +18,7 @@ From the project direction (two tracks):
 2. **Field ↔ hub data plane.** Field nodes work disconnected and sync to a central S3-compatible hub, possibly on-prem. Every record needs provenance. When a compromised node poisons data, the hub must find what it touched, quarantine it and replay without it.
 3. **Learning track.** A sans-IO core that a deterministic simulator can drive, compiled to WASM for blog posts.
 
-Constraint already decided: the bucket is private storage. Nothing bypasses the GroveFS API, so the on-disk layout is ours.
+Constraint already decided: the bucket is private storage. Nothing bypasses the CambiumDB API, so the on-disk layout is ours.
 
 ## 2. Evaluation criteria
 
@@ -137,7 +137,7 @@ This is the turbopuffer broker, SlateDB's writer epoch, and Litestream's lease o
 
 ## 6. Design B′: B built on SlateDB
 
-Use SlateDB (Rust, embedded LSM on object storage, single writer with formally verified epoch fencing) as the KV engine, and put GroveFS's op log, conflict records and provenance on top.
+Use SlateDB (Rust, embedded LSM on object storage, single writer with formally verified epoch fencing) as the KV engine, and put CambiumDB's op log, conflict records and provenance on top.
 
 - **For:** compaction, caching, readers and fencing come for free. It is mature, maintained, and the same language.
 - **Against:**
@@ -199,7 +199,7 @@ Honest answer: **nothing in A is research-novel, but three pieces are unusually 
 
 **The contrast with JuiceFS** is worth stating, since A was partly inspired by it.
 - JuiceFS uses Redis as the *authoritative* metadata store, for 3–6x lower metadata latency than TiKV, SQL or etcd, and S3 holds only immutable blocks. It has no coherence problem because nothing else is authoritative. It accepts Redis's durability caveats in writing.
-- GroveFS made S3 authoritative and Redis a *cache* of it. No surveyed system does that, and it is where our bugs came from.
+- CambiumDB made S3 authoritative and Redis a *cache* of it. No surveyed system does that, and it is where our bugs came from.
 - Either fix is legitimate: make the fast tier authoritative (JuiceFS, ideally with consensus like TiKV, WarpStream's control plane or Tigris on FoundationDB), or make the owner's memory authoritative over a log (B).
 
 **Where novelty could actually live: not in the storage engine.** B's engine is deliberately conventional. The interesting, under-explored part is above it:

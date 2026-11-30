@@ -8,6 +8,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tonic_build::configure()
         .bytes(["."])
-        .compile_protos(&["proto/grovefs/v1/grovefs.proto"], &["proto/"])?;
+        .compile_protos(&["proto/cambiumdb/v1/cambiumdb.proto"], &["proto/"])?;
     Ok(())
 }

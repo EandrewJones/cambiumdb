@@ -1,30 +1,30 @@
-# GroveFS architecture
+# CambiumDB architecture
 
 How the log engine in `crates/` works. It is the foundation the project builds on (see the [README](README.md) for the direction and roadmap). The full design, with every rule and default, is the [log engine spec](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md). The older cache-over-S3 service in `src/` is described separately in [docs/cache-service-architecture.md](docs/cache-service-architecture.md).
 
 ## Overview
 
 ```
-  your code ──► Engine / NamespaceHandle          grovefs-engine
+  your code ──► Engine / NamespaceHandle          cambiumdb-engine
                    │  one Tokio task per open namespace
                    ▼
-                 Owner  (sans-IO state machine)   grovefs-core
+                 Owner  (sans-IO state machine)   cambiumdb-core
                    │  emits StorageRequests, consumes StorageResponses
                    ▼
-                Storage trait                     grovefs-storage
+                Storage trait                     cambiumdb-storage
          Memory │ LocalFs │ S3 (object_store)
                    ▼
    bucket:  ns/<name>/epoch/…  log/…  blob/…  ckpt/…
 
-  grovefs-sim runs the same Owner against a fault-injecting storage model
+  cambiumdb-sim runs the same Owner against a fault-injecting storage model
 ```
 
 | Crate | Responsibility |
 |---|---|
-| `grovefs-core` | Data model, segment and checkpoint encoding, the pure `Index` and `replay`, the `Owner` state machine, and the storage conformance properties. No I/O and no clock: it builds for `wasm32`. |
-| `grovefs-storage` | The async `Storage` trait and its backends (memory, local filesystem, S3), plus the conformance suite every backend must pass. |
-| `grovefs-engine` | The Tokio driver, the shared content cache and the Rust API (`Engine`, `NamespaceHandle`, `OpBuilder`, `Txn`). |
-| `grovefs-sim` | A seeded, deterministic simulator: fault injection, random workloads, per-step invariants and an independent oracle. |
+| `cambiumdb-core` | Data model, segment and checkpoint encoding, the pure `Index` and `replay`, the `Owner` state machine, and the storage conformance properties. No I/O and no clock: it builds for `wasm32`. |
+| `cambiumdb-storage` | The async `Storage` trait and its backends (memory, local filesystem, S3), plus the conformance suite every backend must pass. |
+| `cambiumdb-engine` | The Tokio driver, the shared content cache and the Rust API (`Engine`, `NamespaceHandle`, `OpBuilder`, `Txn`). |
+| `cambiumdb-sim` | A seeded, deterministic simulator: fault injection, random workloads, per-step invariants and an independent oracle. |
 
 ## Data model
 
@@ -81,31 +81,31 @@ The `Owner` is a pure state machine. The driver feeds it `Submit`, `Tick` and st
 
 The driver runs one Tokio task per open namespace. It is mechanical: it executes each storage request once, feeds the response back and sleeps until the owner's next wake-up. It makes no retry decisions. Reads go through a bounded in-memory content cache shared by all handles of an `Engine`. `state_at(seq)` loads the nearest checkpoint at or before `seq` and replays to it, which is how you read history.
 
-See the [`grovefs-engine` README](crates/grovefs-engine/README.md) for an example.
+See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 
 ## Simulator
 
-`grovefs-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. After every step it checks ten invariants against an independent oracle. Examples:
+`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. After every step it checks ten invariants against an independent oracle. Examples:
 - every `Committed` ack is in the log exactly once, at its `Seq`;
 - the hash chain verifies;
 - replaying from scratch shows every committed op's requirements held;
 - recovery after a crash reproduces the committed state exactly;
 - no `op_id` commits twice.
 
-Every run is reproducible from its seed (`grovefs-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them.
+Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them.
 
 ## Known limitations
 
 1. **One owner per namespace, and no automatic failover yet.** A new owner fences out the old one, but nothing detects a dead owner or hands over a namespace. Two live owners can repeatedly fence each other. Leases come in the failover slice.
-2. **A corrupt newest checkpoint makes the namespace unopenable,** even though the log is intact. Falling back to an older checkpoint or a full replay is tracked in [#1](https://github.com/EandrewJones/grovefs/issues/1).
-3. **Checkpoints are encoded on the commit path,** causing a latency spike every 1,000 segments. A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/grovefs/issues/9)).
-4. **Storage only grows.** There is no compaction, retention or garbage collection yet, and the op-id set is unbounded ([#9](https://github.com/EandrewJones/grovefs/issues/9)).
+2. **A corrupt newest checkpoint makes the namespace unopenable,** even though the log is intact. Falling back to an older checkpoint or a full replay is tracked in [#1](https://github.com/EandrewJones/cambiumdb/issues/1).
+3. **Checkpoints are encoded on the commit path,** causing a latency spike every 1,000 segments. A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
+4. **Storage only grows.** There is no compaction, retention or garbage collection yet, and the op-id set is unbounded ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
 5. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
 6. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
 
 ## Testing
 
-- Unit and integration tests per crate (`cargo test --workspace --exclude grovefs`).
+- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server`).
 - The storage conformance suite against memory, the local filesystem and S3 (SeaweedFS via testcontainers).
-- Simulator sweeps: `cargo run --profile sweep -p grovefs-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on.
+- Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on.
 - CI runs fmt, clippy on the whole workspace, all tests and a Docker build on every PR.

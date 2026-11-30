@@ -12,7 +12,7 @@
 //! - [`Expect::Any`] — unconditional: commit current + 1, retrying lost races up to
 //!   [`MAX_COMMIT_ATTEMPTS`] times with jittered backoff, then `Contended`.
 //!
-//! Each put attempt carries a unique `grovefs-commit-id`, so when the SDK resends a
+//! Each put attempt carries a unique `cambiumdb-commit-id`, so when the SDK resends a
 //! put that already committed and gets a 412, we recognise our own write instead of
 //! reporting a false conflict or committing twice — but only while the object
 //! still carries our id. If another writer commits in between, a write whose

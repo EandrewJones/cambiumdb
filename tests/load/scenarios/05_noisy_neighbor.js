@@ -13,7 +13,7 @@
 // (their stable content stays in L1, not evicted by scratchpad churn).
 //
 // Run:
-//   k6 run -e BASE_URL=http://grovefs:8080 \
+//   k6 run -e BASE_URL=http://cambiumdb:8080 \
 //          -e API_KEY_AGENT=xxx \
 //          scenarios/05_noisy_neighbor.js
 // ------------------------------------------------------------------

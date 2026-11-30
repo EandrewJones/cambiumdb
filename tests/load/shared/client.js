@@ -1,6 +1,6 @@
 // shared/client.js
 // ------------------------------------------------------------------
-// HTTP client helpers for the GroveFS.
+// HTTP client helpers for the CambiumDB.
 // Wraps k6 http calls with proper headers and error handling.
 // ------------------------------------------------------------------
 

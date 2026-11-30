@@ -20,12 +20,12 @@
 //
 // Alternatively, if your Redis is in a container:
 //   # In a separate terminal, after ~2 minutes:
-//   docker stop grovefs-redis-1
+//   docker stop cambiumdb-redis-1
 //   # Wait 3 minutes, then:
-//   docker start grovefs-redis-1
+//   docker start cambiumdb-redis-1
 //
 // Run:
-//   k6 run -e BASE_URL=http://grovefs:8080 \
+//   k6 run -e BASE_URL=http://cambiumdb:8080 \
 //          -e API_KEY_READER=xxx \
 //          scenarios/03_redis_failure.js
 // ------------------------------------------------------------------
@@ -108,8 +108,8 @@ export function setup() {
   console.log(`Seeded ${seeded} documents for circuit breaker test`);
   console.log("");
   console.log("=== MANUAL STEPS REQUIRED ===");
-  console.log("At ~2:00: Kill Redis (docker stop grovefs-redis-1)");
-  console.log("At ~5:00: Restore Redis (docker start grovefs-redis-1)");
+  console.log("At ~2:00: Kill Redis (docker stop cambiumdb-redis-1)");
+  console.log("At ~5:00: Restore Redis (docker start cambiumdb-redis-1)");
   console.log("=============================");
   console.log("");
 

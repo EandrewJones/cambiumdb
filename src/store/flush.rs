@@ -269,7 +269,7 @@ impl FlushWorker {
                 path = %entry.path,
                 "no Redis connection for DLQ, entry dropped"
             );
-            metrics::counter!("grovefs_dlq_dropped_total").increment(1);
+            metrics::counter!("cambiumdb_dlq_dropped_total").increment(1);
             return;
         };
 
@@ -282,7 +282,7 @@ impl FlushWorker {
                     error = %e,
                     "failed to serialize DLQ entry, entry dropped"
                 );
-                metrics::counter!("grovefs_dlq_dropped_total").increment(1);
+                metrics::counter!("cambiumdb_dlq_dropped_total").increment(1);
                 return;
             }
         };
@@ -309,7 +309,7 @@ impl FlushWorker {
                     version = entry.meta.version,
                     "entry pushed to DLQ"
                 );
-                metrics::gauge!("grovefs_dlq_size").increment(1.0);
+                metrics::gauge!("cambiumdb_dlq_size").increment(1.0);
             }
             Err(e) => {
                 tracing::error!(
@@ -317,7 +317,7 @@ impl FlushWorker {
                     error = %e,
                     "failed to push to DLQ, entry dropped"
                 );
-                metrics::counter!("grovefs_dlq_dropped_total").increment(1);
+                metrics::counter!("cambiumdb_dlq_dropped_total").increment(1);
             }
         }
     }

@@ -1,5 +1,5 @@
-use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-use grovefs::transport::grpc::proto::{
+use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+use cambiumdb_server::transport::grpc::proto::{
     DeleteRequest, ExistsRequest, InvalidateRequest, ListRequest, ReadBatchRequest, ReadRequest,
     WarmRequest, WriteBatchRequest, WriteRequest,
 };
@@ -10,7 +10,9 @@ use super::common;
 #[tokio::test]
 async fn grpc_write_and_read_roundtrip() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write
     let write_resp = client
@@ -49,7 +51,9 @@ async fn grpc_write_and_read_roundtrip() {
 #[tokio::test]
 async fn grpc_read_not_found() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let result = client
         .read(ReadRequest {
@@ -66,7 +70,9 @@ async fn grpc_read_not_found() {
 #[tokio::test]
 async fn grpc_version_increments() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // First write
     let resp = client
@@ -104,7 +110,9 @@ async fn grpc_version_increments() {
 #[tokio::test]
 async fn grpc_read_batch_streaming() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write 3 files
     for i in 0..3 {
@@ -153,7 +161,9 @@ async fn grpc_read_batch_streaming() {
 #[tokio::test]
 async fn grpc_write_batch() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let resp = client
         .write_batch(WriteBatchRequest {
@@ -200,7 +210,9 @@ async fn grpc_write_batch() {
 #[tokio::test]
 async fn grpc_conditional_write_success() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Initial write
     let resp = client
@@ -238,7 +250,9 @@ async fn grpc_conditional_write_success() {
 #[tokio::test]
 async fn grpc_conditional_write_conflict() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Initial write
     client
@@ -274,7 +288,9 @@ async fn grpc_conditional_write_conflict() {
 #[tokio::test]
 async fn grpc_delete_then_read_not_found() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write
     client
@@ -313,7 +329,9 @@ async fn grpc_delete_then_read_not_found() {
 #[tokio::test]
 async fn grpc_exists_returns_metadata() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     client
         .write(WriteRequest {
@@ -346,7 +364,9 @@ async fn grpc_exists_returns_metadata() {
 #[tokio::test]
 async fn grpc_exists_missing_returns_false() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let resp = client
         .exists(ExistsRequest {
@@ -366,7 +386,9 @@ async fn grpc_exists_missing_returns_false() {
 #[tokio::test]
 async fn grpc_list_returns_objects() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     for i in 0..3 {
         client
@@ -402,7 +424,9 @@ async fn grpc_list_returns_objects() {
 #[tokio::test]
 async fn grpc_invalidate_then_read_from_s3() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write (write-through to S3)
     client
@@ -442,7 +466,9 @@ async fn grpc_invalidate_then_read_from_s3() {
 #[tokio::test]
 async fn grpc_warm_after_invalidate() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     client
         .write(WriteRequest {
@@ -486,7 +512,9 @@ async fn grpc_warm_after_invalidate() {
 #[tokio::test]
 async fn grpc_write_max_size_rejected() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let err = client
         .write(WriteRequest {
@@ -508,7 +536,9 @@ async fn grpc_write_max_size_rejected() {
 #[tokio::test]
 async fn grpc_read_batch_mixed_found() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write 2 of 3 paths
     for path in ["grpc/rbmixed/a.txt", "grpc/rbmixed/b.txt"] {
@@ -554,7 +584,9 @@ async fn grpc_read_batch_mixed_found() {
 #[tokio::test]
 async fn grpc_write_batch_sequential_versions() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let resp = client
         .write_batch(WriteBatchRequest {
@@ -591,7 +623,9 @@ async fn grpc_write_batch_sequential_versions() {
 #[tokio::test]
 async fn grpc_write_batch_version_conflict() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write v1
     client
@@ -629,7 +663,9 @@ async fn grpc_write_batch_version_conflict() {
 #[tokio::test]
 async fn grpc_list_no_matches_returns_empty() {
     let svc = common::start_service().await;
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let resp = client
         .list(ListRequest {

@@ -1,4 +1,4 @@
-use grovefs::auth::policy::{
+use cambiumdb_server::auth::policy::{
     extract_bearer_token, parse_client_policies, AuthConfig, ClientPolicy, SecretResolver,
 };
 

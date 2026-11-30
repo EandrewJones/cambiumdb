@@ -1,0 +1,19 @@
+[package]
+name = "cambiumdb-storage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+cambiumdb-core = { path = "../core" }
+async-trait = "0.1"
+bytes = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+object_store = { version = "=0.14.2", features = ["aws"] }
+futures = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+testcontainers = "0.27"

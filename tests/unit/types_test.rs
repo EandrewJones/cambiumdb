@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use grovefs::store::types::*;
-use grovefs::transport::http::effective_max_size;
+use cambiumdb_server::store::types::*;
+use cambiumdb_server::transport::http::effective_max_size;
 
 #[test]
 fn cache_entry_binary_roundtrip() {

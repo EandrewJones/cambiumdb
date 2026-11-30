@@ -1,0 +1,15 @@
+[package]
+name = "cambiumdb-sim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+cambiumdb-core = { path = "../core" }
+bytes = "1"
+rand_chacha = "0.9"
+
+[dev-dependencies]
+# Turns on core's deliberate bugs for tests/mutation_test.rs; off in the sim binary.
+cambiumdb-core = { path = "../core", features = ["mutation-testing"] }

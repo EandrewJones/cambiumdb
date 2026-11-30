@@ -16,7 +16,7 @@ use redis::Script;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-/// Key prefix namespaces all GroveFS keys in Redis.
+/// Key prefix namespaces all CambiumDB keys in Redis.
 const KEY_PREFIX: &str = "gfs:";
 /// Number of consecutive failures before the circuit breaker opens.
 const CB_FAILURE_THRESHOLD: u64 = 5;

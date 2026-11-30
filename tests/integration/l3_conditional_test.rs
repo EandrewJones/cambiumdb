@@ -2,8 +2,8 @@
 
 use crate::common;
 use bytes::Bytes;
-use grovefs::store::l3::{L3Error, L3Store, PutCondition};
-use grovefs::store::types::ObjectMeta;
+use cambiumdb_server::store::l3::{L3Error, L3Store, PutCondition};
+use cambiumdb_server::store::types::ObjectMeta;
 
 async fn store() -> L3Store {
     L3Store::with_client(
@@ -230,13 +230,13 @@ async fn framed_object_round_trips() {
     assert_eq!(entry.size, 11);
 }
 
-/// An object without the `grovefs-format` marker is unframed and returned as-is,
+/// An object without the `cambiumdb-format` marker is unframed and returned as-is,
 /// even when its body happens to start with the frame magic.
 #[tokio::test]
 async fn unframed_object_with_magic_prefix_is_read_as_is() {
     let l3 = store().await;
     let path = unique_path();
-    let body: &'static [u8] = b"GFS\x01legacy-body-bytes";
+    let body: &'static [u8] = b"CDB\x01legacy-body-bytes";
     common::shared_s3_client()
         .await
         .put_object()
@@ -252,7 +252,7 @@ async fn unframed_object_with_magic_prefix_is_read_as_is() {
     assert_eq!(obj.meta.size, body.len() as u64);
 }
 
-/// A body marked `grovefs-format: 1` that is not a valid frame is an error, never
+/// A body marked `cambiumdb-format: 1` that is not a valid frame is an error, never
 /// silently truncated content.
 #[tokio::test]
 async fn malformed_frame_is_an_error() {
@@ -264,7 +264,7 @@ async fn malformed_frame_is_an_error() {
         .bucket(common::TEST_BUCKET)
         .key(&path)
         .body(aws_sdk_s3::primitives::ByteStream::from_static(b"short"))
-        .metadata("grovefs-format", "1")
+        .metadata("cambiumdb-format", "1")
         .send()
         .await
         .unwrap();
@@ -276,7 +276,7 @@ async fn malformed_frame_is_an_error() {
     );
 }
 
-/// A `grovefs-format` value this build does not know is an error on every read
+/// A `cambiumdb-format` value this build does not know is an error on every read
 /// path: guessing (as-is or as a v1 frame) could serve or size the wrong bytes.
 #[tokio::test]
 async fn unknown_format_is_an_error() {
@@ -290,7 +290,7 @@ async fn unknown_format_is_an_error() {
         .body(aws_sdk_s3::primitives::ByteStream::from_static(
             b"012345678901234567890123456789",
         ))
-        .metadata("grovefs-format", "2")
+        .metadata("cambiumdb-format", "2")
         .send()
         .await
         .unwrap();

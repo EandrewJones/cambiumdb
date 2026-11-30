@@ -2,7 +2,7 @@
 //!
 //! # Problem
 //!
-//! The GroveFS cache treats all entries identically. When one client
+//! The CambiumDB cache treats all entries identically. When one client
 //! writes to the same path every few seconds (e.g. a frequently rewritten scratch file), those
 //! writes force-insert into L1 (bypassing moka's TinyLFU admission filter),
 //! broadcast pubsub invalidation to all instances, and evict stable content

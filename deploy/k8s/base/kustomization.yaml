@@ -2,15 +2,15 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 labels:
   - pairs:
-      app.kubernetes.io/name: grovefs
+      app.kubernetes.io/name: cambiumdb
     includeSelectors: true
 resources:
   - deployment.yaml
   - service.yaml
 configMapGenerator:
-  - name: grovefs-config
+  - name: cambiumdb-config
     literals:
       - RUST_LOG=info
-      - GROVEFS_S3_REGION=us-east-1
-      - GROVEFS_S3_BUCKET=grovefs
-      - GROVEFS_TRANSPORT=both
+      - CAMBIUMDB_S3_REGION=us-east-1
+      - CAMBIUMDB_S3_BUCKET=cambiumdb
+      - CAMBIUMDB_TRANSPORT=both

@@ -1,6 +1,6 @@
 use super::common::{self, find_metrics, parse_prometheus_text};
-use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-use grovefs::transport::grpc::proto::{ReadRequest, WriteRequest};
+use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+use cambiumdb_server::transport::grpc::proto::{ReadRequest, WriteRequest};
 
 #[tokio::test]
 async fn metrics_endpoint_returns_prometheus_text() {
@@ -32,8 +32,8 @@ async fn metrics_endpoint_returns_prometheus_text() {
     // The metrics endpoint should return valid prometheus text format
     // After a write and read, we expect counters to be present
     assert!(
-        body.contains("grovefs_writes_total") || body.contains("grovefs_reads_total"),
-        "metrics body should contain grovefs counters, got: {body}"
+        body.contains("cambiumdb_writes_total") || body.contains("cambiumdb_reads_total"),
+        "metrics body should contain cambiumdb counters, got: {body}"
     );
 }
 
@@ -84,7 +84,7 @@ async fn metrics_increment_on_http_requests() {
 
     // Verify request counters are tracked
     assert!(
-        body.contains("grovefs_http_requests_total"),
+        body.contains("cambiumdb_http_requests_total"),
         "should have request counter in metrics output"
     );
 }
@@ -130,7 +130,7 @@ async fn histogram_read_latency_structure() {
     let before = fetch_metrics(&client, &svc.addr).await;
     let before_count = sum_count(
         &before,
-        "grovefs_request_duration_seconds_count",
+        "cambiumdb_request_duration_seconds_count",
         "http",
         "method",
         "GET",
@@ -155,7 +155,7 @@ async fn histogram_read_latency_structure() {
     let after = fetch_metrics(&client, &svc.addr).await;
     let after_count = sum_count(
         &after,
-        "grovefs_request_duration_seconds_count",
+        "cambiumdb_request_duration_seconds_count",
         "http",
         "method",
         "GET",
@@ -169,7 +169,7 @@ async fn histogram_read_latency_structure() {
     // Find _sum samples — latency should be > 0
     let total_sum = sum_count(
         &after,
-        "grovefs_request_duration_seconds_sum",
+        "cambiumdb_request_duration_seconds_sum",
         "http",
         "method",
         "GET",
@@ -177,7 +177,7 @@ async fn histogram_read_latency_structure() {
     assert!(total_sum > 0.0, "expected positive sum, got {total_sum}");
 
     // Verify custom bucket boundaries exist (e.g. 0.005 for 5ms)
-    let bucket_samples: Vec<_> = find_metrics(&after, "grovefs_request_duration_seconds_bucket")
+    let bucket_samples: Vec<_> = find_metrics(&after, "cambiumdb_request_duration_seconds_bucket")
         .into_iter()
         .filter(|s| {
             s.labels.get("transport").map(|v| v.as_str()) == Some("http")
@@ -206,11 +206,11 @@ async fn histogram_read_latency_structure() {
     assert!(inf_bucket.is_some(), "expected +Inf bucket");
     let count_200 = sum_count(
         &after,
-        "grovefs_request_duration_seconds_count",
+        "cambiumdb_request_duration_seconds_count",
         "http",
         "method",
         "GET",
-    ) - find_metrics(&after, "grovefs_request_duration_seconds_count")
+    ) - find_metrics(&after, "cambiumdb_request_duration_seconds_count")
         .iter()
         .filter(|s| {
             s.labels.get("transport").map(|v| v.as_str()) == Some("http")
@@ -245,14 +245,14 @@ async fn histogram_write_latency_tracks_mode() {
     let before = fetch_metrics(&client, &svc.addr).await;
     let before_through = sum_count(
         &before,
-        "grovefs_write_duration_seconds_count",
+        "cambiumdb_write_duration_seconds_count",
         "http",
         "mode",
         "through",
     );
     let before_behind = sum_count(
         &before,
-        "grovefs_write_duration_seconds_count",
+        "cambiumdb_write_duration_seconds_count",
         "http",
         "mode",
         "behind",
@@ -286,7 +286,7 @@ async fn histogram_write_latency_tracks_mode() {
     // Check write-through delta (>= because other tests may write concurrently)
     let through_delta = sum_count(
         &after,
-        "grovefs_write_duration_seconds_count",
+        "cambiumdb_write_duration_seconds_count",
         "http",
         "mode",
         "through",
@@ -299,7 +299,7 @@ async fn histogram_write_latency_tracks_mode() {
     // Check write-behind delta
     let behind_delta = sum_count(
         &after,
-        "grovefs_write_duration_seconds_count",
+        "cambiumdb_write_duration_seconds_count",
         "http",
         "mode",
         "behind",
@@ -312,7 +312,7 @@ async fn histogram_write_latency_tracks_mode() {
     // Both should have positive sum
     let through_sum = sum_count(
         &after,
-        "grovefs_write_duration_seconds_sum",
+        "cambiumdb_write_duration_seconds_sum",
         "http",
         "mode",
         "through",
@@ -324,7 +324,7 @@ async fn histogram_write_latency_tracks_mode() {
 
     let behind_sum = sum_count(
         &after,
-        "grovefs_write_duration_seconds_sum",
+        "cambiumdb_write_duration_seconds_sum",
         "http",
         "mode",
         "behind",
@@ -340,7 +340,9 @@ async fn grpc_requests_are_instrumented() {
     let svc = common::start_service().await;
     let client = common::client();
 
-    let mut grpc_client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut grpc_client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // gRPC write
     grpc_client
@@ -376,13 +378,14 @@ async fn grpc_requests_are_instrumented() {
     let samples = parse_prometheus_text(&body);
 
     // Verify gRPC read histogram
-    let grpc_read_count: Vec<_> = find_metrics(&samples, "grovefs_request_duration_seconds_count")
-        .into_iter()
-        .filter(|s| {
-            s.labels.get("transport").map(|v| v.as_str()) == Some("grpc")
-                && s.labels.get("method").map(|v| v.as_str()) == Some("Read")
-        })
-        .collect();
+    let grpc_read_count: Vec<_> =
+        find_metrics(&samples, "cambiumdb_request_duration_seconds_count")
+            .into_iter()
+            .filter(|s| {
+                s.labels.get("transport").map(|v| v.as_str()) == Some("grpc")
+                    && s.labels.get("method").map(|v| v.as_str()) == Some("Read")
+            })
+            .collect();
     assert!(
         !grpc_read_count.is_empty(),
         "expected gRPC Read histogram count"
@@ -393,7 +396,7 @@ async fn grpc_requests_are_instrumented() {
     );
 
     // Verify gRPC write histogram
-    let grpc_write_count: Vec<_> = find_metrics(&samples, "grovefs_write_duration_seconds_count")
+    let grpc_write_count: Vec<_> = find_metrics(&samples, "cambiumdb_write_duration_seconds_count")
         .into_iter()
         .filter(|s| {
             s.labels.get("transport").map(|v| v.as_str()) == Some("grpc")
@@ -410,7 +413,7 @@ async fn grpc_requests_are_instrumented() {
     );
 
     // Verify gRPC request counters (validates the counter gap fix)
-    let grpc_counters: Vec<_> = find_metrics(&samples, "grovefs_http_requests_total")
+    let grpc_counters: Vec<_> = find_metrics(&samples, "cambiumdb_http_requests_total")
         .into_iter()
         .filter(|s| s.labels.get("transport").map(|v| v.as_str()) == Some("grpc"))
         .collect();
