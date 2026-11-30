@@ -1029,6 +1029,9 @@ name = "bytes"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bytes-utils"
@@ -1881,6 +1884,38 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "uuid",
+]
+
+[[package]]
+name = "grovefs-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "grovefs-engine"
+version = "0.1.0"
+dependencies = [
+ "grovefs-core",
+ "grovefs-storage",
+]
+
+[[package]]
+name = "grovefs-sim"
+version = "0.1.0"
+dependencies = [
+ "grovefs-core",
+]
+
+[[package]]
+name = "grovefs-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "grovefs-core",
 ]
 
 [[package]]

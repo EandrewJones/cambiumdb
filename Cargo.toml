@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/grovefs-core", "crates/grovefs-storage", "crates/grovefs-engine", "crates/grovefs-sim"]
+resolver = "2"
+
 [package]
 name = "grovefs"
 version = "0.1.0"
