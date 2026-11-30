@@ -8,3 +8,9 @@ publish = false
 [dependencies]
 grovefs-core = { path = "../grovefs-core" }
 async-trait = "0.1"
+bytes = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
