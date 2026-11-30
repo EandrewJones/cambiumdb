@@ -2,8 +2,10 @@
 //!
 //! A checkpoint is `Index::to_checkpoint`, encoded, put with `PutIfAbsent` at
 //! `ckpt/<last_segment>`. It is written once `checkpoint_every_segments` segments or
-//! `checkpoint_every_bytes` bytes have accumulated since the last one, counting only segments
-//! this owner committed (not the fence, not replayed history).
+//! `checkpoint_every_bytes` bytes have accumulated since the last checkpoint. The count is the
+//! whole uncheckpointed tail: recovery seeds it with the replayed segments and our fence, so an
+//! owner that lives for fewer than the interval still checkpoints once the tail reaches it, and
+//! cold start stays O(interval). The trigger is evaluated after each commit.
 //!
 //! - **Off the commit path.** A checkpoint is its own request, with its own `ReqId`, and is
 //!   never the awaited segment put: it neither delays nor is delayed by one. It also never
@@ -30,6 +32,10 @@ use bytes::Bytes;
 pub(crate) struct Checkpointer {
     segments: u64,
     bytes: u64,
+    /// Recovery bookkeeping: the last segment the loaded checkpoint covered (0 for none) and
+    /// the bytes of the tail segments replayed since.
+    tail_base: u64,
+    tail_bytes: u64,
     inflight: Option<CkptInFlight>,
 }
 
@@ -39,6 +45,26 @@ struct CkptInFlight {
     bytes: Bytes,
     /// What the counters held when it was encoded; subtracted on success.
     covers: (u64, u64),
+}
+
+impl Checkpointer {
+    /// Recovery loaded a checkpoint covering segments up to `base` (0 when there is none).
+    pub(super) fn start_tail(&mut self, base: u64) {
+        self.tail_base = base;
+        self.tail_bytes = 0;
+    }
+
+    /// Recovery replayed a tail segment of `len` bytes.
+    pub(super) fn replayed(&mut self, len: usize) {
+        self.tail_bytes = self.tail_bytes.saturating_add(len as u64);
+    }
+
+    /// Our fence (segment `last`, `fence_len` bytes) is applied: the whole uncheckpointed tail,
+    /// replayed segments and the fence, counts toward the next checkpoint.
+    pub(super) fn seed_from_tail(&mut self, last: u64, fence_len: usize) {
+        self.segments = last.saturating_sub(self.tail_base);
+        self.bytes = self.tail_bytes.saturating_add(fence_len as u64);
+    }
 }
 
 impl Owner {

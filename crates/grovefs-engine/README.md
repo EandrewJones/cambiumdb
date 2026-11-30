@@ -10,12 +10,13 @@ This crate is not wired into the GroveFS service, which still runs Design A. See
 
 ```rust
 use bytes::Bytes;
-use grovefs_core::types::{Metadata, OwnerConfig, Requirement};
+use grovefs_core::types::{Metadata, Outcome, OwnerConfig, Requirement};
 use grovefs_engine::api::{Engine, OpBuilder};
 use grovefs_storage::MemoryStorage;
 use std::sync::Arc;
 
-# async fn demo() {
+#[tokio::main]
+async fn main() {
 let engine = Engine::new(Arc::new(MemoryStorage::new()), OwnerConfig::default());
 let ns = engine.open("workspace-a").await.unwrap();
 
@@ -29,9 +30,12 @@ let outcome = ns.submit(op).await.unwrap();
 let stale = OpBuilder::new("bob")
     .require("notes/a.txt", Requirement::Absent)
     .put("notes/a.txt", Bytes::from("x"), Metadata::new());
-let conflict = ns.submit(stale).await.unwrap();
-# let _ = (outcome, conflict);
-# }
+let conflict = ns.submit(stale.clone()).await.unwrap();
+// A conflict consumes the op id: retry with `stale.with_new_id()` after fixing the
+// requirements. After `Unknown` or `SubmitError::Closed`, resubmit with the same id instead.
+assert!(matches!(outcome, Outcome::Committed { .. }));
+assert!(matches!(conflict, Outcome::Conflict { .. }));
+}
 ```
 
 ## Demo

@@ -232,6 +232,30 @@ async fn conflict_outcome_names_failed_path() {
 }
 
 #[tokio::test]
+async fn retry_after_conflict_needs_a_fresh_op_id() {
+    let (engine, _) = engine();
+    let ns = engine.open("conflict-retry").await.unwrap();
+    let wants_a = put("x", b"v").require("a", Requirement::Exists);
+    let first = ns.submit(wants_a.clone()).await.unwrap();
+    assert!(matches!(first, Outcome::Conflict { .. }));
+
+    // Make the requirement true, then retry.
+    ns.submit(put("a", b"1")).await.unwrap();
+
+    // Same id: the stored Conflict is returned, the requirement is not re-evaluated.
+    let same = ns.submit(wants_a.clone()).await.unwrap();
+    assert_eq!(same, first);
+    assert_eq!(ns.read("x").await.unwrap(), None);
+
+    // A fresh id re-evaluates, and commits.
+    let fresh = wants_a.clone().with_new_id();
+    assert_ne!(fresh.id(), wants_a.id());
+    let out = ns.submit(fresh).await.unwrap();
+    assert!(matches!(out, Outcome::Committed { .. }), "got {out:?}");
+    assert!(ns.read("x").await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn state_at_returns_past_value_after_overwrite() {
     let config = OwnerConfig {
         checkpoint_every_segments: 2,
@@ -514,4 +538,14 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
+}
+
+#[tokio::test]
+async fn txn_commit_without_updates_is_invalid_like_submit() {
+    let (engine, _) = engine();
+    let ns = engine.open("empty-txn").await.unwrap();
+    let from_txn = ns.txn().commit().await.unwrap_err();
+    let from_submit = ns.submit(OpBuilder::new("t")).await.unwrap_err();
+    assert!(matches!(from_txn, SubmitError::Invalid(_)));
+    assert_eq!(from_txn, from_submit);
 }

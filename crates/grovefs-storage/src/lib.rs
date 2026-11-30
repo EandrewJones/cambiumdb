@@ -1,4 +1,4 @@
-//! Async `Storage` trait and backends.
+#![doc = include_str!("../README.md")]
 pub mod conformance;
 pub mod localfs;
 pub mod memory;

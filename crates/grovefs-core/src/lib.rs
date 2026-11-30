@@ -1,4 +1,4 @@
-//! Sans-IO core of the GroveFS log engine: types, storage vocabulary, encoding, index, owner.
+#![doc = include_str!("../README.md")]
 pub mod conformance;
 pub mod encoding;
 pub mod index;

@@ -57,6 +57,9 @@ pub enum SubmitError {
     /// A bad path, no updates, or metadata over 4 KiB. Nothing was sent.
     #[error(transparent)]
     Invalid(NameError),
+    /// The owner closed before the op was answered. **The outcome is unknown**: the op may
+    /// have committed. Resubmit the same op (same id, e.g. a clone of the builder) to a live
+    /// owner; exactly-once returns the original outcome if it did commit.
     #[error(transparent)]
     Closed(Closed),
 }
@@ -76,7 +79,7 @@ pub enum ReadError {
     Corrupt(String),
     /// `state_at` was asked for a seq this owner has not committed.
     #[error("seq {requested:?} is beyond the last committed seq {last:?}")]
-    NotCommitted { requested: Seq, last: Seq },
+    BeyondLastSeq { requested: Seq, last: Seq },
 }
 
 impl From<CorruptError> for ReadError {
@@ -293,7 +296,8 @@ impl Fetcher {
     ///
     /// `ckpt/n` is the state as of the end of `log/n`, so its `last_seq` is `log/n`'s header
     /// `last_seq`, which never decreases with `n`. A binary search over the listed numbers
-    /// reads segment headers (each bounded by the batch cap) instead of checkpoints.
+    /// fetches whole segments (each bounded by the batch cap, so up to 8 MiB per step) instead of
+    /// checkpoints; it does not issue ranged Gets of the segment header.
     async fn checkpoint_at(&self, seq: Seq) -> Result<Option<Checkpoint>, ReadError> {
         let mut numbers: Vec<u64> = self
             .list(keys::ckpt_prefix(&self.ns))
@@ -472,6 +476,20 @@ impl Engine {
 /// The op id is fixed when the builder is created (random unless `.op_id(..)` replaces it), so
 /// a clone resubmits the same op: after `Outcome::Unknown`, `submit(op.clone())` (to this or a
 /// new owner) returns the original outcome and never commits twice.
+///
+/// # Retrying
+///
+/// Exactly-once stores the first definitive outcome of an op id, and that includes
+/// `Outcome::Conflict`. So the retry rule depends on the outcome:
+///
+/// - `Unknown`, `Outcome::NotCommitted` and `SubmitError::Closed`: keep the same id. Resubmit
+///   the same op (`op.clone()`) to a live owner; if it had committed, the stored outcome comes
+///   back, and if not, it is evaluated now.
+/// - `Conflict`: the id is consumed. Resubmitting it returns the stored `Conflict` again, with
+///   its stale `actual` versions, and never re-evaluates the requirements. Retry with
+///   [`with_new_id`](OpBuilder::with_new_id) after updating the requirements.
+///
+/// `Clone` copies the id; it does not make a new op.
 #[derive(Debug, Clone)]
 pub struct OpBuilder {
     origin: String,
@@ -495,6 +513,14 @@ impl OpBuilder {
     /// The id this op will be submitted with, for `NamespaceHandle::outcome`.
     pub fn id(&self) -> OpId {
         self.op_id
+    }
+
+    /// This builder's content with a new random op id, for retrying after `Outcome::Conflict`
+    /// (which consumes the old id). Do not use it to retry after `Unknown`: that would commit
+    /// twice if the first attempt landed.
+    pub fn with_new_id(mut self) -> OpBuilder {
+        self.op_id = random_op_id();
+        self
     }
 
     /// Use this id instead of the random one, to resubmit safely across processes.
@@ -643,7 +669,7 @@ impl NamespaceHandle {
             .await
             .map_err(|e| ReadError::Closed(query_closed(e)))?;
         if seq > last {
-            return Err(ReadError::NotCommitted {
+            return Err(ReadError::BeyondLastSeq {
                 requested: seq,
                 last,
             });
@@ -659,8 +685,14 @@ impl NamespaceHandle {
 
 // ---- transactions -------------------------------------------------------------------------
 
-/// Paths and metadata are validated as they are added, so `commit` fails only when the owner
-/// is closed. Reads see committed state, not this transaction's own writes.
+/// Paths and metadata are validated as they are added. Reads see committed state, not this
+/// transaction's own writes.
+///
+/// **Reads are recorded, not validated.** Each `read` is logged in the op's `reads` for lineage,
+/// but commit does not check that the paths are unchanged. A read-modify-write that must not
+/// lose a concurrent update needs an explicit `require(path, Requirement::VersionIs(v))` with
+/// the version that was read; on `Outcome::Conflict`, re-read and retry with a new transaction
+/// (a fresh op id).
 pub struct Txn<'a> {
     ns: &'a NamespaceHandle,
     op: Op,
@@ -721,12 +753,16 @@ impl Txn<'_> {
         Ok(self)
     }
 
-    /// Submits the op. One with no updates is `NotCommitted`.
-    pub async fn commit(self) -> Result<Outcome, Closed> {
-        if self.op.validate().is_err() {
-            return Ok(Outcome::NotCommitted);
-        }
-        self.ns.inner.driver.submit(self.op).await
+    /// Submits the op, like `NamespaceHandle::submit`: an op with no updates is
+    /// `SubmitError::Invalid` and nothing is sent.
+    pub async fn commit(self) -> Result<Outcome, SubmitError> {
+        self.op.validate().map_err(SubmitError::Invalid)?;
+        self.ns
+            .inner
+            .driver
+            .submit(self.op)
+            .await
+            .map_err(SubmitError::Closed)
     }
 }
 

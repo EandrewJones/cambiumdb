@@ -188,6 +188,8 @@ impl Owner {
 
     fn start_probe(&mut self, index: Index) {
         let first = index.last_segment().0 + 1;
+        // The loaded checkpoint covers everything up to `first - 1`; what follows is the tail.
+        self.checkpointer.start_tail(index.last_segment().0);
         self.index = index;
         self.enter(Phase::ProbeTail(ProbeState::new(first)));
         self.pump_probe();
@@ -340,6 +342,7 @@ impl Owner {
         self.index
             .apply_chained(&seg, segment_hash(bytes))
             .map_err(|e| corrupt(e.reason))?;
+        self.checkpointer.replayed(bytes.len());
         self.backoff.reset();
         Ok(())
     }
@@ -394,10 +397,12 @@ impl Owner {
         let Phase::WriteFence(f) = &self.phase else {
             return;
         };
-        let (segment, hash) = (f.segment.clone(), f.hash);
+        let (segment, hash, f_len) = (f.segment.clone(), f.hash, f.bytes.len());
         if let Err(e) = self.index.apply_chained(&segment, hash) {
             return self.close(corrupt(e.reason));
         }
+        let (last, fence_len) = (self.index.last_segment().0, f_len);
+        self.checkpointer.seed_from_tail(last, fence_len);
         self.enter(Phase::Serving(Box::new(ServingState::new())));
         self.start_serving();
     }

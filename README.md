@@ -137,7 +137,7 @@ Design: [`docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md`](docs/
 
 ```bash
 cargo run -p grovefs-engine --bin grovefs-demo -- walkthrough --backend memory
-cargo run -p grovefs-sim -- run --seeds 0..1000
+cargo run --profile sweep -p grovefs-sim -- run --seeds 0..1000
 ```
 
 ## Roadmap

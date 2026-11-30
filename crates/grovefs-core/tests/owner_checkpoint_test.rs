@@ -18,6 +18,12 @@ fn cfg(every: u64) -> OwnerConfig {
     }
 }
 
+/// A fresh owner's own fence segment counts toward the interval, so `cfgf(n)` checkpoints after
+/// `n` batches.
+fn cfgf(every: u64) -> OwnerConfig {
+    cfg(every + 1)
+}
+
 fn oid(n: u32) -> OpId {
     let mut id = [0xB0; 16];
     id[..4].copy_from_slice(&n.to_le_bytes());
@@ -81,8 +87,8 @@ fn put_resp(r: Result<PutOutcome, StorageError>) -> StorageResponse {
 fn checkpoint_written_after_1000_segments() {
     // The default is 1,000 segments; the override of 3 keeps the test small.
     assert_eq!(OwnerConfig::default().checkpoint_every_segments, 1_000);
-    let (mut s, mut owner) = start(cfg(3));
-    // Slot 1 is the fence; batches are slots 2, 3, 4.
+    let (mut s, mut owner) = start(cfgf(3));
+    // Slot 1 is the fence (it counts); batches are slots 2, 3, 4.
     commit_one(&mut s, &mut owner, 1);
     commit_one(&mut s, &mut owner, 2);
     assert_eq!(ckpt_puts(&s), 0, "two segments are below the trigger");
@@ -102,12 +108,14 @@ fn checkpoint_written_after_1000_segments() {
     assert_eq!(ck.outcomes.len(), 3, "every op_id outcome is stored");
 
     // Counters were reset: the next two segments write nothing more.
-    commit_one(&mut s, &mut owner, 4);
-    commit_one(&mut s, &mut owner, 5);
+    // The fence counted toward the first (4 segments), so the next needs 4 more batches.
+    for n in 4..=6 {
+        commit_one(&mut s, &mut owner, n);
+    }
     assert_eq!(ckpt_puts(&s), 1);
-    commit_one(&mut s, &mut owner, 6);
+    commit_one(&mut s, &mut owner, 7);
     assert_eq!(ckpt_puts(&s), 2);
-    assert!(s.objects.contains_key(&ckpt_key(7)));
+    assert!(s.objects.contains_key(&ckpt_key(8)));
 }
 
 #[test]
@@ -123,8 +131,9 @@ fn checkpoint_every_bytes_triggers() {
 }
 
 #[test]
-fn fence_and_replayed_segments_do_not_count() {
-    // A previous owner's log of 5 segments: this owner committed none of them.
+fn a_replayed_tail_above_the_interval_checkpoints_on_the_first_commit() {
+    // A previous owner's log of 5 segments, never checkpointed: with ours (the fence) the tail
+    // is 6, above the interval of 3, so the first commit writes a checkpoint.
     let log = build_log(
         &ns(),
         &(0..5)
@@ -136,74 +145,34 @@ fn fence_and_replayed_segments_do_not_count() {
     s.insert_epochs(&ns(), &[1]);
     let mut owner = s.start(cfg(3), &ns(), US);
     assert_eq!(owner.phase_name(), "serving");
-    assert_eq!(ckpt_puts(&s), 0);
+    assert_eq!(ckpt_puts(&s), 0, "nothing is committed yet");
     commit_one(&mut s, &mut owner, 1);
+    assert_eq!(ckpt_puts(&s), 1);
+    assert!(s.objects.contains_key(&ckpt_key(7)), "fence is 6, batch 7");
+    // Counters were reset by what the checkpoint covered.
     commit_one(&mut s, &mut owner, 2);
-    assert_eq!(ckpt_puts(&s), 0);
-    commit_one(&mut s, &mut owner, 3);
     assert_eq!(ckpt_puts(&s), 1);
 }
 
 #[test]
-fn checkpoint_does_not_block_commit_in_flight() {
-    let (mut s, mut owner) = start(cfg(1));
-    s.on(is_ckpt_put, Action::Hold);
-    commit_one(&mut s, &mut owner, 1);
-    assert_eq!(s.held_count(), 1, "the checkpoint put is outstanding");
-    assert_eq!(s.acks.len(), 1);
-
-    // Further commits proceed while the checkpoint is held, and start no second checkpoint.
-    commit_one(&mut s, &mut owner, 2);
-    commit_one(&mut s, &mut owner, 3);
-    assert_eq!(s.acks.len(), 3, "segment puts were not delayed");
-    assert!(s.objects.contains_key(&keys::log(&ns(), SegNo(4))));
-    assert_eq!(ckpt_puts(&s), 1, "at most one checkpoint in flight");
-    assert_eq!(s.closed, None);
-
-    // Releasing it lands the (older) checkpoint; the next commit starts a new one.
-    s.release_held();
-    s.run(&mut owner);
-    assert!(s.objects.contains_key(&ckpt_key(2)));
-    commit_one(&mut s, &mut owner, 4);
-    assert_eq!(ckpt_puts(&s), 2);
-    assert!(s.objects.contains_key(&ckpt_key(5)));
-}
-
-#[test]
-fn recovery_after_checkpoint_probes_only_tail() {
-    let config = OwnerConfig {
-        probe_window: 1,
-        ..cfg(3)
-    };
-    let (mut s, mut owner) = start(config.clone());
-    for n in 1..=4 {
+fn replay_counts_only_the_tail_after_a_loaded_checkpoint() {
+    let (mut s, mut owner) = start(cfgf(3));
+    for n in 1..=3 {
         commit_one(&mut s, &mut owner, n);
     }
-    // Segments 2..=5 committed; the checkpoint at slot 4 covers 1..=4.
-    assert!(s.objects.contains_key(&ckpt_key(4)));
-    let want = owner.index().clone();
-    let first_run_issued = s.issued.len();
-
-    let mut owner2 = s.start(config, &ns(), ZOMBIE);
-    assert_eq!(owner2.phase_name(), "serving");
-    assert_eq!(owner2.index().outcomes(), want.outcomes());
-    let tail_gets: Vec<u64> = s.issued[first_run_issued..]
-        .iter()
-        .filter(|r| matches!(r, StorageRequest::Get { key, .. } if key.as_str().contains("/log/")))
-        .map(|r| match r {
-            StorageRequest::Get { key, .. } => keys::parse_number(key).unwrap(),
-            _ => unreachable!(),
-        })
-        .collect();
-    // Slot 5 (the tail) and slot 6 (the end), nothing at or below the checkpoint.
-    assert_eq!(tail_gets, vec![5, 6]);
-    commit_one(&mut s, &mut owner2, 100);
-    assert_eq!(s.closed, None);
+    assert_eq!(ckpt_puts(&s), 1);
+    // A new owner replays nothing below the checkpoint: its tail is just its own fence.
+    let mut owner2 = s.start(cfgf(3), &ns(), ZOMBIE);
+    commit_one(&mut s, &mut owner2, 10);
+    commit_one(&mut s, &mut owner2, 11);
+    assert_eq!(ckpt_puts(&s), 1, "tail of 3 is below the interval of 4");
+    commit_one(&mut s, &mut owner2, 12);
+    assert_eq!(ckpt_puts(&s), 2);
 }
 
 #[test]
 fn failed_checkpoint_retries_later() {
-    let (mut s, mut owner) = start(cfg(2));
+    let (mut s, mut owner) = start(cfgf(2));
     s.on_times(is_ckpt_put, put_resp(Err(StorageError::Transient)), 1);
     commit_one(&mut s, &mut owner, 1);
     commit_one(&mut s, &mut owner, 2);
@@ -225,7 +194,7 @@ fn failed_checkpoint_retries_later() {
 
 #[test]
 fn permanent_failure_gives_up_without_closing() {
-    let (mut s, mut owner) = start(cfg(1));
+    let (mut s, mut owner) = start(cfgf(1));
     s.on_times(
         is_ckpt_put,
         put_resp(Err(StorageError::Permanent("denied".into()))),
@@ -242,7 +211,7 @@ fn permanent_failure_gives_up_without_closing() {
 
 #[test]
 fn ambiguous_checkpoint_that_landed_is_done() {
-    let (mut s, mut owner) = start(cfg(1));
+    let (mut s, mut owner) = start(cfgf(1));
     s.on(
         is_ckpt_put,
         Action::ApplyThen(put_resp(Err(StorageError::Ambiguous))),
@@ -260,7 +229,7 @@ fn ambiguous_checkpoint_that_landed_is_done() {
 
 #[test]
 fn ambiguous_checkpoint_that_did_not_land_retries_next_trigger() {
-    let (mut s, mut owner) = start(cfg(2));
+    let (mut s, mut owner) = start(cfgf(2));
     s.on(
         is_ckpt_put,
         Action::Respond(put_resp(Err(StorageError::Ambiguous))),
@@ -277,7 +246,7 @@ fn ambiguous_checkpoint_that_did_not_land_retries_next_trigger() {
 #[test]
 fn already_exists_is_done_only_if_the_bytes_are_ours() {
     // Foreign bytes at the key: not done, retried at the next trigger.
-    let (mut s, mut owner) = start(cfg(1));
+    let (mut s, mut owner) = start(cfgf(1));
     s.insert(ckpt_key(2), Bytes::from_static(b"somebody else"));
     commit_one(&mut s, &mut owner, 1);
     assert_eq!(s.count_issued(is_ckpt_get), 1);
@@ -290,7 +259,7 @@ fn already_exists_is_done_only_if_the_bytes_are_ours() {
     assert!(s.objects.contains_key(&ckpt_key(3)));
 
     // Our own bytes (a lost reply to a put that landed): done, counters reset.
-    let (mut s, mut owner) = start(cfg(2));
+    let (mut s, mut owner) = start(cfgf(2));
     s.on(
         is_ckpt_put,
         Action::ApplyThen(put_resp(Ok(PutOutcome::AlreadyExists))),
@@ -304,7 +273,7 @@ fn already_exists_is_done_only_if_the_bytes_are_ours() {
 
 #[test]
 fn failed_verification_get_retries_at_next_trigger() {
-    let (mut s, mut owner) = start(cfg(1));
+    let (mut s, mut owner) = start(cfgf(1));
     s.on(
         is_ckpt_put,
         Action::Respond(put_resp(Err(StorageError::Ambiguous))),
@@ -323,7 +292,7 @@ fn failed_verification_get_retries_at_next_trigger() {
 
 #[test]
 fn checkpoint_in_flight_is_dropped_when_the_owner_closes() {
-    let (mut s, mut owner) = start(cfg(1));
+    let (mut s, mut owner) = start(cfgf(1));
     s.on(is_ckpt_put, Action::Hold);
     commit_one(&mut s, &mut owner, 1);
     assert_eq!(s.held_count(), 1);
@@ -353,4 +322,87 @@ fn checkpoint_in_flight_is_dropped_when_the_owner_closes() {
     assert_eq!(s.acks.len(), acks_before);
     assert_eq!(s.count_issued(is_ckpt_get), 0);
     assert_eq!(ckpt_puts(&s), 1);
+}
+
+#[test]
+fn replayed_tail_counts_toward_the_next_checkpoint() {
+    // Interval 5; the first owner lives for 3 segments (fence + 2 batches) and never reaches it.
+    let (mut s, mut owner) = start(cfg(5));
+    commit_one(&mut s, &mut owner, 1);
+    commit_one(&mut s, &mut owner, 2);
+    assert_eq!(ckpt_puts(&s), 0);
+
+    // The second owner replays 1..=3 and writes its fence at slot 4: the tail is already 4.
+    let mut owner2 = s.start(cfg(5), &ns(), ZOMBIE);
+    assert_eq!(owner2.phase_name(), "serving");
+    assert_eq!(ckpt_puts(&s), 0, "4 segments are below the interval");
+    // Its first commit (slot 5) brings the tail to the interval.
+    commit_one(&mut s, &mut owner2, 3);
+    assert_eq!(ckpt_puts(&s), 1);
+    assert!(s.objects.contains_key(&ckpt_key(5)));
+}
+
+#[test]
+fn short_lived_owners_keep_the_tail_bounded() {
+    let every = 5u64;
+    let mut s = ScriptedStorage::new();
+    let mut max_tail_gets = 0usize;
+    for i in 0..12u32 {
+        let before = s.issued.len();
+        let mut id = [0xC0; 16];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        let mut owner = s.start(
+            OwnerConfig {
+                probe_window: 1,
+                ..cfg(every)
+            },
+            &ns(),
+            InstanceId(id),
+        );
+        assert_eq!(owner.phase_name(), "serving");
+        let tail_gets = s.issued[before..]
+            .iter()
+            .filter(
+                |r| matches!(r, StorageRequest::Get { key, .. } if key.as_str().contains("/log/")),
+            )
+            .count();
+        max_tail_gets = max_tail_gets.max(tail_gets);
+        // One batch per owner: each lives for 2 segments, far fewer than the interval.
+        commit_one(&mut s, &mut owner, i);
+        assert_eq!(s.closed, None);
+    }
+    assert!(
+        s.objects.keys().any(|k| k.as_str().contains("/ckpt/")),
+        "a checkpoint must exist"
+    );
+    // Tail replay plus the end-of-log probe: bounded by the interval, not by the log length.
+    assert!(
+        max_tail_gets as u64 <= every + 3,
+        "cold start fetched {max_tail_gets} log objects"
+    );
+}
+
+#[test]
+fn checkpoint_does_not_block_commit_in_flight() {
+    let (mut s, mut owner) = start(cfgf(1));
+    s.on(is_ckpt_put, Action::Hold);
+    commit_one(&mut s, &mut owner, 1);
+    assert_eq!(s.held_count(), 1, "the checkpoint put is outstanding");
+    assert_eq!(s.acks.len(), 1);
+
+    // Further commits proceed while the checkpoint is held, and start no second checkpoint.
+    commit_one(&mut s, &mut owner, 2);
+    commit_one(&mut s, &mut owner, 3);
+    assert_eq!(s.acks.len(), 3, "segment puts were not delayed");
+    assert!(s.objects.contains_key(&keys::log(&ns(), SegNo(4))));
+    assert_eq!(ckpt_puts(&s), 1, "at most one checkpoint in flight");
+    assert_eq!(s.closed, None);
+
+    // Releasing it lands the (older) checkpoint; the next commit starts a new one.
+    s.release_held();
+    s.run(&mut owner);
+    assert!(s.objects.contains_key(&ckpt_key(2)));
+    commit_one(&mut s, &mut owner, 4);
+    assert_eq!(ckpt_puts(&s), 2);
+    assert!(s.objects.contains_key(&ckpt_key(5)));
 }

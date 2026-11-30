@@ -17,7 +17,8 @@ use bytes::Bytes;
 use grovefs_core::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
 use grovefs_storage::{MemoryStorage, Storage};
 
-# async fn demo() {
+#[tokio::main]
+async fn main() {
 let storage = MemoryStorage::new();
 let key = Key::new("ns/demo/log/00000000000000000001".to_string()).unwrap();
 let put = |bytes: &'static [u8]| StorageRequest::PutIfAbsent {
@@ -33,5 +34,5 @@ assert!(matches!(
     storage.execute(put(b"two")).await,
     StorageResponse::Put(Ok(PutOutcome::AlreadyExists))
 ));
-# }
+}
 ```
