@@ -15,8 +15,13 @@ use support::*;
 
 const WINDOW: u64 = 10_000;
 
+/// No op deadline: these tests hold requests across long simulated time, and deadlines (with
+/// their wake-ups) are covered by `owner_resolve_test`.
 fn cfg() -> OwnerConfig {
-    OwnerConfig::default()
+    OwnerConfig {
+        op_deadline_us: u64::MAX,
+        ..OwnerConfig::default()
+    }
 }
 
 fn oid(n: u32) -> OpId {

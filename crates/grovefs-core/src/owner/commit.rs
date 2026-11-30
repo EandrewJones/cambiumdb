@@ -14,11 +14,14 @@
 //! - **Freezing** assigns the final seqs (contiguous, committed entries only), a fresh writer
 //!   token, and moves large content to `blob/<sha256>`. Blobs are put first; the segment put at
 //!   `last + 1` follows once all of them are stored.
-//! - **`Created`** applies the segment to the index and acks every op of the batch.
+//! - **`Created`** applies the segment to the index and acks every op of the batch. Any other
+//!   answer goes to the slot rule (resolve.rs). When a predecessor's segment is absorbed there,
+//!   both batches are revalidated and the in-flight one is re-frozen at the next slot
+//!   (`refreeze_after_absorb`).
 use super::state::{
     Batch, BatchOp, FrozenPut, InFlight, PathState, Phase, Purpose, ServingState, Verdict,
 };
-use super::{corrupt, mismatched, CloseReason, Output, Owner};
+use super::{corrupt, mismatched, CloseReason, Owner};
 use crate::encoding::{encode_segment_filled, segment_hash};
 use crate::index::check_requirement;
 use crate::keys;
@@ -84,10 +87,6 @@ impl Owner {
             Phase::Serving(st) => Some(st),
             _ => None,
         }
-    }
-
-    fn ack(&mut self, tag: ClientTag, outcome: Outcome) {
-        self.outbox.push_back(Output::Ack { tag, outcome });
     }
 
     /// Entered Serving: take over the submissions queued during recovery.
@@ -224,6 +223,14 @@ impl Owner {
     }
 
     fn add_to_building(&mut self, op: Op, tag: ClientTag, verdict: Verdict, size: u64) {
+        if let Some(st) = self.serving_mut() {
+            st.waiters.insert(op.op_id, vec![tag]);
+        }
+        self.push_building(op, verdict, size);
+    }
+
+    /// Appends an op (already in `waiters`) to the building batch and its overlay.
+    fn push_building(&mut self, op: Op, verdict: Verdict, size: u64) {
         let due = Instant(self.now.0.saturating_add(self.config.window_us));
         let committed_seq = self.index.last_seq();
         let Some(st) = self.serving_mut() else {
@@ -248,7 +255,6 @@ impl Owner {
             }
         }
         b.bytes = b.bytes.saturating_add(size);
-        st.waiters.insert(op.op_id, vec![tag]);
         b.ops.push(BatchOp { op, verdict });
     }
 
@@ -421,11 +427,6 @@ impl Owner {
                 }
                 Err(StorageError::Permanent(m)) => self.close(CloseReason::StoragePermanent(m)),
             },
-            (Purpose::PutSegment(slot), StorageResponse::Put(r)) => match r {
-                Ok(PutOutcome::Created) => self.commit_inflight(slot),
-                Err(StorageError::Permanent(m)) => self.close(CloseReason::StoragePermanent(m)),
-                other => self.segment_put_unresolved(slot, other),
-            },
             _ => self.close(mismatched()),
         }
     }
@@ -439,19 +440,8 @@ impl Owner {
         }
     }
 
-    /// TASK 9 HOOK: the slot rule (spec section 5.5) for a segment put answered
-    /// `AlreadyExists`, `Ambiguous` or `Transient`.
-    ///
-    /// Task 9 fills this in: Get the slot, then ack (our token), re-put the identical frozen
-    /// bytes after backoff (`None`), close `Fenced` or `Corrupt`, or absorb a predecessor's
-    /// segment, revalidate both batches and retry at `slot + 1`; plus op deadlines.
-    ///
-    /// Until then the batch stays in flight, unresolved: nothing is acked and nothing further
-    /// is put, because slot `slot + 1` must never be written while `slot` is unresolved.
-    fn segment_put_unresolved(&mut self, _slot: SegNo, _result: Result<PutOutcome, StorageError>) {}
-
     /// Our segment is durable at `slot`: apply it and ack every op of the batch.
-    fn commit_inflight(&mut self, slot: SegNo) {
+    pub(super) fn commit_inflight(&mut self, slot: SegNo) {
         let Some(st) = self.serving() else {
             return;
         };
@@ -495,17 +485,18 @@ impl Owner {
         self.backoff.reset();
     }
 
-    /// On close, acks every pending op: `Unknown` for an in-flight batch whose segment put was
-    /// issued (it may have landed), `NotCommitted` for everything never put. In-flight ops
-    /// first, then building, each in arrival order.
-    pub(super) fn ack_pending_on_close(&mut self) {
+    /// Acks every op of both batches, in-flight first, then building, each in arrival order:
+    /// `put_issued` for an in-flight batch whose segment put was issued, `NotCommitted` for
+    /// everything never put. `close` passes `Unknown` (the put may have landed); fencing passes
+    /// `NotCommitted` (the slot holds a newer owner's segment, so ours did not land).
+    pub(super) fn ack_batches(&mut self, put_issued: Outcome) {
         let Some(st) = self.serving_mut() else {
             return;
         };
         let mut order: Vec<(OpId, Outcome)> = Vec::new();
         if let Some(f) = &st.inflight {
             let outcome = if f.put.is_some() {
-                Outcome::Unknown
+                put_issued
             } else {
                 Outcome::NotCommitted
             };
@@ -526,5 +517,56 @@ impl Owner {
         for (tag, outcome) in acks {
             self.ack(tag, outcome);
         }
+    }
+
+    // ---- after an absorbed predecessor segment ------------------------------------------
+
+    /// A predecessor's segment now holds the in-flight batch's slot and has been applied to the
+    /// index. The in-flight bytes never landed, so they are dropped. Every op of both batches is
+    /// re-decided against the new state, in the original order: one the predecessor already
+    /// logged gets that outcome; the others are re-evaluated (verdicts may flip either way).
+    /// The in-flight ops are re-frozen at once, at `last + 1`, with a new writer token; the
+    /// building ops stay building and keep their window.
+    ///
+    /// Caps are not re-checked: both batches fit when formed, and only verdict flips change
+    /// their size estimate.
+    pub(super) fn refreeze_after_absorb(&mut self) {
+        let Some(st) = self.serving_mut() else {
+            return;
+        };
+        let inflight = st.inflight.take();
+        let building = std::mem::take(&mut st.building);
+        for b in inflight.map(|f| f.ops).unwrap_or_default() {
+            self.readmit(b.op);
+        }
+        if self.serving().is_some_and(|st| !st.building.is_empty()) {
+            self.freeze();
+        }
+        for b in building.ops {
+            self.readmit(b.op);
+        }
+        if let Some(st) = self.serving_mut() {
+            if !st.building.is_empty() {
+                st.building.due = building.due;
+            }
+        }
+    }
+
+    /// Re-decides a pending op (its tags stay in `waiters`) and appends it to the building
+    /// batch, or acks it with the outcome the log already holds for its `op_id`.
+    fn readmit(&mut self, op: Op) {
+        if let Some(outcome) = self.index.outcomes().get(&op.op_id).cloned() {
+            let tags = self
+                .serving_mut()
+                .and_then(|st| st.waiters.remove(&op.op_id))
+                .unwrap_or_default();
+            for tag in tags {
+                self.ack(tag, outcome.clone());
+            }
+            return;
+        }
+        let verdict = self.evaluate(&op);
+        let size = entry_size(&op, &verdict, self.config.inline_threshold);
+        self.push_building(op, verdict, size);
     }
 }

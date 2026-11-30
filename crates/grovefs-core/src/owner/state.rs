@@ -61,7 +61,9 @@ pub(crate) struct Timer {
 }
 
 /// Retry delay: starts at `backoff_initial_us`, doubles up to `backoff_max_us`, and resets on
-/// progress (a phase change or a replayed probe slot), never merely on a successful response.
+/// progress (a phase change, a replayed probe slot, a committed batch or an absorbed
+/// predecessor segment), never merely on a successful response. One value is shared: at most
+/// one segment put is being resolved at a time, and blob retries precede it.
 pub(crate) struct Backoff {
     next_us: Option<u64>,
 }
@@ -130,10 +132,9 @@ pub(crate) struct FenceState {
 /// also the set of pending `op_id`s: a duplicate attaches its tag there and never enters a
 /// batch. An op leaves `waiters` exactly when it is acked.
 pub(crate) struct ServingState {
-    /// Lets the slot rule (Task 9) tell a zombie that won a slot before our fence (absorb)
-    /// from one after it (impossible).
-    #[allow(dead_code)]
-    pub(crate) fence_slot: SegNo,
+    /// Our landed fence's slot. The slot rule absorbs a lower epoch found before it and closes
+    /// `Corrupt` on one after it. `None` only in tests (`Owner::new_serving_unfenced`).
+    pub(crate) fence_slot: Option<SegNo>,
     pub(crate) building: Batch,
     pub(crate) inflight: Option<InFlight>,
     /// Pending op_id -> the client tags to ack once its outcome is durable (the original's
@@ -142,7 +143,7 @@ pub(crate) struct ServingState {
 }
 
 impl ServingState {
-    pub(crate) fn new(fence_slot: SegNo) -> Self {
+    pub(crate) fn new(fence_slot: Option<SegNo>) -> Self {
         ServingState {
             fence_slot,
             building: Batch::default(),

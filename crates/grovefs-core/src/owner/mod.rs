@@ -5,16 +5,18 @@
 //! backoff (via `Output::WakeAt`) and ambiguity resolution all happen here.
 //!
 //! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic,
-//! `commit` serving (S5-S8: group commit, blobs, acks, exactly-once).
+//! `commit` serving (S5-S8: group commit, blobs, acks, exactly-once), and `resolve` the slot
+//! rule shared by every segment put and the op deadlines (S9-S10).
 mod commit;
 mod recovery;
+mod resolve;
 mod state;
 
 use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
 use state::{Backoff, Phase, Purpose, Timer};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -65,6 +67,11 @@ pub struct Owner {
     /// Submissions not yet admitted, in arrival order: those that arrived during recovery,
     /// and, while serving, those that did not fit the building batch while one is in flight.
     queued_submits: VecDeque<(Op, ClientTag)>,
+    /// Submissions not yet acked. A tag leaves on its first ack, so a submission acked
+    /// `Unknown` at its deadline is never acked again. Tags are assumed unique per submission.
+    open: BTreeSet<ClientTag>,
+    /// `(received + op_deadline_us, tag)` in arrival order, hence in deadline order.
+    deadlines: VecDeque<(Instant, ClientTag)>,
 }
 
 impl Owner {
@@ -100,13 +107,39 @@ impl Owner {
         epoch: Epoch,
         now: Instant,
     ) -> Owner {
-        let fence_slot = index.last_segment();
+        let fence_slot = Some(index.last_segment());
         let mut owner = Owner::blank(
             config,
             ns,
             instance,
             index,
             Phase::Serving(Box::new(state::ServingState::new(fence_slot))),
+            now,
+        );
+        owner.epoch = epoch;
+        owner
+    }
+
+    /// Like `new_serving`, but with no fence of ours on record, so a lower epoch found at a
+    /// batch's slot counts as a predecessor that won it before our fence (absorb, revalidate,
+    /// retry at the next slot). A real owner serves only once its fence has landed, and no
+    /// predecessor can write past that fence, so this is the only way to exercise batch
+    /// revalidation on absorb.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_serving_unfenced(
+        config: OwnerConfig,
+        ns: Namespace,
+        instance: InstanceId,
+        index: Index,
+        epoch: Epoch,
+        now: Instant,
+    ) -> Owner {
+        let mut owner = Owner::blank(
+            config,
+            ns,
+            instance,
+            index,
+            Phase::Serving(Box::new(state::ServingState::new(None))),
             now,
         );
         owner.epoch = epoch;
@@ -137,6 +170,8 @@ impl Owner {
             armed: None,
             backoff: Backoff::new(),
             queued_submits: VecDeque::new(),
+            open: BTreeSet::new(),
+            deadlines: VecDeque::new(),
         }
     }
 
@@ -150,7 +185,8 @@ impl Owner {
     }
 
     /// The durable outcome of `op_id`: `Committed` or `Conflict` once the segment recording it
-    /// is durable (or was found in the log). `None` for an op that is unknown or still pending.
+    /// is durable (or was found in the log). `None` for an op that is unknown or still pending,
+    /// including one already acked `Unknown` at its deadline that is still being resolved.
     pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
         self.index.outcomes().get(op_id).cloned()
     }
@@ -193,6 +229,7 @@ impl Owner {
             .iter()
             .map(|t| t.due)
             .chain(self.window_wake())
+            .chain(self.deadline_wake())
             .min()
         else {
             return;
@@ -211,18 +248,18 @@ impl Owner {
         self.phase = phase;
     }
 
-    /// Terminal. Every waiting submission is acked `NotCommitted` before `Closed` is emitted.
+    /// Terminal. Every waiting submission is acked before `Closed` is emitted: `Unknown` for an
+    /// op whose segment put was issued (it may have landed), `NotCommitted` for the rest. A
+    /// caller that knows better (fencing) acks first; an acked tag is never acked again.
     fn close(&mut self, reason: CloseReason) {
         if matches!(self.phase, Phase::Closed) {
             return;
         }
-        self.ack_pending_on_close();
+        self.ack_batches(Outcome::Unknown);
         for (_, tag) in std::mem::take(&mut self.queued_submits) {
-            self.outbox.push_back(Output::Ack {
-                tag,
-                outcome: Outcome::NotCommitted,
-            });
+            self.ack(tag, Outcome::NotCommitted);
         }
+        self.deadlines.clear();
         self.enter(Phase::Closed);
         self.outbox.push_back(Output::Closed { reason });
     }
@@ -254,13 +291,20 @@ impl Owner {
 
     fn on_submit(&mut self, op: Op, tag: ClientTag) {
         match self.phase {
+            // Never opened: acked at once.
             Phase::Closed => self.outbox.push_back(Output::Ack {
                 tag,
                 outcome: Outcome::NotCommitted,
             }),
-            Phase::Serving(_) => self.on_serving_submit(op, tag),
+            Phase::Serving(_) => {
+                self.open_submission(tag);
+                self.on_serving_submit(op, tag);
+            }
             // Recovering: held until serving starts.
-            _ => self.queued_submits.push_back((op, tag)),
+            _ => {
+                self.open_submission(tag);
+                self.queued_submits.push_back((op, tag));
+            }
         }
     }
 
@@ -269,10 +313,18 @@ impl Owner {
         let Some((purpose, request)) = self.pending.remove(&req) else {
             return;
         };
-        if matches!(self.phase, Phase::Serving(_)) {
-            self.on_serving_response(purpose, request, resp);
-        } else {
-            self.on_recovery_response(purpose, request, resp);
+        match (purpose, resp) {
+            // The slot rule: one path for the fence and for a batch.
+            (Purpose::PutSegment(s), StorageResponse::Put(r)) => self.on_segment_put(s, r),
+            (Purpose::GetSlot(s), StorageResponse::Get(r)) => {
+                if let Some(got) = self.take_read(purpose, request, r) {
+                    self.on_slot_read(s, got);
+                }
+            }
+            (purpose, resp) if matches!(self.phase, Phase::Serving(_)) => {
+                self.on_serving_response(purpose, request, resp)
+            }
+            (purpose, resp) => self.on_recovery_response(purpose, request, resp),
         }
     }
 }
@@ -296,6 +348,7 @@ impl StateMachine for Owner {
         if !matches!(self.phase, Phase::Closed) {
             self.fire_timers();
             self.serving_pump();
+            self.fire_deadlines();
             self.arm();
         }
     }

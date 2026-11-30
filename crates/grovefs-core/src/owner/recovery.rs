@@ -21,14 +21,6 @@ fn epoch_record(instance: InstanceId) -> Bytes {
     Bytes::from(b)
 }
 
-/// What a slot holds, once its bytes decode and belong to this namespace and slot.
-enum SlotContent {
-    /// Written with our writer token.
-    Ours,
-    /// A lower epoch's segment: history to replay.
-    Predecessor(Segment, [u8; 32]),
-}
-
 impl Owner {
     pub(super) fn start_recovery(&mut self) {
         self.list_epochs();
@@ -94,12 +86,7 @@ impl Owner {
                     self.on_probe(s.0, got);
                 }
             }
-            (Purpose::PutSegment(s), StorageResponse::Put(r)) => self.on_fence_put(s, r),
-            (Purpose::GetSlot(s), StorageResponse::Get(r)) => {
-                if let Some(got) = self.take_read(purpose, request, r) {
-                    self.on_fence_slot(s, got);
-                }
-            }
+            // PutSegment and GetSlot go to the slot rule (resolve.rs) before this dispatch.
             _ => self.close(mismatched()),
         }
     }
@@ -333,7 +320,7 @@ impl Owner {
     }
 
     /// Decodes and checks a segment read from `slot`: CRC, namespace and slot number.
-    fn decode_slot(&self, slot: u64, bytes: &[u8]) -> Result<Segment, CloseReason> {
+    pub(super) fn decode_slot(&self, slot: u64, bytes: &[u8]) -> Result<Segment, CloseReason> {
         let seg =
             decode_segment(bytes).map_err(|e| corrupt(format!("slot {slot}: {}", e.reason)))?;
         if seg.header.namespace != self.ns || seg.header.segment != SegNo(slot) {
@@ -359,8 +346,9 @@ impl Owner {
 
     // ---- S4: write the fence --------------------------------------------------------------
 
-    /// Freezes an empty segment with our epoch at the next slot and puts it.
-    fn start_fence(&mut self) {
+    /// Freezes an empty segment with our epoch at the next slot and puts it. The slot rule
+    /// (resolve.rs) settles any answer but `Created`.
+    pub(super) fn start_fence(&mut self) {
         let slot = self.index.last_segment().0 + 1;
         let writer = WriterToken {
             instance: self.instance,
@@ -390,103 +378,27 @@ impl Owner {
         self.put_fence();
     }
 
-    fn fence(&self) -> Option<&FenceState> {
-        match &self.phase {
-            Phase::WriteFence(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn fence_put_request(&self) -> Option<(Purpose, StorageRequest)> {
-        let f = self.fence()?;
-        Some((
-            Purpose::PutSegment(f.slot),
-            StorageRequest::PutIfAbsent {
-                key: keys::log(&self.ns, f.slot),
-                bytes: f.bytes.clone(),
-            },
-        ))
-    }
-
     fn put_fence(&mut self) {
-        if let Some((purpose, request)) = self.fence_put_request() {
-            self.send(purpose, request);
-        }
-    }
-
-    fn on_fence_put(&mut self, s: SegNo, r: Result<PutOutcome, StorageError>) {
-        match r {
-            Ok(PutOutcome::Created) => self.fence_landed(),
-            // The slot rule: every other result is settled by reading the slot.
-            Ok(PutOutcome::AlreadyExists)
-            | Err(StorageError::Ambiguous)
-            | Err(StorageError::Transient) => self.send(
-                Purpose::GetSlot(s),
-                StorageRequest::Get {
-                    key: keys::log(&self.ns, s),
-                    range: None,
-                },
-            ),
-            Err(StorageError::Permanent(m)) => self.close(CloseReason::StoragePermanent(m)),
-        }
-    }
-
-    fn on_fence_slot(&mut self, s: SegNo, got: Option<Bytes>) {
-        let Some(bytes) = got else {
-            // Nothing landed: re-put the identical bytes after backoff.
-            if let Some((purpose, request)) = self.fence_put_request() {
-                self.send_later(purpose, request);
-            }
+        let Phase::WriteFence(f) = &self.phase else {
             return;
         };
-        match self.classify_slot(s, &bytes) {
-            Ok(SlotContent::Ours) => self.fence_landed(),
-            Ok(SlotContent::Predecessor(seg, hash)) => {
-                // A zombie won this slot before our fence: replay it as history, fence the next.
-                if let Err(e) = self.index.apply_chained(&seg, hash) {
-                    return self.close(corrupt(e.reason));
-                }
-                self.start_fence();
-            }
-            Err(reason) => self.close(reason),
-        }
+        let request = StorageRequest::PutIfAbsent {
+            key: keys::log(&self.ns, f.slot),
+            bytes: f.bytes.clone(),
+        };
+        self.send(Purpose::PutSegment(f.slot), request);
     }
 
-    /// The slot rule's reading of a slot that holds bytes, relative to our frozen fence.
-    fn classify_slot(&self, s: SegNo, bytes: &Bytes) -> Result<SlotContent, CloseReason> {
-        let f = self.fence().ok_or_else(|| corrupt("no frozen segment"))?;
-        let seg = self.decode_slot(s.0, bytes)?;
-        let h = &seg.header;
-        if h.writer == f.segment.header.writer {
-            if *bytes != f.bytes {
-                return Err(corrupt(format!(
-                    "slot {} holds our token, other bytes",
-                    s.0
-                )));
-            }
-            return Ok(SlotContent::Ours);
-        }
-        if h.epoch > self.epoch {
-            return Err(CloseReason::Fenced);
-        }
-        if h.epoch == self.epoch {
-            return Err(corrupt(format!(
-                "slot {} holds our epoch with another writer token",
-                s.0
-            )));
-        }
-        Ok(SlotContent::Predecessor(seg, segment_hash(bytes)))
-    }
-
-    fn fence_landed(&mut self) {
-        let Some(f) = self.fence() else {
+    /// Our fence is durable: apply it and start serving.
+    pub(super) fn fence_landed(&mut self) {
+        let Phase::WriteFence(f) = &self.phase else {
             return;
         };
         let (slot, segment, hash) = (f.slot, f.segment.clone(), f.hash);
         if let Err(e) = self.index.apply_chained(&segment, hash) {
             return self.close(corrupt(e.reason));
         }
-        self.enter(Phase::Serving(Box::new(ServingState::new(slot))));
+        self.enter(Phase::Serving(Box::new(ServingState::new(Some(slot)))));
         self.start_serving();
     }
 }
