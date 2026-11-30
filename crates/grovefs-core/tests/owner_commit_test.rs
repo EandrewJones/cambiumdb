@@ -738,7 +738,11 @@ fn orphan_blob_then_resubmit_commits() {
     assert!(s.objects.contains_key(&blob_key), "orphan blob left behind");
     assert!(!s.objects.contains_key(&log_key(2)));
     assert_eq!(s.acks.len(), 1);
-    assert_ne!(s.acks[0].1, committed(1), "never acked as committed");
+    assert_eq!(
+        s.acks[0].1,
+        Outcome::Unknown,
+        "the segment put was issued, so it may have landed"
+    );
 
     // A new owner recovers past the orphan, and the client resubmits the same op.
     s.closed = None;
@@ -805,4 +809,164 @@ fn invalid_op_is_acked_not_committed_and_not_logged() {
     s.run(&mut owner);
     assert_eq!(segment_puts_issued(&s, 2), 0);
     assert_eq!(owner.outcome(&oid(1)), None);
+}
+
+#[test]
+fn malformed_resubmit_of_known_op_id_gets_original_outcome() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.run(&mut owner);
+
+    // Committed already: the malformed body (no updates) is irrelevant.
+    s.submit(&mut owner, op(1, vec![], vec![]), ClientTag(2));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(2), committed(1))));
+
+    // Pending in the building batch: attached to the original, acked when it commits.
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(3));
+    let huge = Metadata::from([("k".to_string(), "v".repeat(5_000))]);
+    s.submit(
+        &mut owner,
+        op(
+            2,
+            vec![(
+                "b",
+                Update::Put {
+                    content: Bytes::new(),
+                    metadata: huge,
+                },
+            )],
+            vec![],
+        ),
+        ClientTag(4),
+    );
+    s.run(&mut owner);
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (ClientTag(2), committed(1)),
+            (ClientTag(3), committed(2)),
+            (ClientTag(4), committed(2)),
+        ]
+    );
+    assert_eq!(seg_at(&s, 3).entries.len(), 1);
+}
+
+#[test]
+fn close_during_blob_stage_acks_everything_not_committed_in_order() {
+    let (mut s, mut owner) = serving();
+    let big = vec![9u8; cfg().inline_threshold as usize + 1];
+    let blob_key = keys::blob(&ns(), &sha(&big));
+    let bk = blob_key.clone();
+    s.on(move |r| is_put_to(r, &bk), Action::Hold);
+    s.submit(&mut owner, put_op(1, "big", &big), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1, "the batch is in its blob stage");
+
+    // Building batch: two new ops and a duplicate of the in-flight op.
+    s.submit(&mut owner, put_op(2, "a", b"2"), ClientTag(2));
+    s.submit(&mut owner, put_op(1, "big", &big), ClientTag(3));
+    s.submit(&mut owner, put_op(4, "b", b"4"), ClientTag(4));
+    let bk = blob_key.clone();
+    s.on(
+        move |r| is_put_to(r, &bk),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Permanent(
+            "gone".into(),
+        )))),
+    );
+    s.release_held();
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, Some(CloseReason::StoragePermanent("gone".into())));
+    assert_eq!(segment_puts_issued(&s, 2), 0);
+    // In-flight first (original, then its duplicate), then building in arrival order.
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), Outcome::NotCommitted),
+            (ClientTag(3), Outcome::NotCommitted),
+            (ClientTag(2), Outcome::NotCommitted),
+            (ClientTag(4), Outcome::NotCommitted),
+        ]
+    );
+}
+
+#[test]
+fn close_after_segment_put_acks_inflight_unknown_and_building_not_committed() {
+    let (mut s, mut owner) = serving();
+    let k2 = log_key(2);
+    s.on(move |r| is_put_to(r, &k2), Action::Hold);
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1);
+    s.submit(&mut owner, put_op(2, "a", b"2"), ClientTag(2));
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(3));
+    let k2 = log_key(2);
+    s.on(
+        move |r| is_put_to(r, &k2),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Permanent(
+            "gone".into(),
+        )))),
+    );
+    s.release_held();
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, Some(CloseReason::StoragePermanent("gone".into())));
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), Outcome::Unknown),
+            (ClientTag(3), Outcome::Unknown),
+            (ClientTag(2), Outcome::NotCommitted),
+        ]
+    );
+}
+
+#[test]
+fn live_index_matches_recovered_index() {
+    let (mut s, mut owner) = serving();
+    let big = vec![0x5A; cfg().inline_threshold as usize + 7];
+    s.submit(&mut owner, put_op(1, "a", b"inline"), ClientTag(1));
+    s.submit(&mut owner, put_op(2, "big", &big), ClientTag(2));
+    s.run(&mut owner);
+    s.submit(
+        &mut owner,
+        op(3, vec![("a", Update::Delete), ("c", put(b"c"))], vec![]),
+        ClientTag(3),
+    );
+    s.submit(
+        &mut owner,
+        op(4, vec![("d", put(b"d"))], vec![("a", Requirement::Exists)]),
+        ClientTag(4),
+    );
+    s.run(&mut owner);
+    s.submit(&mut owner, put_op(5, "big2", &big), ClientTag(5));
+    s.submit(&mut owner, put_op(6, "c", b"c2"), ClientTag(6));
+    s.run(&mut owner);
+    assert_eq!(s.acks.len(), 6);
+    assert_eq!(owner.index().last_segment(), SegNo(4));
+
+    let fresh = s.start(cfg(), &ns(), InstanceId([0x33; 16]));
+    assert_eq!(s.closed, None);
+    assert_eq!(fresh.phase_name(), "serving");
+
+    // The fresh owner's index is the live one plus its own fence at slot 5.
+    let fence_bytes = s.objects[&log_key(5)].clone();
+    let fence = decode_segment(&fence_bytes).unwrap();
+    assert!(fence.entries.is_empty());
+    assert_eq!(fence.header.prev_hash, owner.index().last_hash());
+    let mut expected = owner.index().clone();
+    expected
+        .apply_chained(&fence, segment_hash(&fence_bytes))
+        .expect("fence extends the live chain");
+    assert_eq!(fresh.index(), &expected);
+    assert_eq!(fresh.index().last_seq(), owner.index().last_seq());
+    assert_eq!(fresh.index().outcomes(), owner.index().outcomes());
+    for p in ["a", "big", "big2", "c", "d"] {
+        assert_eq!(
+            fresh.index().get(&path(p)),
+            owner.index().get(&path(p)),
+            "{p}"
+        );
+    }
 }

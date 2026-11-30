@@ -138,11 +138,8 @@ impl Owner {
     /// Handles `op`: acks it, attaches it to its original, or adds it to the building batch.
     /// Gives it back when the building batch is full and a batch is in flight.
     fn admit(&mut self, op: Op, tag: ClientTag) -> Result<(), (Op, ClientTag)> {
-        if op.validate().is_err() {
-            // Malformed: it can never be logged, so it is definitely not committed.
-            self.ack(tag, Outcome::NotCommitted);
-            return Ok(());
-        }
+        // Exactly-once comes first: an op_id that is logged, or about to be, gets the
+        // original's outcome whatever this resubmission's body looks like.
         if let Some(outcome) = self.index.outcomes().get(&op.op_id) {
             let outcome = outcome.clone();
             self.ack(tag, outcome);
@@ -154,6 +151,11 @@ impl Owner {
         if let Some(tags) = st.waiters.get_mut(&op.op_id) {
             // Pending in the building or in-flight batch: acked with the original.
             tags.push(tag);
+            return Ok(());
+        }
+        if op.validate().is_err() {
+            // Malformed and unknown: it can never be logged, so it is definitely not committed.
+            self.ack(tag, Outcome::NotCommitted);
             return Ok(());
         }
         let verdict = self.evaluate(&op);
@@ -203,6 +205,9 @@ impl Owner {
     }
 
     /// Whether adding an entry of `size` would take a non-empty building batch past a cap.
+    ///
+    /// The byte cap is approximate: `entry_size` estimates each entry and excludes the segment
+    /// header and framing, and blob content counts by reference (40 bytes), not by size.
     fn would_overflow(&self, size: u64) -> bool {
         let Some(st) = self.serving() else {
             return false;
@@ -457,6 +462,12 @@ impl Owner {
             .and_then(|f| f.put.as_ref())
             .map(|p| (p.filled.clone(), p.hash))
         else {
+            // Only our in-flight slot's put is ever issued, and only after it was encoded.
+            debug_assert!(
+                false,
+                "Created for slot {} with no matching frozen put",
+                slot.0
+            );
             return;
         };
         if let Err(e) = self.index.apply_chained(&filled, hash) {
