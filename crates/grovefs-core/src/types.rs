@@ -1,0 +1,289 @@
+//! Shared data model. See spec sections 5.3 and 5.4.
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+pub const MAX_METADATA_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid name: {0}")]
+pub struct NameError(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("corrupt data: {reason}")]
+pub struct CorruptError {
+    pub reason: String,
+}
+
+macro_rules! id_newtype {
+    ($($(#[$m:meta])* $name:ident($inner:ty);)*) => {$(
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub struct $name(pub $inner);
+    )*};
+}
+
+id_newtype! {
+    /// Microseconds, monotonic, supplied by the caller.
+    Instant(u64);
+    /// 0 means never written.
+    Seq(u64);
+    SegNo(u64);
+    Epoch(u64);
+    OpId([u8; 16]);
+    InstanceId([u8; 16]);
+    ReqId(u64);
+    ClientTag(u64);
+}
+
+/// `[a-z0-9._-]`, 1..=128 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Namespace(String);
+
+impl TryFrom<String> for Namespace {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Namespace::new(&s)
+    }
+}
+
+impl Namespace {
+    pub fn new(s: &str) -> Result<Self, NameError> {
+        if s.is_empty() || s.len() > 128 {
+            return Err(NameError("namespace must be 1..=128 bytes".into()));
+        }
+        if s == "." || s.contains("..") {
+            return Err(NameError(
+                "namespace may not be \".\" or contain \"..\"".into(),
+            ));
+        }
+        if !s
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return Err(NameError("namespace allows only [a-z0-9._-]".into()));
+        }
+        Ok(Namespace(s.to_string()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 1..=1024 bytes, no "..", no leading '/'.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Path(String);
+
+impl TryFrom<String> for Path {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Path::new(&s)
+    }
+}
+
+impl Path {
+    pub fn new(s: &str) -> Result<Self, NameError> {
+        if s.is_empty() || s.len() > 1024 {
+            return Err(NameError("path must be 1..=1024 bytes".into()));
+        }
+        if s.contains("..") {
+            return Err(NameError("path contains \"..\"".into()));
+        }
+        if s.starts_with('/') {
+            return Err(NameError("path starts with '/'".into()));
+        }
+        Ok(Path(s.to_string()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// At most 4 KiB encoded, checked by `Op::validate`.
+pub type Metadata = BTreeMap<String, String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Requirement {
+    VersionIs(Seq),
+    Absent,
+    Exists,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Update {
+    Put { content: Bytes, metadata: Metadata },
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Op {
+    pub op_id: OpId,
+    pub origin: String,
+    pub requirements: BTreeMap<Path, Requirement>,
+    pub updates: BTreeMap<Path, Update>,
+    pub reads: BTreeMap<Path, Seq>,
+}
+
+impl Op {
+    /// Non-empty updates; each Put's metadata (keys plus values) at most 4 KiB.
+    pub fn validate(&self) -> Result<(), NameError> {
+        if self.updates.is_empty() {
+            return Err(NameError("op has no updates".into()));
+        }
+        for u in self.updates.values() {
+            if let Update::Put { metadata, .. } = u {
+                let n: usize = metadata.iter().map(|(k, v)| k.len() + v.len()).sum();
+                if n > MAX_METADATA_BYTES {
+                    return Err(NameError("metadata exceeds 4 KiB".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedRequirement {
+    pub path: Path,
+    pub required: Requirement,
+    pub actual: Seq,
+    pub actual_live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictRecord {
+    pub failed: Vec<FailedRequirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Committed {
+        seq: Seq,
+    },
+    /// A requirement failed. Like `Committed`, this is the op id's stored outcome: resubmitting
+    /// the same id returns this `Conflict` again, so a retry after updating the requirements
+    /// needs a fresh op id (`OpBuilder::with_new_id` in the engine).
+    Conflict {
+        record: ConflictRecord,
+    },
+    NotCommitted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Location {
+    Inline { segment: SegNo, range: Range<u32> },
+    Blob { hash: [u8; 32] },
+    Tombstone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub version: Seq,
+    pub location: Location,
+    pub metadata: Metadata,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WriterToken {
+    pub instance: InstanceId,
+    pub batch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Content {
+    Inline { bytes: Bytes, range: Range<u32> },
+    Blob { hash: [u8; 32], size: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoggedUpdate {
+    Put {
+        content: Content,
+        metadata: Metadata,
+    },
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogStatus {
+    Committed { seq: Seq },
+    Rejected { record: ConflictRecord },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub op_id: OpId,
+    pub origin: String,
+    pub status: LogStatus,
+    pub updates: BTreeMap<Path, LoggedUpdate>,
+    pub reads: BTreeMap<Path, Seq>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentHeader {
+    pub namespace: Namespace,
+    pub segment: SegNo,
+    pub epoch: Epoch,
+    pub writer: WriterToken,
+    pub first_seq: Seq,
+    pub last_seq: Seq,
+    pub prev_hash: [u8; 32],
+}
+
+/// A fence segment has no entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Segment {
+    pub header: SegmentHeader,
+    pub entries: Vec<LogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub namespace: Namespace,
+    pub segment: SegNo,
+    pub last_seq: Seq,
+    pub last_hash: [u8; 32],
+    pub epoch: Epoch,
+    pub entries: BTreeMap<Path, Entry>,
+    pub outcomes: BTreeMap<OpId, Outcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerConfig {
+    pub window_us: u64,
+    pub max_batch_bytes: u64,
+    pub max_batch_ops: u32,
+    pub inline_threshold: u32,
+    /// A submission still unresolved this long after arrival is acked `Unknown`. `u64::MAX`
+    /// means no deadline.
+    pub op_deadline_us: u64,
+    pub checkpoint_every_segments: u64,
+    pub checkpoint_every_bytes: u64,
+    pub probe_window: u32,
+    pub probe_bytes: u64,
+    pub backoff_initial_us: u64,
+    pub backoff_max_us: u64,
+}
+
+impl Default for OwnerConfig {
+    fn default() -> Self {
+        OwnerConfig {
+            window_us: 10_000,
+            max_batch_bytes: 8 << 20,
+            max_batch_ops: 10_000,
+            inline_threshold: 16 << 10,
+            op_deadline_us: 30_000_000,
+            checkpoint_every_segments: 1_000,
+            checkpoint_every_bytes: 256 << 20,
+            probe_window: 32,
+            probe_bytes: 64 << 20,
+            backoff_initial_us: 10_000,
+            backoff_max_us: 1_000_000,
+        }
+    }
+}

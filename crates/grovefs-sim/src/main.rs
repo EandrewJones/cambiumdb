@@ -1,0 +1,245 @@
+//! `grovefs-sim run --seeds A..B [--profile P] [--zombie] [--jobs N]` (`--jobs` defaults to 4)
+//! `grovefs-sim replay --seed S [--trace] [--profile P] [--zombie]`
+//!
+//! `run` checks every seed in `A..B` (end exclusive) against the invariants, in parallel, and
+//! exits 1 if any fails. `replay` re-runs one seed deterministically, optionally printing its
+//! storage trace and acks. Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`.
+use grovefs_core::storage::{StorageRequest, StorageResponse};
+use grovefs_core::types::Outcome;
+use grovefs_sim::invariants::InvariantViolation;
+use grovefs_sim::real::{run_seed, sim_config, simulate};
+use grovefs_sim::{LatencyProfile, SimReport};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const USAGE: &str = "usage:
+  grovefs-sim run --seeds A..B [--profile s3-standard|s3-express|seaweedfs-local] [--zombie] [--jobs N]
+      --jobs N   worker threads (default 4, fixed; the sweep never sizes itself to the machine)
+  grovefs-sim replay --seed S [--trace] [--profile P] [--zombie]";
+
+/// Worker threads for `run`. A fixed constant, so a sweep never takes over the whole machine.
+const DEFAULT_JOBS: usize = 4;
+
+struct Args {
+    cmd: String,
+    seeds: Option<(u64, u64)>,
+    seed: Option<u64>,
+    profile: LatencyProfile,
+    zombie: bool,
+    trace: bool,
+    jobs: usize,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next().ok_or("missing command")?;
+    let mut a = Args {
+        cmd,
+        seeds: None,
+        seed: None,
+        profile: LatencyProfile::s3_standard(),
+        zombie: false,
+        trace: false,
+        jobs: DEFAULT_JOBS,
+    };
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--seeds" => {
+                let v = value()?;
+                let (lo, hi) = v.split_once("..").ok_or("--seeds takes A..B")?;
+                let n = |s: &str| s.parse::<u64>().map_err(|e| format!("--seeds: {e}"));
+                a.seeds = Some((n(lo)?, n(hi)?));
+            }
+            "--seed" => a.seed = Some(value()?.parse().map_err(|e| format!("--seed: {e}"))?),
+            "--profile" => {
+                a.profile = match value()?.as_str() {
+                    "s3-standard" => LatencyProfile::s3_standard(),
+                    "s3-express" => LatencyProfile::s3_express(),
+                    "seaweedfs-local" => LatencyProfile::seaweedfs_local(),
+                    p => return Err(format!("unknown profile {p}")),
+                }
+            }
+            "--jobs" => a.jobs = value()?.parse().map_err(|e| format!("--jobs: {e}"))?,
+            "--zombie" => a.zombie = true,
+            "--trace" => a.trace = true,
+            f => return Err(format!("unknown flag {f}")),
+        }
+    }
+    Ok(a)
+}
+
+fn main() -> ExitCode {
+    let args = match parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match (args.cmd.as_str(), args.seeds, args.seed) {
+        ("run", Some(range), _) => run(range, &args),
+        ("replay", _, Some(seed)) => replay(seed, &args),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    passed: u64,
+    steps: u64,
+    crashes: u64,
+    pauses: u64,
+    resubmits: u64,
+    committed: u64,
+    conflicts: u64,
+    unknown: u64,
+    not_committed: u64,
+    fenced: u64,
+    failures: Vec<(u64, InvariantViolation)>,
+}
+
+impl Totals {
+    fn add(&mut self, r: &SimReport) {
+        self.passed += 1;
+        self.steps += r.steps;
+        self.crashes += u64::from(r.crashes);
+        self.pauses += u64::from(r.pauses);
+        self.resubmits += u64::from(r.resubmits);
+        self.fenced += r.closed.len() as u64;
+        for (_, o, _) in &r.acks {
+            match o {
+                Outcome::Committed { .. } => self.committed += 1,
+                Outcome::Conflict { .. } => self.conflicts += 1,
+                Outcome::Unknown => self.unknown += 1,
+                Outcome::NotCommitted => self.not_committed += 1,
+            }
+        }
+    }
+}
+
+fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
+    let started = Instant::now();
+    let next = AtomicU64::new(lo);
+    let totals = Mutex::new(Totals::default());
+    std::thread::scope(|s| {
+        for _ in 0..args.jobs.max(1) {
+            s.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= hi {
+                    break;
+                }
+                let result = run_seed(seed, args.profile, args.zombie);
+                let mut t = totals.lock().expect("no panics while holding the lock");
+                match result {
+                    Ok(r) => t.add(&r),
+                    Err(v) => t.failures.push((seed, v)),
+                }
+            });
+        }
+    });
+    let mut t = totals
+        .into_inner()
+        .expect("no panics while holding the lock");
+    t.failures.sort_by_key(|(seed, _)| *seed);
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "seeds {lo}..{hi}{}: {} passed, {} failed in {secs:.1}s wall ({} jobs)",
+        if args.zombie { " (zombie)" } else { "" },
+        t.passed,
+        t.failures.len(),
+        args.jobs
+    );
+    println!(
+        "  steps {}, crashes {}, pauses {}, resubmits {}, closes {}; acks: committed {}, \
+         conflict {}, unknown {}, not-committed {}",
+        t.steps,
+        t.crashes,
+        t.pauses,
+        t.resubmits,
+        t.fenced,
+        t.committed,
+        t.conflicts,
+        t.unknown,
+        t.not_committed
+    );
+    for (seed, v) in &t.failures {
+        println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
+    }
+    if t.failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn replay(seed: u64, args: &Args) -> ExitCode {
+    let run = simulate(sim_config(seed, args.profile, args.zombie));
+    if args.trace {
+        for (i, e) in run.sim.trace().iter().enumerate() {
+            println!(
+                "{i:>6} {:>10}..{:>10}us {} -> {}",
+                e.start.0,
+                e.end.0,
+                describe_request(&e.req),
+                describe_response(&e.resp)
+            );
+        }
+        for ((tag, outcome, at), owner) in run.report.acks.iter().zip(run.sim.ack_owners()) {
+            println!(
+                "ack {:>10}us owner {owner} tag {}: {outcome:?}",
+                at.0, tag.0
+            );
+        }
+    }
+    let r = &run.report;
+    println!(
+        "seed {seed}{}: steps {}, trace {}, acks {}, crashes {}, pauses {}, resubmits {}, \
+         lost {}, owners {}, closed {:?}",
+        if args.zombie { " (zombie)" } else { "" },
+        r.steps,
+        r.trace_len,
+        r.acks.len(),
+        r.crashes,
+        r.pauses,
+        r.resubmits,
+        r.lost.len(),
+        run.sim.owner_count(),
+        r.closed
+    );
+    match run.check() {
+        Ok(()) => {
+            println!("all invariants hold");
+            ExitCode::SUCCESS
+        }
+        Err(v) => {
+            println!("invariant {} violated: {}", v.id, v.detail);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn describe_request(r: &StorageRequest) -> String {
+    match r {
+        StorageRequest::PutIfAbsent { key, bytes } => {
+            format!("PUT {} ({} bytes)", key.as_str(), bytes.len())
+        }
+        StorageRequest::Get { key, range } => format!("GET {} {range:?}", key.as_str()),
+        StorageRequest::List { prefix } => format!("LIST {}", prefix.as_str()),
+    }
+}
+
+fn describe_response(r: &StorageResponse) -> String {
+    match r {
+        StorageResponse::Put(r) => format!("{r:?}"),
+        StorageResponse::Get(Ok(Some(b))) => format!("Ok({} bytes)", b.len()),
+        StorageResponse::Get(r) => format!("{r:?}"),
+        StorageResponse::List(Ok(keys)) => format!("Ok({} keys)", keys.len()),
+        StorageResponse::List(r) => format!("{r:?}"),
+    }
+}

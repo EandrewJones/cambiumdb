@@ -122,6 +122,24 @@ make watch             # run with hot reload (bacon)
 
 Load tests (k6) live in [`tests/load`](tests/load).
 
+## Log engine (in development)
+
+`crates/` holds a log-structured engine on object storage: one owner per namespace, multi-path operations with preconditions, durable conflict records, and a hash-chained log you can replay to any sequence number. It is a library plus a deterministic simulator. It is **not** integrated into the service, which still runs the cache-over-S3 design described above.
+
+| Crate | Purpose |
+|---|---|
+| [`grovefs-core`](crates/grovefs-core) | Sans-IO core: data model, encoding, index, owner state machine |
+| [`grovefs-storage`](crates/grovefs-storage) | `Storage` trait; memory, local filesystem and S3 backends; conformance suite |
+| [`grovefs-engine`](crates/grovefs-engine) | Tokio driver and Rust API; demo binary |
+| [`grovefs-sim`](crates/grovefs-sim) | Seeded simulator with fault injection and invariant checks |
+
+Design: [`docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md`](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md).
+
+```bash
+cargo run -p grovefs-engine --bin grovefs-demo -- walkthrough --backend memory
+cargo run --profile sweep -p grovefs-sim -- run --seeds 0..1000
+```
+
 ## Roadmap
 
 The current service is a solid cache over S3, but on its own it is not a new contribution. The direction under evaluation is **correct multi-writer access to path-addressed state**:

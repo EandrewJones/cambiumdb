@@ -1,0 +1,24 @@
+[package]
+name = "grovefs-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+bytes = { version = "1", features = ["serde"] }
+crc32c = "0.6.9"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+thiserror = "2"
+
+[features]
+# Exposes test-only constructors (`Owner::new_serving`) to integration tests and other crates.
+test-support = []
+# Deliberate, runtime-selected bugs (`mutation::set`) for the simulator's non-vacuity tests.
+mutation-testing = []
+
+[dev-dependencies]
+# Self dependency: turns on `test-support` for this crate's own integration tests (`tests/`).
+grovefs-core = { path = ".", features = ["test-support"] }

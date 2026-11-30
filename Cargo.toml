@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/grovefs-core", "crates/grovefs-storage", "crates/grovefs-engine", "crates/grovefs-sim"]
+resolver = "2"
+
 [package]
 name = "grovefs"
 version = "0.1.0"
@@ -108,3 +112,12 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Simulator sweeps: release speed, but with debug assertions (the core's `debug_assert!`s
+# guard tag reuse, the probe budget and one-batch-in-flight). Run with `--profile sweep`.
+[profile.sweep]
+inherits = "release"
+debug-assertions = true
+lto = "off"
+codegen-units = 16
+strip = false

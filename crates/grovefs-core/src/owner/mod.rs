@@ -1,0 +1,350 @@
+//! The owner: a sans-IO state machine that recovers a namespace and then serves it.
+//!
+//! The owner never performs I/O or reads a clock. It emits `Output::Storage` requests, each
+//! tagged with a fresh `ReqId`, and the driver feeds every response back exactly once. Retries,
+//! backoff (via `Output::WakeAt`) and ambiguity resolution all happen here.
+//!
+//! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic,
+//! `commit` serving (S5-S8: group commit, blobs, acks, exactly-once), and `resolve` the slot
+//! rule shared by every segment put and the op deadlines (S9-S10), and `checkpoint` the
+//! checkpointer side machine (S11).
+mod checkpoint;
+mod commit;
+mod recovery;
+mod resolve;
+mod state;
+
+use crate::index::Index;
+use crate::storage::{StorageError, StorageRequest, StorageResponse};
+use crate::types::*;
+use checkpoint::Checkpointer;
+use state::{Backoff, Phase, Purpose, Timer};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// `tag` must be unique per submission: the owner acks each tag once, and reusing a tag
+    /// that is still open (unacked) is a caller bug (a `debug_assert!` in debug builds).
+    Submit {
+        op: Op,
+        tag: ClientTag,
+    },
+    Tick,
+    Storage {
+        req: ReqId,
+        resp: StorageResponse,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    Fenced,
+    Corrupt(String),
+    StoragePermanent(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    Storage { req: ReqId, request: StorageRequest },
+    Ack { tag: ClientTag, outcome: Outcome },
+    Closed { reason: CloseReason },
+    WakeAt(Instant),
+}
+
+pub trait StateMachine {
+    fn handle(&mut self, input: Input, now: Instant);
+    fn poll(&mut self) -> Option<Output>;
+}
+
+pub struct Owner {
+    config: OwnerConfig,
+    ns: Namespace,
+    instance: InstanceId,
+    /// Our claimed epoch; `Epoch(0)` until the claim succeeds.
+    epoch: Epoch,
+    index: Index,
+    phase: Phase,
+    now: Instant,
+    /// The `batch` half of the next writer token we freeze.
+    batch_counter: u64,
+    outbox: VecDeque<Output>,
+    next_req: u64,
+    /// Outstanding requests of the current phase, with the request itself for retries.
+    pending: BTreeMap<ReqId, (Purpose, StorageRequest)>,
+    timers: Vec<Timer>,
+    /// The last `WakeAt` emitted and not yet delivered as a `Tick`.
+    armed: Option<Instant>,
+    backoff: Backoff,
+    /// Submissions not yet admitted, in arrival order: those that arrived during recovery,
+    /// and, while serving, those that did not fit the building batch while one is in flight.
+    queued_submits: VecDeque<(Op, ClientTag)>,
+    /// Submissions not yet acked. A tag leaves on its first ack, so a submission acked
+    /// `Unknown` at its deadline is never acked again. Tags are assumed unique per submission.
+    open: BTreeSet<ClientTag>,
+    /// `(received + op_deadline_us, tag)` in arrival order, hence in deadline order.
+    deadlines: VecDeque<(Instant, ClientTag)>,
+    checkpointer: Checkpointer,
+}
+
+impl Owner {
+    /// Creates an owner and starts recovery; the returned outputs are its first requests.
+    pub fn new(
+        config: OwnerConfig,
+        namespace: Namespace,
+        instance: InstanceId,
+        now: Instant,
+    ) -> (Owner, Vec<Output>) {
+        let mut owner = Owner::blank(
+            config,
+            namespace,
+            instance,
+            Index::empty(),
+            Phase::ClaimEpoch,
+            now,
+        );
+        owner.start_recovery();
+        owner.arm();
+        let initial = owner.outbox.drain(..).collect();
+        (owner, initial)
+    }
+
+    /// An owner that is already serving `index` under `epoch`, as if its fence were the
+    /// index's last segment. For tests of the serving phase.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_serving(
+        config: OwnerConfig,
+        ns: Namespace,
+        instance: InstanceId,
+        index: Index,
+        epoch: Epoch,
+        now: Instant,
+    ) -> Owner {
+        let mut owner = Owner::blank(
+            config,
+            ns,
+            instance,
+            index,
+            Phase::Serving(Box::new(state::ServingState::new())),
+            now,
+        );
+        owner.epoch = epoch;
+        owner
+    }
+
+    fn blank(
+        config: OwnerConfig,
+        ns: Namespace,
+        instance: InstanceId,
+        index: Index,
+        phase: Phase,
+        now: Instant,
+    ) -> Owner {
+        Owner {
+            config,
+            ns,
+            instance,
+            epoch: Epoch(0),
+            index,
+            phase,
+            now,
+            batch_counter: 0,
+            outbox: VecDeque::new(),
+            next_req: 0,
+            pending: BTreeMap::new(),
+            timers: Vec::new(),
+            armed: None,
+            backoff: Backoff::new(),
+            queued_submits: VecDeque::new(),
+            open: BTreeSet::new(),
+            deadlines: VecDeque::new(),
+            checkpointer: Checkpointer::default(),
+        }
+    }
+
+    /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `serving` or `closed`.
+    pub fn phase_name(&self) -> &'static str {
+        self.phase.name()
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// The durable outcome of `op_id`: `Committed` or `Conflict` once the segment recording it
+    /// is durable (or was found in the log). `None` for an op that is unknown or still pending,
+    /// including one already acked `Unknown` at its deadline that is still being resolved. After
+    /// the owner closes, `None` may persist for an op whose put was issued: the client must
+    /// resubmit to a new owner, where exactly-once dedups it.
+    pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
+        self.index.outcomes().get(op_id).cloned()
+    }
+
+    // ---- plumbing shared by every phase -------------------------------------------------
+
+    fn send(&mut self, purpose: Purpose, request: StorageRequest) {
+        let req = ReqId(self.next_req);
+        self.next_req += 1;
+        self.pending.insert(req, (purpose, request.clone()));
+        self.outbox.push_back(Output::Storage { req, request });
+    }
+
+    /// Re-issues `request` after the current backoff delay.
+    fn send_later(&mut self, purpose: Purpose, request: StorageRequest) {
+        let delay = self.backoff.next(&self.config);
+        self.timers.push(Timer {
+            due: Instant(self.now.0.saturating_add(delay)),
+            purpose,
+            request,
+        });
+    }
+
+    fn fire_timers(&mut self) {
+        let now = self.now;
+        let (due, later): (Vec<Timer>, Vec<Timer>) = std::mem::take(&mut self.timers)
+            .into_iter()
+            .partition(|t| t.due <= now);
+        self.timers = later;
+        for t in due {
+            self.send(t.purpose, t.request);
+        }
+    }
+
+    /// Emits `WakeAt` for the earliest timer when it differs from the one already armed. The
+    /// driver keeps only the latest `WakeAt`, so the earliest is always the one re-emitted.
+    fn arm(&mut self) {
+        let Some(earliest) = self
+            .timers
+            .iter()
+            .map(|t| t.due)
+            .chain(self.window_wake())
+            .chain(self.deadline_wake())
+            .min()
+        else {
+            return;
+        };
+        if self.armed != Some(earliest) {
+            self.armed = Some(earliest);
+            self.outbox.push_back(Output::WakeAt(earliest));
+        }
+    }
+
+    /// Switches phase, abandoning the previous phase's outstanding requests and timers.
+    fn enter(&mut self, phase: Phase) {
+        self.pending.clear();
+        self.timers.clear();
+        self.backoff.reset();
+        self.phase = phase;
+    }
+
+    /// Terminal. Every waiting submission is acked before `Closed` is emitted: `Unknown` for an
+    /// op whose segment put was issued (it may have landed), `NotCommitted` for the rest. A
+    /// caller that knows better (fencing) acks first; an acked tag is never acked again.
+    fn close(&mut self, reason: CloseReason) {
+        if matches!(self.phase, Phase::Closed) {
+            return;
+        }
+        self.ack_batches(Outcome::Unknown);
+        for (_, tag) in std::mem::take(&mut self.queued_submits) {
+            self.ack(tag, Outcome::NotCommitted);
+        }
+        self.deadlines.clear();
+        self.enter(Phase::Closed);
+        self.outbox.push_back(Output::Closed { reason });
+    }
+
+    /// Shared error policy for a List or Get: `Transient` and `Ambiguous` retry the same
+    /// request after backoff, `Permanent` closes. `None` means the caller should stop.
+    ///
+    /// A successful read does not reset the backoff: in a retry loop (put, read the slot,
+    /// re-put) the read succeeds every time, and the delay must still grow. The backoff resets
+    /// only on progress: a phase change or a replayed probe slot.
+    fn take_read<T>(
+        &mut self,
+        purpose: Purpose,
+        request: StorageRequest,
+        result: Result<T, StorageError>,
+    ) -> Option<T> {
+        match result {
+            Ok(v) => Some(v),
+            Err(StorageError::Transient | StorageError::Ambiguous) => {
+                self.send_later(purpose, request);
+                None
+            }
+            Err(StorageError::Permanent(m)) => {
+                self.close(CloseReason::StoragePermanent(m));
+                None
+            }
+        }
+    }
+
+    fn on_submit(&mut self, op: Op, tag: ClientTag) {
+        match self.phase {
+            // Never opened: acked at once.
+            Phase::Closed => self.outbox.push_back(Output::Ack {
+                tag,
+                outcome: Outcome::NotCommitted,
+            }),
+            Phase::Serving(_) => {
+                self.open_submission(tag);
+                self.on_serving_submit(op, tag);
+            }
+            // Recovering: held until serving starts.
+            _ => {
+                self.open_submission(tag);
+                self.queued_submits.push_back((op, tag));
+            }
+        }
+    }
+
+    fn on_storage(&mut self, req: ReqId, resp: StorageResponse) {
+        // Unknown ids belong to an abandoned phase (or a duplicate delivery): ignore them.
+        let Some((purpose, request)) = self.pending.remove(&req) else {
+            return;
+        };
+        match (purpose, resp) {
+            // The slot rule: one path for the fence and for a batch.
+            (Purpose::PutSegment(s), StorageResponse::Put(r)) => self.on_segment_put(s, r),
+            (Purpose::GetSlot(s), StorageResponse::Get(r)) => {
+                if let Some(got) = self.take_read(purpose, request, r) {
+                    self.on_slot_read(s, got);
+                }
+            }
+            (Purpose::PutCkpt(_) | Purpose::VerifyCkpt(_), resp) => {
+                self.on_checkpoint_response(purpose, resp)
+            }
+            (purpose, resp) if matches!(self.phase, Phase::Serving(_)) => {
+                self.on_serving_response(purpose, request, resp)
+            }
+            (purpose, resp) => self.on_recovery_response(purpose, request, resp),
+        }
+    }
+}
+
+fn corrupt(reason: impl Into<String>) -> CloseReason {
+    CloseReason::Corrupt(reason.into())
+}
+
+fn mismatched() -> CloseReason {
+    CloseReason::StoragePermanent("response kind does not match request".into())
+}
+
+impl StateMachine for Owner {
+    fn handle(&mut self, input: Input, now: Instant) {
+        self.now = self.now.max(now);
+        match input {
+            Input::Submit { op, tag } => self.on_submit(op, tag),
+            Input::Tick => self.armed = None,
+            Input::Storage { req, resp } => self.on_storage(req, resp),
+        }
+        if !matches!(self.phase, Phase::Closed) {
+            self.fire_timers();
+            self.serving_pump();
+            self.fire_deadlines();
+            self.arm();
+        }
+    }
+
+    fn poll(&mut self) -> Option<Output> {
+        self.outbox.pop_front()
+    }
+}

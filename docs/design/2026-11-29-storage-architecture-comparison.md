@@ -130,8 +130,8 @@ This is the turbopuffer broker, SlateDB's writer epoch, and Litestream's lease o
 
 **What B costs (be honest):**
 - **Single writer per namespace.** Writes for a namespace must reach its owner, which means request routing (forward to the owner or redirect), plus lease failover measured in seconds. Today any instance writes any path with no coordination.
-- **Write latency floor** = batch window + one S3 PUT: about 50–100 ms on S3 Standard, 5–26 ms on Express, 5–20 ms on MinIO-class on-prem (SlateDB's tuning guide; cdouglas). Today's per-object write is HEAD + PUT, so B is roughly the same or better per op and much better per multi-path op. It is *not* faster than the ~1 ms Redis hit for reads (see C5).
-- **Write throughput per namespace** is capped by serialized segment PUTs: roughly 15 commits/s on S3 Standard or 75/s on Express. Group commit spreads many ops over each one. Scaling out means more namespaces, not more writers.
+- **Write latency floor** = batch window + one S3 PUT: measured at 4 KiB, create-only PUT p50: 26.5 ms on S3 Standard, 7.4 ms on S3 Express One Zone, 1.6 ms on local SeaweedFS. Group-commit ack p50/p99 at W = 10 ms: Standard 44/83 ms, Express 17/27 ms (spike: `docs/design/measurements/2026-11-29-seaweedfs-local.md`, `2026-11-29-aws-us-west-2.md`, branch `spike/storage-measurements`). Estimates of 50–100 ms apply to MB-sized objects, not measured here. Today's per-object write is HEAD + PUT, so B is roughly the same or better per op and much better per multi-path op. It is *not* faster than the ~1 ms Redis hit for reads (see C5).
+- **Write throughput per namespace** is capped by serialized segment PUTs: measured at about 40 commits/s on S3 Standard and about 138/s on Express (single-object serial commits, spike above). Group commit spreads many ops over each one. Scaling out means more namespaces, not more writers.
 - **New machinery:** checkpointing, log compaction and retention, blob GC, and cold start (load checkpoint + replay the tail + warm the disk).
 - **Pods become stateful-ish.** Local NVMe for caches is optional but expected for good read latency.
 
@@ -172,7 +172,7 @@ Use SlateDB (Rust, embedded LSM on object storage, single writer with formally v
 Real losses, roughly in order of how much they matter:
 
 1. **Uncoordinated multi-writer.** Any stateless instance can write any path today, and S3 decides races. B gives that up for a single owner per namespace. That is the price of multi-path atomicity and of a cheap ordered log. Every surveyed system pays it: SlateDB, turbopuffer, Durable Objects, Delta, Iceberg and DSQL all serialize per unit. The cost is routing, lease failover (seconds of write unavailability for one namespace), and a throughput ceiling per namespace.
-2. **Per-path write parallelism.** Independent paths never contend today. In B they share a namespace's commit stream. Group commit makes this cheap, but a hot namespace now has a ceiling (about 15–75 segment commits/s, each carrying many ops).
+2. **Per-path write parallelism.** Independent paths never contend today. In B they share a namespace's commit stream. Group commit makes this cheap, but a hot namespace now has a ceiling (about 40–138 segment commits/s measured, each carrying many ops).
 3. **A shared warm read cache.** Redis lets one instance's S3 fetch warm every other instance. Without it each pod warms its own cache, and a new pod starts cold. Mitigations: route reads for a namespace to its owner or to sticky replicas (turbopuffer routes by namespace for locality), and keep local NVMe caches.
 4. **Push invalidation and sub-ms cross-instance freshness.** Pub/sub gives near-instant L1 invalidation, although today it is best-effort and never resubscribes. B's non-owner readers are stale by their log-tail poll interval, unless they ask the owner.
 5. **Fully stateless pods.** B wants local disk for caches and has an owner role with a lease. The k8s deploy becomes a StatefulSet or Deployment plus leases instead of a plain Deployment.
@@ -262,12 +262,22 @@ trait Storage {
    - cold start: checkpoint load + tail replay at 10k, 100k and 1M paths;
    - group-commit latency at 10, 50 and 100 ms windows, on each backend profile (S3 Standard, S3 Express, SeaweedFS).
 
+   Measured by the spike (`docs/design/measurements/2026-11-29-seaweedfs-local.md`, `2026-11-29-aws-us-west-2.md`): cold start at 1M paths takes 1.09 s on S3 Standard and 0.72 s on S3 Express. SeaweedFS conditional-put losers stall in whole seconds under contention.
+
 ## 12. Open questions
 
-1. ~~Latency budget: S3 Standard or Express/on-prem?~~ **Decided 2026-11-29: both.** The protocol is the same on any backend; only the PUT latency differs. Treat latency as a per-backend profile (S3 Standard ~50–100 ms, low-latency backends such as Express or on-prem SeaweedFS on NVMe ~5–20 ms), make the group-commit window configurable, and benchmark every profile in CI-style runs. Express is single-AZ, so durability on that profile needs an asynchronous copy to Standard.
+1. ~~Latency budget: S3 Standard or Express/on-prem?~~ **Decided 2026-11-29: both.** The protocol is the same on any backend; only the PUT latency differs. Treat latency as a per-backend profile (measured 4 KiB PUT p50: S3 Standard 26.5 ms, Express 7.4 ms, local SeaweedFS 1.6 ms), make the group-commit window configurable, and benchmark every profile in CI-style runs. Express is single-AZ, so durability on that profile needs an asynchronous copy to Standard.
 2. **Namespace granularity:** per tenant, per workspace, or per agent swarm? It bounds parallelism and blast radius. Cross-namespace atomicity would need a coordinator (Iceberg's multi-table commit); probably "never."
 3. **Owner failover:** is a lease on conditional writes plus a standby tailing the log enough, or do we need quorum fencing (Durable Objects)?
-4. **Retention vs compaction:** how long is the audit log kept, and does compaction archive or delete?
+4. **Storage growth (flagged for later optimization).** Objects are immutable, but that does not mean they are kept forever: `delete` exists for GC. Without a retention policy, though, the log, checkpoints and blobs grow without bound. Candidate mechanisms:
+   - **Checkpoints as safe points.** A checkpoint at sequence `n` is a full snapshot of the index. Every log segment before the oldest retained checkpoint is then redundant for *reads*.
+   - **Compaction.** Rewrite live values into fresh segments and drop superseded versions and tombstones older than the retention floor. Blobs no longer referenced by any retained checkpoint or log range get GC'd.
+   - **Trimming at causal choke points.** On the field-node DAG, an op is *causally stable* once every known node has it in its causal past. No future op can be concurrent with it, so history before a stable cut can be collapsed into a checkpoint. This is the same idea as causal stability in pure op-based CRDTs (Baquero et al.) and as Bayou's log truncation: Bayou discarded committed writes and fell back to full state transfer for a replica that needed older ones.
+   - **Archive instead of delete.** Move trimmed segments to a cold tier (S3 Glacier, tape) rather than deleting them, if audit requires it.
+
+   The tension to design around: **the retention window is the rollback and quarantine horizon.** Trimming before a compromise is detected makes surgical replay impossible past that point, leaving only "restore the checkpoint and re-ingest from the inboxes." Retention must therefore be at least the expected time to detect a compromise, and it should be a per-namespace policy.
+
+   **Local caches need their own policy.** Each node configures how many checkpoints, or how much log, it keeps locally while connected (for example "the last K checkpoints" or "the last T hours"). A disconnected field node must keep every op the hub has not yet acknowledged, whatever the cap. It can only trim behind the hub's acknowledged watermark. If its disk fills while it is offline, that is a configurable choice between refusing writes and evicting the read cache, never unacknowledged ops.
 5. **Read dependencies:** quarantine cascades need to know what each write *read*. Do ops declare their reads (SSI-style read sets), or is that opt-in?
 6. **On-prem hub store:** the MinIO repo is archived as of Apr 2026. SeaweedFS ≥ 4.55 passes our probe and claims cluster-wide atomic conditional PUTs; verify that under contention.
 

@@ -172,14 +172,27 @@ pub async fn start_seaweedfs(tag: &str) -> TestS3 {
 
 /// Start LocalStack 3.0 (S3 only) with the test bucket. It silently ignores
 /// conditional writes, so it is only a negative case for the backend probe.
+/// Retries like `start_seaweedfs`: on CI runners the container sometimes exits
+/// during startup, before printing its ready line.
 pub async fn start_localstack_3_0() -> TestS3<LocalStack> {
     ensure_atexit_hook();
-    let container = LocalStack::default()
-        .with_tag("3.0")
-        .with_env_var("SERVICES", "s3")
-        .start()
-        .await
-        .unwrap();
+    let mut attempt = 1;
+    let container = loop {
+        match LocalStack::default()
+            .with_tag("3.0")
+            .with_env_var("SERVICES", "s3")
+            .start()
+            .await
+        {
+            Ok(container) => break container,
+            Err(e) if attempt < 3 => {
+                eprintln!("LocalStack attempt {attempt}/3 failed: {e}");
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(e) => panic!("Failed to start LocalStack after 3 attempts: {e}"),
+        }
+    };
     register_container(container.id());
     let port = container.get_host_port_ipv4(4566).await.unwrap();
     let endpoint_url = format!("http://127.0.0.1:{port}");
