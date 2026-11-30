@@ -21,7 +21,7 @@
 //! `create_new`; a collision with a stale file retries under a new name and never deletes a file
 //! we did not create. `new()` clears `<root>/tmp`, so a root must have one live instance.
 //!
-//! A failure before the `link` did not take effect (`Permanent`). A failure after a successful
+//! A failure before the `link` did not take effect (`Permanent`, or `Transient` for momentary errors: EINTR, EWOULDBLOCK, EMFILE, ENFILE). A failure after a successful
 //! `link` is `Ambiguous`: the object is visible, but we cannot promise durability. A failed
 //! sync on the `AlreadyExists` path is `Transient` (our put had no effect; retry is safe).
 use crate::Storage;
@@ -81,7 +81,7 @@ impl LocalFsStorage {
 
     fn put(&self, key: &Key, bytes: &[u8]) -> Result<PutOutcome, StorageError> {
         let dest = self.path_of(key)?;
-        let perm = |e: io::Error| StorageError::Permanent(e.to_string());
+        let perm = |e: io::Error| io_error(&e);
         let (tmp_path, mut f) = self.create_temp().map_err(perm)?;
         if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
@@ -165,7 +165,7 @@ impl LocalFsStorage {
             {
                 Ok(None)
             }
-            Err(e) => Err(StorageError::Permanent(e.to_string())),
+            Err(e) => Err(io_error(&e)),
         }
     }
 
@@ -189,14 +189,12 @@ impl LocalFsStorage {
                 {
                     continue
                 }
-                Err(e) => return Err(StorageError::Permanent(e.to_string())),
+                Err(e) => return Err(io_error(&e)),
             };
             for entry in rd {
-                let entry = entry.map_err(|e| StorageError::Permanent(e.to_string()))?;
+                let entry = entry.map_err(|e| io_error(&e))?;
                 let path = entry.path();
-                let ft = entry
-                    .file_type()
-                    .map_err(|e| StorageError::Permanent(e.to_string()))?;
+                let ft = entry.file_type().map_err(|e| io_error(&e))?;
                 if ft.is_dir() {
                     stack.push(path);
                 } else if let Ok(rel) = path.strip_prefix(&*self.objects) {
@@ -212,6 +210,21 @@ impl LocalFsStorage {
             }
         }
         Ok(out)
+    }
+}
+
+/// Maps an I/O error to the storage vocabulary. Interrupted calls, would-block, and running out
+/// of file descriptors (EMFILE 24, ENFILE 23) are momentary, so they are `Transient`: the
+/// request did not take effect and can be retried. Everything else is `Permanent`.
+pub(crate) fn io_error(e: &io::Error) -> StorageError {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    ) || matches!(e.raw_os_error(), Some(23 | 24))
+    {
+        StorageError::Transient
+    } else {
+        StorageError::Permanent(e.to_string())
     }
 }
 
@@ -243,5 +256,32 @@ impl Storage for LocalFsStorage {
                 StorageResponse::List(Err(StorageError::Permanent(e.to_string())))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn momentary_io_errors_are_transient() {
+        for e in [
+            io::Error::from(io::ErrorKind::Interrupted),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from_raw_os_error(24), // EMFILE
+            io::Error::from_raw_os_error(23), // ENFILE
+        ] {
+            assert_eq!(io_error(&e), StorageError::Transient, "{e}");
+        }
+    }
+
+    #[test]
+    fn other_io_errors_are_permanent() {
+        for e in [
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            io::Error::from_raw_os_error(28), // ENOSPC
+        ] {
+            assert!(matches!(io_error(&e), StorageError::Permanent(_)), "{e}");
+        }
     }
 }
