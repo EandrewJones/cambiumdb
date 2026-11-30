@@ -138,6 +138,14 @@ impl Owner {
             }
             return Ok(SlotRead::Ours);
         }
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::HigherEpochAbsorbable)
+            && h.epoch > self.epoch
+            && !a.absorbable
+        {
+            let hash = segment_hash(&bytes);
+            return Ok(SlotRead::Predecessor(seg, hash));
+        }
         if h.epoch > self.epoch {
             return Err(CloseReason::Fenced);
         }

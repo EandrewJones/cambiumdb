@@ -25,6 +25,8 @@ const BLOB_MIN_BYTES: u64 = 16_385;
 ///   carries metadata one time in four and blob-sized content one time in fifty.
 /// - Each updated path gets a requirement two times in three: `Absent`, `Exists`, or a
 ///   `VersionIs` drawn from the seqs so far, which is usually stale.
+/// - One op in five records a read (a path and the seq it saw); the owner only logs it.
+/// - One op in a hundred is malformed (no updates), to exercise admission rejection.
 /// - One op in twenty is a duplicate: an exact copy, same `op_id`, of an earlier op.
 pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
     let clients = cfg.clients.max(1);
@@ -84,6 +86,16 @@ pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
             };
             updates.insert(path, update);
         }
+        let mut reads = BTreeMap::new();
+        if rng.next_u64().is_multiple_of(5) {
+            let path =
+                Path::new(&format!("p/{}", rng.next_u64() % u64::from(paths))).expect("valid");
+            reads.insert(path, Seq(rng.next_u64() % (u64::from(i) + 1)));
+        }
+        if rng.next_u64().is_multiple_of(100) {
+            // Malformed: no updates. Admission must reject it and never log it.
+            updates.clear();
+        }
         let mut id = [0u8; 16];
         rng.fill_bytes(&mut id);
         out.push(Submission {
@@ -94,7 +106,7 @@ pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
                 origin: format!("client-{client}"),
                 requirements,
                 updates,
-                reads: BTreeMap::new(),
+                reads,
             },
         });
     }

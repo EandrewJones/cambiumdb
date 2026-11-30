@@ -16,6 +16,8 @@ thiserror = "2"
 [features]
 # Exposes test-only constructors (`Owner::new_serving`) to integration tests and other crates.
 test-support = []
+# Deliberate, runtime-selected bugs (`mutation::set`) for the simulator's non-vacuity tests.
+mutation-testing = []
 
 [dev-dependencies]
 # Self dependency: turns on `test-support` for this crate's own integration tests (`tests/`).

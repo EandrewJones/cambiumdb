@@ -1,7 +1,7 @@
 //! The simulator driving the real owner: fresh instance ids from the sim RNG, client retries,
 //! crashes and zombies, then a final recovery on the finished log and the invariant check.
 use crate::faults::FaultRates;
-use crate::invariants::{check_invariants, FinalOwner, InvariantViolation, RunContext};
+use crate::invariants::{check_invariants, FinalOwner, InvariantViolation, LogChecker, RunContext};
 use crate::scheduler::{Sim, SimConfig, SimReport};
 use crate::storage_model::LatencyProfile;
 use grovefs_core::owner::Owner;
@@ -37,7 +37,8 @@ pub fn standard_faults() -> FaultRates {
 }
 
 /// A standard run: 4 clients, 200 ops over 16 paths, standard faults, a crash every 500
-/// steps on average, and clients that retry until they get a definitive answer.
+/// steps and a pause attempt every 200 steps on average, and clients that retry until they get a definitive
+/// answer.
 pub fn sim_config(seed: u64, latency: LatencyProfile, zombie: bool) -> SimConfig {
     SimConfig {
         seed,
@@ -48,6 +49,7 @@ pub fn sim_config(seed: u64, latency: LatencyProfile, zombie: bool) -> SimConfig
         paths: 16,
         zombie,
         crash_rate: 0.002,
+        pause_rate: 0.005,
         max_resubmits: 1_000,
         max_steps: 2_000_000,
     }
@@ -71,6 +73,7 @@ impl RealRun {
         owner_indexes
             .extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
         let final_machine = sim.machine(self.final_owner);
+        let slot_outcome = |slot: usize, id: &_| sim.machine(slot).map(|m: &Owner| m.outcome(id));
         let outcome = |id: &_| final_machine.and_then(|m| m.outcome(id));
         let ctx = RunContext {
             ns: &namespace(),
@@ -85,6 +88,8 @@ impl RealRun {
                 outcome: &outcome,
             }),
             hit_step_cap: self.report.hit_step_cap,
+            slot_outcome: &slot_outcome,
+            per_step: self.report.violation.as_ref(),
         };
         check_invariants(
             sim.storage(),
@@ -101,19 +106,26 @@ impl RealRun {
     }
 }
 
-/// Runs the configured simulation to quiescence, then, with crashes off, starts one more
+/// Runs the configured simulation to quiescence under the per-step [`LogChecker`], then,
+/// with crashes and pauses off, starts one more
 /// owner on the finished log and runs until it has recovered and gone idle.
 pub fn simulate(cfg: SimConfig) -> RealRun {
     let instances = Rc::new(RefCell::new(Vec::new()));
     let ids = Rc::clone(&instances);
-    let mut sim = Sim::new(cfg, move |now, rng| {
-        let mut id = [0u8; 16];
-        rng.fill_bytes(&mut id);
-        ids.borrow_mut().push(InstanceId(id));
-        Owner::new(owner_config(), namespace(), InstanceId(id), now)
-    });
+    let monitor = Box::new(LogChecker::new(namespace()));
+    let mut sim = Sim::with_monitor(
+        cfg,
+        move |now, rng| {
+            let mut id = [0u8; 16];
+            rng.fill_bytes(&mut id);
+            ids.borrow_mut().push(InstanceId(id));
+            Owner::new(owner_config(), namespace(), InstanceId(id), now)
+        },
+        Some(monitor),
+    );
     sim.run();
     sim.set_crash_rate(0.0);
+    sim.set_pause_rate(0.0);
     let now = sim.now();
     let final_owner = sim.start_owner(now);
     let report = sim.run();

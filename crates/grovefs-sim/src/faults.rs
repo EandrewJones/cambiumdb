@@ -12,13 +12,15 @@ pub struct FaultRates {
     pub put_ambiguous_not_landed: f64,
     /// The request has no effect, and the response is `Err(Transient)`.
     pub transient: f64,
-    /// The request succeeds normally but hangs for `STALL_US` first (a stalled connection),
-    /// long enough to pass the owner's default 30 s op deadline.
+    /// The request succeeds normally but hangs first (a stalled connection) for a time drawn
+    /// uniformly from `STALL_MIN_US..=STALL_MAX_US`, so it may end before the owner's default
+    /// 30 s op deadline, race it, or land far past it.
     pub stall: f64,
 }
 
-/// Extra latency of a stalled request.
-pub const STALL_US: u64 = 31_000_000;
+/// Bounds of the extra latency of a stalled request.
+pub const STALL_MIN_US: u64 = 5_000_000;
+pub const STALL_MAX_US: u64 = 90_000_000;
 
 impl FaultRates {
     pub fn none() -> FaultRates {

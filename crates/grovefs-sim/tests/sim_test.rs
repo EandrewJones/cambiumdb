@@ -13,23 +13,52 @@ fn profile() -> LatencyProfile {
 
 #[test]
 fn seeds_0_to_200_pass_all_invariants() {
-    let mut committed = 0;
-    let mut conflicts = 0;
+    let (mut committed, mut conflicts, mut unknown, mut not_committed) = (0, 0, 0, 0);
+    let (mut lost, mut not_landed, mut stalls, mut crashes, mut pauses, mut blobs) =
+        (0, 0, 0, 0, 0, 0);
     for seed in 0..200 {
-        let report = real::run_seed(seed, profile(), false)
-            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
-        assert!(!report.hit_step_cap, "seed {seed} hit the step cap");
-        for (_, outcome, _) in &report.acks {
+        let run = real::simulate(real::sim_config(seed, profile(), false));
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        let r = &run.report;
+        assert!(!r.hit_step_cap, "seed {seed} hit the step cap");
+        for (_, outcome, _) in &r.acks {
             match outcome {
                 Outcome::Committed { .. } => committed += 1,
                 Outcome::Conflict { .. } => conflicts += 1,
-                _ => {}
+                Outcome::Unknown => unknown += 1,
+                Outcome::NotCommitted => not_committed += 1,
             }
         }
+        let faults = run.sim.storage().fault_counts();
+        lost += r.lost.len();
+        not_landed += faults.put_ambiguous_not_landed;
+        stalls += faults.stall;
+        crashes += r.crashes;
+        pauses += r.pauses;
+        blobs += run
+            .sim
+            .storage()
+            .objects()
+            .keys()
+            .filter(|k| k.as_str().contains("/blob/"))
+            .count();
     }
-    // Not vacuous: the workload both commits and conflicts.
+    // Not vacuous: the workload commits and conflicts, and every fault kind happened.
     assert!(committed > 1_000, "committed {committed}");
     assert!(conflicts > 1_000, "conflicts {conflicts}");
+    assert!(unknown > 0, "unknown {unknown}");
+    assert!(not_committed > 0, "not committed {not_committed}");
+    assert!(lost > 0, "submissions lost to crashes {lost}");
+    assert!(
+        not_landed > 0,
+        "puts lost (ambiguous, not landed) {not_landed}"
+    );
+    assert!(stalls > 0, "stalls {stalls}");
+    assert!(crashes > 0, "crashes {crashes}");
+    assert!(pauses > 0, "pauses {pauses}");
+    assert!(blobs > 0, "blobs {blobs}");
 }
 
 #[test]

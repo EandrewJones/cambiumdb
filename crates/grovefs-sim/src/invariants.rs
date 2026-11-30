@@ -1,19 +1,31 @@
-//! Spec section 5.7's invariants, checked on a finished run.
+//! Spec section 5.7's invariants, checked as the run goes and again on the finished run.
 //!
-//! The checker reads the log straight out of the storage model and judges it against what the
-//! clients submitted and were told. Checks run in this order, so a planted bug is reported
-//! under the most specific invariant: 10 (the storage trace), owner closes, 2 (log shape), 8
-//! (epochs), 7 (exactly-once), 1 (acks agree with the log), 3, 4 and 6 (a replay of the log
-//! against a model of committed state), 9 (every `Unknown` resolves) and 5 (recovery).
+//! [`LogChecker`] judges the log one segment at a time, against what the clients submitted.
+//! It keeps its own model of committed state, built from the log without core's index or
+//! replay code. It runs twice:
+//!
+//! - **Per step**, as the scheduler's [`Monitor`]. Each newly created `log/` object is checked
+//!   at once for invariants 2, 7 and 8, its blob references (3) and the model (3, 4, 6). Each
+//!   `Committed` or `Conflict` ack is checked against what storage holds at that moment (1),
+//!   so an owner that acks before its segment is durable is caught.
+//! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
+//!   under the most specific invariant: the per-step result, 10 (the storage trace), owner
+//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
+//!   resolves) and 5 (every owner's index and every checkpoint equal the model at their
+//!   segment).
+use crate::scheduler::Monitor;
 use crate::storage_model::StorageModel;
+use bytes::Bytes;
 use grovefs_core::conformance::{self, TraceEvent};
 use grovefs_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use grovefs_core::index::Index;
 use grovefs_core::keys;
 use grovefs_core::owner::CloseReason;
+use grovefs_core::storage::Key;
 use grovefs_core::types::{
-    ClientTag, Content, Epoch, FailedRequirement, InstanceId, Instant, LogStatus, LoggedUpdate,
-    Namespace, Op, OpId, Outcome, Path, Requirement, Segment, Seq, Update,
+    Checkpoint, ClientTag, Content, Entry, Epoch, FailedRequirement, InstanceId, Instant, Location,
+    LogStatus, LoggedUpdate, Metadata, Namespace, Op, OpId, Outcome, Path, Requirement, SegNo,
+    Segment, Seq, Update, MAX_METADATA_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +38,10 @@ pub struct InvariantViolation {
 
 fn fail<T>(id: u8, detail: String) -> Result<T, InvariantViolation> {
     Err(InvariantViolation { id, detail })
+}
+
+fn violation(id: u8, detail: String) -> InvariantViolation {
+    InvariantViolation { id, detail }
 }
 
 /// What the run looked like beyond the store, acks and trace.
@@ -41,9 +57,13 @@ pub struct RunContext<'a> {
     pub lost: &'a [ClientTag],
     /// Every owner's committed state: the crashed ones as they died, and the rest at the end.
     pub owner_indexes: Vec<&'a Index>,
+    /// `outcome()` of the machine still in a slot at the end; `None` if the slot crashed.
+    pub slot_outcome: &'a dyn Fn(usize, &OpId) -> Option<Option<Outcome>>,
     /// The owner started on the finished log: its phase and index, and its `outcome()`.
     pub final_owner: Option<FinalOwner<'a>>,
     pub hit_step_cap: bool,
+    /// What the per-step monitor found, if anything.
+    pub per_step: Option<&'a InvariantViolation>,
 }
 
 pub struct FinalOwner<'a> {
@@ -52,82 +72,241 @@ pub struct FinalOwner<'a> {
     pub outcome: &'a dyn Fn(&OpId) -> Option<Outcome>,
 }
 
+/// The log's slots 1..=n as stored. A missing slot below an existing one is invariant 2.
+fn log_objects(
+    storage: &StorageModel,
+    ns: &Namespace,
+) -> Result<Vec<(u64, Bytes)>, InvariantViolation> {
+    let prefix = keys::log_prefix(ns);
+    let mut log = Vec::new();
+    for (key, bytes) in storage.objects() {
+        if !key.as_str().starts_with(prefix.as_str()) {
+            continue;
+        }
+        let Some(slot) = keys::parse_number(key) else {
+            return fail(2, format!("unparseable log key {}", key.as_str()));
+        };
+        if slot != log.len() as u64 + 1 {
+            return fail(
+                2,
+                format!("log slot {} is missing below slot {slot}", log.len() + 1),
+            );
+        }
+        log.push((slot, bytes.clone()));
+    }
+    Ok(log)
+}
+
 /// The log's segments 1..=n with their SHA-256, decoded. A missing slot below an existing one,
 /// or an undecodable segment, is a violation of invariant 2.
 pub fn read_log(
     storage: &StorageModel,
     ns: &Namespace,
 ) -> Result<Vec<(Segment, [u8; 32])>, InvariantViolation> {
-    let prefix = keys::log_prefix(ns);
-    let slots: Vec<u64> = storage
-        .objects()
-        .keys()
-        .filter(|k| k.as_str().starts_with(prefix.as_str()))
-        .filter_map(keys::parse_number)
-        .collect();
-    let mut log = Vec::with_capacity(slots.len());
-    for (i, &slot) in slots.iter().enumerate() {
-        if slot != i as u64 + 1 {
-            return fail(
-                2,
-                format!("log slot {} is missing below slot {slot}", i + 1),
-            );
-        }
-        let bytes = &storage.objects()[&keys::log(ns, grovefs_core::types::SegNo(slot))];
-        let seg = decode_segment(bytes).map_err(|e| InvariantViolation {
-            id: 2,
-            detail: format!("log slot {slot} does not decode: {}", e.reason),
-        })?;
-        log.push((seg, segment_hash(bytes)));
-    }
-    Ok(log)
+    log_objects(storage, ns)?
+        .into_iter()
+        .map(|(slot, bytes)| {
+            let seg = decode_segment(&bytes).map_err(|e| {
+                violation(2, format!("log slot {slot} does not decode: {}", e.reason))
+            })?;
+            Ok((seg, segment_hash(&bytes)))
+        })
+        .collect()
 }
 
-/// Checks invariants 1-10 on a finished run. See the module doc for the order.
-pub fn check_invariants(
-    storage: &StorageModel,
-    acks: &[(ClientTag, Outcome, Instant)],
-    closed: &[CloseReason],
-    trace: &[TraceEvent],
-    ctx: &RunContext,
-) -> Result<(), InvariantViolation> {
-    // 10: the storage model honoured the conformance properties.
-    if let Err(v) = conformance::check(trace) {
-        return fail(
-            10,
-            format!("conformance property {}: {}", v.property, v.detail),
-        );
+/// Committed state as the checker models it, built only from the log's entries and the
+/// submitted ops: path to entry, op to outcome, and the log position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub entries: BTreeMap<Path, Entry>,
+    pub outcomes: BTreeMap<OpId, Outcome>,
+    pub last_seq: Seq,
+    pub last_segment: SegNo,
+    pub last_hash: [u8; 32],
+    pub max_epoch: Epoch,
+}
+
+impl Model {
+    fn empty() -> Model {
+        Model {
+            entries: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+            last_seq: Seq(0),
+            last_segment: SegNo(0),
+            last_hash: [0; 32],
+            max_epoch: Epoch(0),
+        }
     }
-    // Honest storage never corrupts the log and never fails permanently.
-    for c in closed {
-        match c {
-            CloseReason::Fenced => {}
-            CloseReason::Corrupt(m) => return fail(2, format!("an owner closed Corrupt: {m}")),
-            CloseReason::StoragePermanent(m) => {
-                return fail(10, format!("an owner closed StoragePermanent: {m}"))
+
+    fn state(&self, p: &Path) -> (Seq, bool) {
+        match self.entries.get(p) {
+            None => (Seq(0), false),
+            Some(e) => (e.version, e.location != Location::Tombstone),
+        }
+    }
+
+    /// Where `ck` (an owner's index or a stored checkpoint) first differs from the model.
+    fn diff(&self, ck: &Checkpoint) -> Option<String> {
+        if ck.segment != self.last_segment {
+            return Some(format!(
+                "segment {} vs {}",
+                ck.segment.0, self.last_segment.0
+            ));
+        }
+        if ck.last_seq != self.last_seq {
+            return Some(format!("last_seq {} vs {}", ck.last_seq.0, self.last_seq.0));
+        }
+        if ck.last_hash != self.last_hash {
+            return Some("last_hash differs".into());
+        }
+        if ck.epoch != self.max_epoch {
+            return Some(format!("epoch {} vs {}", ck.epoch.0, self.max_epoch.0));
+        }
+        let paths: BTreeSet<&Path> = ck.entries.keys().chain(self.entries.keys()).collect();
+        for p in paths {
+            let (theirs, ours) = (ck.entries.get(p), self.entries.get(p));
+            if theirs != ours {
+                return Some(format!(
+                    "entry {}: {theirs:?} vs modelled {ours:?}",
+                    p.as_str()
+                ));
+            }
+        }
+        if ck.outcomes.len() != self.outcomes.len() {
+            return Some(format!(
+                "{} outcomes vs {} modelled",
+                ck.outcomes.len(),
+                self.outcomes.len()
+            ));
+        }
+        for (id, o) in &self.outcomes {
+            if ck.outcomes.get(id) != Some(o) {
+                return Some(format!(
+                    "outcome of {}: {:?} vs modelled {o:?}",
+                    hex(&id.0),
+                    ck.outcomes.get(id)
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// Where an op landed in the log: its slot, its writer and its status.
+struct Logged {
+    slot: u64,
+    writer: InstanceId,
+    status: LogStatus,
+}
+
+/// Judges the log one segment at a time; see the module doc.
+pub struct LogChecker {
+    ns: Namespace,
+    ops: BTreeMap<OpId, Op>,
+    model: Model,
+    highest_fence: Epoch,
+    fenced: BTreeSet<Epoch>,
+    in_log: BTreeMap<OpId, Logged>,
+    /// The first 3/4/6 violation, kept aside so the end check can report 1 first.
+    model_violation: Option<InvariantViolation>,
+    /// When each blob object was created, as seen per step.
+    blob_landed: BTreeMap<Key, Instant>,
+}
+
+impl LogChecker {
+    pub fn new(ns: Namespace) -> LogChecker {
+        LogChecker {
+            ns,
+            ops: BTreeMap::new(),
+            model: Model::empty(),
+            highest_fence: Epoch(0),
+            fenced: BTreeSet::new(),
+            in_log: BTreeMap::new(),
+            model_violation: None,
+            blob_landed: BTreeMap::new(),
+        }
+    }
+
+    /// Learns a submitted op. Resubmissions reuse an `op_id`, so they must carry the
+    /// identical op (7).
+    pub fn add_op(&mut self, op: &Op) -> Result<(), InvariantViolation> {
+        match self.ops.get(&op.op_id) {
+            Some(prev) if prev != op => fail(
+                7,
+                format!("two different ops share op_id {}", hex(&op.op_id.0)),
+            ),
+            Some(_) => Ok(()),
+            None => {
+                self.ops.insert(op.op_id, op.clone());
+                Ok(())
             }
         }
     }
-    let log = read_log(storage, ctx.ns)?;
-    check_shape(ctx.ns, &log)?;
-    check_epochs(&log)?;
-    let in_log = check_exactly_once(&log)?;
-    let ops = ops_by_id(ctx.submissions)?;
-    check_acks(acks, ctx, &in_log)?;
-    check_against_model(storage, ctx.ns, &log, &ops)?;
-    check_resolution(acks, ctx, &in_log)?;
-    check_recovery(storage, ctx, &log)
-}
 
-/// 2: slots are contiguous (`read_log`), each header names its slot and namespace, seqs are
-/// contiguous over committed entries, and every `prev_hash` is the previous segment's hash.
-fn check_shape(ns: &Namespace, log: &[(Segment, [u8; 32])]) -> Result<(), InvariantViolation> {
-    let mut prev_hash = [0u8; 32];
-    let mut last_seq = 0u64;
-    for (i, (seg, hash)) in log.iter().enumerate() {
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Takes the segment stored at `slot`, which must be the next one. Returns 2, 7 and 8 at
+    /// once; a 3, 4 or 6 problem is kept in `model_violation`. `storage` is consulted for the
+    /// blobs the segment references, which must already be stored.
+    pub fn push(
+        &mut self,
+        slot: u64,
+        bytes: &Bytes,
+        storage: &StorageModel,
+    ) -> Result<(), InvariantViolation> {
+        if slot != self.model.last_segment.0 + 1 {
+            return fail(
+                2,
+                format!(
+                    "log slot {slot} was created while the log ends at {}",
+                    self.model.last_segment.0
+                ),
+            );
+        }
+        let seg = decode_segment(bytes)
+            .map_err(|e| violation(2, format!("log slot {slot} does not decode: {}", e.reason)))?;
+        self.check_shape(slot, &seg)?;
+        self.check_epoch(slot, &seg)?;
+        for e in &seg.entries {
+            if let Some(first) = self.in_log.get(&e.op_id) {
+                return fail(
+                    7,
+                    format!(
+                        "op {} logged at slot {} and again at slot {slot}",
+                        hex(&e.op_id.0),
+                        first.slot
+                    ),
+                );
+            }
+        }
+        for e in &seg.entries {
+            self.in_log.insert(
+                e.op_id,
+                Logged {
+                    slot,
+                    writer: seg.header.writer.instance,
+                    status: e.status.clone(),
+                },
+            );
+        }
+        if let Err(v) = self.apply(slot, &seg, bytes, storage) {
+            self.model_violation.get_or_insert(v);
+        }
+        let m = &mut self.model;
+        m.last_seq = seg.header.last_seq;
+        m.last_segment = SegNo(slot);
+        m.last_hash = segment_hash(bytes);
+        m.max_epoch = m.max_epoch.max(seg.header.epoch);
+        Ok(())
+    }
+
+    /// 2: the header names its slot and namespace, continues the hash chain, and its seqs are
+    /// contiguous over committed entries.
+    fn check_shape(&self, slot: u64, seg: &Segment) -> Result<(), InvariantViolation> {
         let h = &seg.header;
-        let slot = i as u64 + 1;
-        if h.segment.0 != slot || h.namespace != *ns {
+        if h.segment.0 != slot || h.namespace != self.ns {
             return fail(
                 2,
                 format!(
@@ -136,14 +315,15 @@ fn check_shape(ns: &Namespace, log: &[(Segment, [u8; 32])]) -> Result<(), Invari
                 ),
             );
         }
-        if h.prev_hash != prev_hash {
+        if h.prev_hash != self.model.last_hash {
             return fail(2, format!("slot {slot}: prev_hash breaks the chain"));
         }
-        if h.first_seq.0 != last_seq + 1 {
+        let last = self.model.last_seq.0;
+        if h.first_seq.0 != last + 1 {
             return fail(
                 2,
                 format!(
-                    "slot {slot} starts at seq {} after seq {last_seq}",
+                    "slot {slot} starts at seq {} after seq {last}",
                     h.first_seq.0
                 ),
             );
@@ -170,190 +350,70 @@ fn check_shape(ns: &Namespace, log: &[(Segment, [u8; 32])]) -> Result<(), Invari
                 ),
             );
         }
-        last_seq = h.last_seq.0;
-        prev_hash = *hash;
+        Ok(())
     }
-    Ok(())
-}
 
-/// 8: after a fence for epoch e, no segment of an epoch below e follows. Also: epochs never
-/// decrease along the log, and an epoch's batches come only after that epoch's fence.
-fn check_epochs(log: &[(Segment, [u8; 32])]) -> Result<(), InvariantViolation> {
-    let mut highest_fence = Epoch(0);
-    let mut fenced: BTreeSet<Epoch> = BTreeSet::new();
-    let mut prev = Epoch(0);
-    for (seg, _) in log {
-        let h = &seg.header;
-        let slot = h.segment.0;
-        if h.epoch < highest_fence {
+    /// 8: after a fence for epoch e, no segment of an epoch below e. Also: epochs never
+    /// decrease, and an epoch's batches come only after that epoch's fence.
+    fn check_epoch(&mut self, slot: u64, seg: &Segment) -> Result<(), InvariantViolation> {
+        let e = seg.header.epoch;
+        if e < self.highest_fence {
             return fail(
                 8,
                 format!(
                     "slot {slot} has epoch {} after the fence of epoch {}",
-                    h.epoch.0, highest_fence.0
+                    e.0, self.highest_fence.0
                 ),
             );
         }
-        if h.epoch < prev {
-            return fail(
-                8,
-                format!("slot {slot}: epoch {} follows epoch {}", h.epoch.0, prev.0),
-            );
-        }
-        if seg.entries.is_empty() {
-            highest_fence = h.epoch;
-            fenced.insert(h.epoch);
-        } else if !fenced.contains(&h.epoch) {
+        if e < self.model.max_epoch {
             return fail(
                 8,
                 format!(
-                    "slot {slot}: a batch of epoch {} before its fence",
-                    h.epoch.0
+                    "slot {slot}: epoch {} follows epoch {}",
+                    e.0, self.model.max_epoch.0
                 ),
             );
         }
-        prev = h.epoch;
-    }
-    Ok(())
-}
-
-/// Where an op landed in the log: its slot, its writer and its status.
-struct Logged {
-    slot: u64,
-    writer: InstanceId,
-    status: LogStatus,
-}
-
-/// 7: no `op_id` is logged twice, committed or rejected.
-fn check_exactly_once(
-    log: &[(Segment, [u8; 32])],
-) -> Result<BTreeMap<OpId, Logged>, InvariantViolation> {
-    let mut in_log: BTreeMap<OpId, Logged> = BTreeMap::new();
-    for (seg, _) in log {
-        let slot = seg.header.segment.0;
-        for e in &seg.entries {
-            if let Some(first) = in_log.get(&e.op_id) {
-                return fail(
-                    7,
-                    format!(
-                        "op {} logged at slot {} and again at slot {slot}",
-                        hex(&e.op_id.0),
-                        first.slot
-                    ),
-                );
-            }
-            in_log.insert(
-                e.op_id,
-                Logged {
-                    slot,
-                    writer: seg.header.writer.instance,
-                    status: e.status.clone(),
-                },
+        if seg.entries.is_empty() {
+            self.highest_fence = e;
+            self.fenced.insert(e);
+        } else if !self.fenced.contains(&e) {
+            return fail(
+                8,
+                format!("slot {slot}: a batch of epoch {} before its fence", e.0),
             );
         }
+        Ok(())
     }
-    Ok(in_log)
-}
 
-/// Resubmissions reuse an `op_id`, so they must carry the identical op.
-fn ops_by_id(subs: &BTreeMap<ClientTag, Op>) -> Result<BTreeMap<OpId, &Op>, InvariantViolation> {
-    let mut ops: BTreeMap<OpId, &Op> = BTreeMap::new();
-    for op in subs.values() {
-        if let Some(prev) = ops.insert(op.op_id, op) {
-            if prev != op {
-                return fail(
-                    7,
-                    format!("two different ops share op_id {}", hex(&op.op_id.0)),
-                );
-            }
-        }
-    }
-    Ok(ops)
-}
-
-/// 1: every `Committed{seq}` ack is in the log exactly once (7), at `seq`; every `Conflict`
-/// ack is logged as rejected with the same record; and a `NotCommitted` ack is true of the
-/// owner that sent it: none of that owner's segments holds the op.
-fn check_acks(
-    acks: &[(ClientTag, Outcome, Instant)],
-    ctx: &RunContext,
-    in_log: &BTreeMap<OpId, Logged>,
-) -> Result<(), InvariantViolation> {
-    for (i, (tag, outcome, at)) in acks.iter().enumerate() {
-        let op_id = ctx.submissions[tag].op_id;
-        let logged = in_log.get(&op_id);
-        let id = hex(&op_id.0);
-        match outcome {
-            Outcome::Committed { seq } => match logged.map(|l| &l.status) {
-                Some(LogStatus::Committed { seq: s }) if s == seq => {}
-                other => {
-                    return fail(
-                        1,
-                        format!(
-                            "tag {} (op {id}) acked Committed{{{}}} at {}us, but the log has {:?}",
-                            tag.0, seq.0, at.0, other
-                        ),
-                    )
-                }
-            },
-            Outcome::Conflict { record } => match logged.map(|l| &l.status) {
-                Some(LogStatus::Rejected { record: r }) if r == record => {}
-                other => {
-                    return fail(
-                        1,
-                        format!(
-                            "tag {} (op {id}) acked Conflict at {}us, but the log has {:?}",
-                            tag.0, at.0, other
-                        ),
-                    )
-                }
-            },
-            Outcome::NotCommitted => {
-                let me = ctx.instances[ctx.ack_owners[i]];
-                if let Some(l) = logged.filter(|l| l.writer == me) {
-                    return fail(
-                        1,
-                        format!(
-                            "tag {} (op {id}) acked NotCommitted at {}us by the owner whose \
-                             slot {} logged it",
-                            tag.0, at.0, l.slot
-                        ),
-                    );
-                }
-            }
-            Outcome::Unknown => {}
-        }
-    }
-    Ok(())
-}
-
-/// 3, 4 and 6: replays the log against a model of committed state (path to version and
-/// liveness). A committed entry must be a submitted op whose requirements all held there and
-/// whose updates are logged faithfully, blobs included (3); a rejected entry must list exactly
-/// the requirements that were false there, with the state they saw (4); and each path's
-/// version only grows (6).
-fn check_against_model(
-    storage: &StorageModel,
-    ns: &Namespace,
-    log: &[(Segment, [u8; 32])],
-    ops: &BTreeMap<OpId, &Op>,
-) -> Result<(), InvariantViolation> {
-    let mut state: BTreeMap<Path, (Seq, bool)> = BTreeMap::new();
-    for (seg, _) in log {
-        let slot = seg.header.segment.0;
+    /// 3, 4 and 6 for each entry, updating the model. A committed entry is a valid submitted
+    /// op whose requirements all held here and whose updates are logged faithfully (inline
+    /// bytes are where the entry says inside this object; blobs are already stored); a
+    /// rejected one lists exactly the requirements that were false here; versions only grow.
+    fn apply(
+        &mut self,
+        slot: u64,
+        seg: &Segment,
+        bytes: &Bytes,
+        storage: &StorageModel,
+    ) -> Result<(), InvariantViolation> {
         for e in &seg.entries {
             let id = hex(&e.op_id.0);
-            let Some(op) = ops.get(&e.op_id) else {
+            let Some(op) = self.ops.get(&e.op_id) else {
                 return fail(3, format!("slot {slot}: op {id} was never submitted"));
             };
+            if !valid(op) {
+                return fail(3, format!("slot {slot}: malformed op {id} was logged"));
+            }
             if e.origin != op.origin || e.reads != op.reads {
                 return fail(3, format!("slot {slot}: op {id}'s origin or reads differ"));
             }
-            let failed: Vec<_> = op
+            let failed: Vec<FailedRequirement> = op
                 .requirements
                 .iter()
                 .filter_map(|(p, r)| {
-                    let (v, live) = state.get(p).copied().unwrap_or((Seq(0), false));
+                    let (v, live) = self.model.state(p);
                     (!holds(r, v, live)).then(|| FailedRequirement {
                         path: p.clone(),
                         required: *r,
@@ -378,9 +438,10 @@ fn check_against_model(
                             ),
                         );
                     }
-                    check_updates(storage, ns, slot, op, &e.updates)?;
-                    for (p, u) in &e.updates {
-                        let old = state.get(p).map_or(Seq(0), |s| s.0);
+                    let new =
+                        modelled_entries(&self.ns, slot, *seq, op, &e.updates, bytes, storage)?;
+                    for (p, entry) in new {
+                        let old = self.model.entries.get(&p).map_or(Seq(0), |e| e.version);
                         if *seq <= old {
                             return fail(
                                 6,
@@ -392,8 +453,11 @@ fn check_against_model(
                                 ),
                             );
                         }
-                        state.insert(p.clone(), (*seq, matches!(u, LoggedUpdate::Put { .. })));
+                        self.model.entries.insert(p, entry);
                     }
+                    self.model
+                        .outcomes
+                        .insert(e.op_id, Outcome::Committed { seq: *seq });
                 }
                 LogStatus::Rejected { record } => {
                     if failed.is_empty() || record.failed != failed {
@@ -406,28 +470,144 @@ fn check_against_model(
                             ),
                         );
                     }
+                    self.model.outcomes.insert(
+                        e.op_id,
+                        Outcome::Conflict {
+                            record: record.clone(),
+                        },
+                    );
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// 1: a `Committed{seq}` ack is in the log at `seq` already; a `Conflict` ack is logged as
+    /// rejected with the same record already.
+    pub fn check_ack(&self, op_id: &OpId, outcome: &Outcome) -> Result<(), InvariantViolation> {
+        let logged = self.in_log.get(op_id).map(|l| &l.status);
+        let id = hex(&op_id.0);
+        match outcome {
+            Outcome::Committed { seq } => match logged {
+                Some(LogStatus::Committed { seq: s }) if s == seq => Ok(()),
+                other => fail(
+                    1,
+                    format!(
+                        "op {id} acked Committed{{{}}}, but the stored log has {other:?}",
+                        seq.0
+                    ),
+                ),
+            },
+            Outcome::Conflict { record } => match logged {
+                Some(LogStatus::Rejected { record: r }) if r == record => Ok(()),
+                other => fail(
+                    1,
+                    format!("op {id} acked Conflict, but the stored log has {other:?}"),
+                ),
+            },
+            Outcome::NotCommitted | Outcome::Unknown => Ok(()),
+        }
+    }
+
+    /// The log's verdict on an op: `Committed`, `Conflict`, or `None` if it is not logged.
+    fn truth(&self, op_id: &OpId) -> Option<Outcome> {
+        self.in_log.get(op_id).map(|l| match &l.status {
+            LogStatus::Committed { seq } => Outcome::Committed { seq: *seq },
+            LogStatus::Rejected { record } => Outcome::Conflict {
+                record: record.clone(),
+            },
+        })
+    }
 }
 
-fn check_updates(
-    storage: &StorageModel,
+impl Monitor for LogChecker {
+    fn on_submit(&mut self, op: &Op) -> Result<(), InvariantViolation> {
+        self.add_op(op)
+    }
+
+    fn on_landed(
+        &mut self,
+        key: &Key,
+        storage: &StorageModel,
+        issued: Instant,
+        now: Instant,
+    ) -> Result<(), InvariantViolation> {
+        if key.as_str().starts_with(&blob_prefix(&self.ns)) {
+            self.blob_landed.insert(key.clone(), now);
+            return Ok(());
+        }
+        if !key
+            .as_str()
+            .starts_with(keys::log_prefix(&self.ns).as_str())
+        {
+            return Ok(());
+        }
+        // 3: a segment's blobs are stored before its put is even issued, so a crash between
+        // the two can never leave a segment pointing at a missing blob.
+        let seg = decode_segment(&storage.objects()[key]).ok();
+        for e in seg.iter().flat_map(|s| &s.entries) {
+            for u in e.updates.values() {
+                if let LoggedUpdate::Put {
+                    content: Content::Blob { hash, .. },
+                    ..
+                } = u
+                {
+                    let blob = keys::blob(&self.ns, hash);
+                    if self.blob_landed.get(&blob).is_none_or(|t| *t > issued) {
+                        return fail(
+                            3,
+                            format!(
+                                "{} was put at {}us, before its blob {} was stored",
+                                key.as_str(),
+                                issued.0,
+                                blob.as_str()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        let slot = keys::parse_number(key)
+            .ok_or_else(|| violation(2, format!("unparseable log key {}", key.as_str())))?;
+        let bytes = storage.objects()[key].clone();
+        self.push(slot, &bytes, storage)?;
+        match self.model_violation.take() {
+            Some(v) => Err(v),
+            None => Ok(()),
+        }
+    }
+
+    fn on_ack(&mut self, op: &Op, outcome: &Outcome) -> Result<(), InvariantViolation> {
+        self.check_ack(&op.op_id, outcome)
+    }
+}
+
+/// The entries a committed op's updates produce, checked against the submitted op. Inline
+/// content must sit at its range inside this segment object, and a blob must already be
+/// stored under its content hash.
+fn modelled_entries(
     ns: &Namespace,
     slot: u64,
+    seq: Seq,
     op: &Op,
     logged: &BTreeMap<Path, LoggedUpdate>,
-) -> Result<(), InvariantViolation> {
+    object: &Bytes,
+    storage: &StorageModel,
+) -> Result<Vec<(Path, Entry)>, InvariantViolation> {
     let id = hex(&op.op_id.0);
-    let bad = |what: &str| fail(3, format!("slot {slot}: op {id}: {what}"));
+    let bad = |what: String| fail(3, format!("slot {slot}: op {id}: {what}"));
     if logged.len() != op.updates.len() {
-        return bad("logged paths differ from the submitted ones");
+        return bad("logged paths differ from the submitted ones".into());
     }
+    let mut out = Vec::new();
     for (p, u) in &op.updates {
-        match (u, logged.get(p)) {
-            (Update::Delete, Some(LoggedUpdate::Delete)) => {}
+        let entry = match (u, logged.get(p)) {
+            (Update::Delete, Some(LoggedUpdate::Delete)) => Entry {
+                version: seq,
+                location: Location::Tombstone,
+                metadata: Metadata::new(),
+                size: 0,
+            },
             (
                 Update::Put { content, metadata },
                 Some(LoggedUpdate::Put {
@@ -436,51 +616,254 @@ fn check_updates(
                 }),
             ) => {
                 if m != metadata {
-                    return bad("metadata differs");
+                    return bad(format!("metadata of {} differs", p.as_str()));
                 }
-                match c {
-                    Content::Inline { bytes, .. } => {
-                        if bytes != content {
-                            return bad("inline content differs");
+                let location = match c {
+                    Content::Inline { range, .. } => {
+                        let (s, e) = (range.start as usize, range.end as usize);
+                        if object.get(s..e) != Some(content.as_ref()) {
+                            return bad(format!(
+                                "inline content of {} is not at {range:?} in the object",
+                                p.as_str()
+                            ));
+                        }
+                        Location::Inline {
+                            segment: SegNo(slot),
+                            range: range.clone(),
                         }
                     }
                     Content::Blob { hash, size } => {
                         if *hash != segment_hash(content) || *size != content.len() as u64 {
-                            return bad("blob reference does not match the content");
+                            return bad("blob reference does not match the content".into());
                         }
                         if storage.objects().get(&keys::blob(ns, hash)) != Some(content) {
-                            return bad("blob object missing or different");
+                            return bad(format!(
+                                "blob of {} is not stored (yet) with its content",
+                                p.as_str()
+                            ));
                         }
+                        Location::Blob { hash: *hash }
                     }
+                };
+                Entry {
+                    version: seq,
+                    location,
+                    metadata: metadata.clone(),
+                    size: content.len() as u64,
                 }
             }
-            _ => return bad(&format!("update of {} differs", p.as_str())),
+            _ => return bad(format!("update of {} differs", p.as_str())),
+        };
+        out.push((p.clone(), entry));
+    }
+    Ok(out)
+}
+
+/// Checks invariants 1-10 on a finished run. See the module doc for the order.
+pub fn check_invariants(
+    storage: &StorageModel,
+    acks: &[(ClientTag, Outcome, Instant)],
+    closed: &[CloseReason],
+    trace: &[TraceEvent],
+    ctx: &RunContext,
+) -> Result<(), InvariantViolation> {
+    if let Some(v) = ctx.per_step {
+        return Err(v.clone());
+    }
+    // 10: the storage model honoured the conformance properties.
+    if let Err(v) = conformance::check(trace) {
+        return fail(
+            10,
+            format!("conformance property {}: {}", v.property, v.detail),
+        );
+    }
+    // Honest storage never corrupts the log and never fails permanently.
+    for c in closed {
+        match c {
+            CloseReason::Fenced => {}
+            CloseReason::Corrupt(m) => return fail(2, format!("an owner closed Corrupt: {m}")),
+            CloseReason::StoragePermanent(m) => {
+                return fail(10, format!("an owner closed StoragePermanent: {m}"))
+            }
+        }
+    }
+    let mut checker = LogChecker::new(ctx.ns.clone());
+    for op in ctx.submissions.values() {
+        checker.add_op(op)?;
+    }
+    let wanted = recovery_targets(storage, ctx)?;
+    // 2, 7, 8 while replaying; 5 is compared at each prefix and reported last.
+    let compare = |checker: &LogChecker| -> Option<InvariantViolation> {
+        let at = checker.model().last_segment.0;
+        wanted.get(&at).into_iter().flatten().find_map(|(who, ck)| {
+            checker.model().diff(ck).map(|d| {
+                violation(
+                    5,
+                    format!("{who} differs from the log's first {at} segments: {d}"),
+                )
+            })
+        })
+    };
+    let mut recovery = compare(&checker);
+    let log = log_objects(storage, ctx.ns)?;
+    for (slot, bytes) in &log {
+        checker.push(*slot, bytes, storage)?;
+        if recovery.is_none() {
+            recovery = compare(&checker);
+        }
+    }
+    if let Some((&beyond, _)) = wanted.range(log.len() as u64 + 1..).next() {
+        recovery.get_or_insert_with(|| {
+            violation(
+                5,
+                format!(
+                    "state at segment {beyond} is beyond the log's end {}",
+                    log.len()
+                ),
+            )
+        });
+    }
+    check_acks(acks, ctx, &checker)?;
+    if let Some(v) = checker.model_violation.take() {
+        return Err(v);
+    }
+    check_resolution(acks, ctx, &checker)?;
+    match recovery {
+        Some(v) => Err(v),
+        None => Ok(()),
+    }
+}
+
+/// Everything invariant 5 compares with the model, keyed by the segment it claims to be at:
+/// every owner's index, every stored checkpoint, and the final owner, which must be serving
+/// at the log's end.
+fn recovery_targets(
+    storage: &StorageModel,
+    ctx: &RunContext,
+) -> Result<BTreeMap<u64, Vec<(String, Checkpoint)>>, InvariantViolation> {
+    let ns = ctx.ns;
+    let mut wanted: BTreeMap<u64, Vec<(String, Checkpoint)>> = BTreeMap::new();
+    for (i, idx) in ctx.owner_indexes.iter().enumerate() {
+        wanted
+            .entry(idx.last_segment().0)
+            .or_default()
+            .push((format!("owner index #{i}"), idx.to_checkpoint(ns)));
+    }
+    let ckpt_prefix = keys::ckpt_prefix(ns);
+    for (key, bytes) in storage.objects() {
+        if !key.as_str().starts_with(ckpt_prefix.as_str()) {
+            continue;
+        }
+        let ck = decode_checkpoint(bytes)
+            .map_err(|e| violation(5, format!("{} does not decode: {}", key.as_str(), e.reason)))?;
+        if keys::parse_number(key) != Some(ck.segment.0) || ck.namespace != *ns {
+            return fail(
+                5,
+                format!("{} names segment {}", key.as_str(), ck.segment.0),
+            );
+        }
+        wanted
+            .entry(ck.segment.0)
+            .or_default()
+            .push((key.as_str().to_string(), ck));
+    }
+    let last = log_objects(storage, ns)?.len() as u64;
+    match &ctx.final_owner {
+        Some(f) if f.phase == "serving" && f.index.last_segment().0 == last => {
+            wanted
+                .entry(last)
+                .or_default()
+                .push(("the final owner".into(), f.index.to_checkpoint(ns)));
+        }
+        Some(f) => {
+            return fail(
+                5,
+                format!(
+                    "the final owner is {} at segment {}, the log ends at {last}",
+                    f.phase,
+                    f.index.last_segment().0
+                ),
+            )
+        }
+        None => return fail(5, "no final owner".into()),
+    }
+    Ok(wanted)
+}
+
+/// 1: every `Committed{seq}` and `Conflict` ack agrees with the log; and a `NotCommitted`
+/// ack is true of the owner that sent it: none of that owner's segments holds the op.
+fn check_acks(
+    acks: &[(ClientTag, Outcome, Instant)],
+    ctx: &RunContext,
+    checker: &LogChecker,
+) -> Result<(), InvariantViolation> {
+    for (i, (tag, outcome, at)) in acks.iter().enumerate() {
+        let op_id = ctx.submissions[tag].op_id;
+        checker
+            .check_ack(&op_id, outcome)
+            .map_err(|v| violation(1, format!("tag {} at {}us: {}", tag.0, at.0, v.detail)))?;
+        if *outcome == Outcome::NotCommitted {
+            let me = ctx.instances[ctx.ack_owners[i]];
+            if let Some(l) = checker.in_log.get(&op_id).filter(|l| l.writer == me) {
+                return fail(
+                    1,
+                    format!(
+                        "tag {} (op {}) acked NotCommitted at {}us by the owner whose slot {} \
+                         logged it",
+                        tag.0,
+                        hex(&op_id.0),
+                        at.0,
+                        l.slot
+                    ),
+                );
+            }
         }
     }
     Ok(())
 }
 
-/// 9: every op resolves. Each submitted `op_id` got a definitive ack (`Committed` or
-/// `Conflict`, which 1 matched to the log), and for every op ever acked `Unknown` or lost to a
-/// crash, the final owner's `outcome()` reports the log's truth.
+/// 9: every op resolves. Each valid submitted `op_id` got a definitive ack (`Committed` or
+/// `Conflict`, which 1 matched to the log), and a malformed one only `NotCommitted`. For each
+/// op acked `Unknown` or lost, the final owner's `outcome()` is the log's truth, and every
+/// surviving owner that acked it `Unknown` reports either nothing or that truth.
 fn check_resolution(
     acks: &[(ClientTag, Outcome, Instant)],
     ctx: &RunContext,
-    in_log: &BTreeMap<OpId, Logged>,
+    checker: &LogChecker,
 ) -> Result<(), InvariantViolation> {
     if ctx.hit_step_cap {
         return fail(9, "the run hit its step cap".into());
     }
     let mut resolved: BTreeSet<OpId> = BTreeSet::new();
     let mut doubtful: BTreeSet<OpId> = BTreeSet::new();
-    for (tag, outcome, _) in acks {
-        let op_id = ctx.submissions[tag].op_id;
+    for (i, (tag, outcome, _)) in acks.iter().enumerate() {
+        let op = &ctx.submissions[tag];
         match outcome {
             Outcome::Committed { .. } | Outcome::Conflict { .. } => {
-                resolved.insert(op_id);
+                if !valid(op) {
+                    return fail(
+                        9,
+                        format!("malformed op {} acked {outcome:?}", hex(&op.op_id.0)),
+                    );
+                }
+                resolved.insert(op.op_id);
             }
             Outcome::Unknown => {
-                doubtful.insert(op_id);
+                doubtful.insert(op.op_id);
+                let truth = checker.truth(&op.op_id);
+                if let Some(Some(said)) = (ctx.slot_outcome)(ctx.ack_owners[i], &op.op_id) {
+                    if Some(&said) != truth.as_ref() {
+                        return fail(
+                            9,
+                            format!(
+                                "op {}: owner {} acked Unknown, now says {said:?}, the log \
+                                 says {truth:?}",
+                                hex(&op.op_id.0),
+                                ctx.ack_owners[i]
+                            ),
+                        );
+                    }
+                }
             }
             Outcome::NotCommitted => {}
         }
@@ -489,7 +872,7 @@ fn check_resolution(
         doubtful.insert(ctx.submissions[tag].op_id);
     }
     for (tag, op) in ctx.submissions {
-        if !resolved.contains(&op.op_id) {
+        if valid(op) && !resolved.contains(&op.op_id) {
             return fail(
                 9,
                 format!(
@@ -504,116 +887,17 @@ fn check_resolution(
         return fail(9, "no final owner to resolve outcomes".into());
     };
     for op_id in &doubtful {
-        let truth = in_log.get(op_id).map(|l| match &l.status {
-            LogStatus::Committed { seq } => Outcome::Committed { seq: *seq },
-            LogStatus::Rejected { record } => Outcome::Conflict {
-                record: record.clone(),
-            },
-        });
+        let truth = checker.truth(op_id);
         let said = (f.outcome)(op_id);
         if said != truth {
             return fail(
                 9,
                 format!(
-                    "op {}: final outcome() is {:?}, the log says {:?}",
-                    hex(&op_id.0),
-                    said,
-                    truth
+                    "op {}: final outcome() is {said:?}, the log says {truth:?}",
+                    hex(&op_id.0)
                 ),
             );
         }
-    }
-    Ok(())
-}
-
-/// 5: recovery reproduces committed state exactly. Every owner's index (crashed ones as they
-/// died) equals a replay from scratch of the log up to its last segment; so does every
-/// checkpoint in the store; and an owner started on the finished log serves exactly its replay.
-fn check_recovery(
-    storage: &StorageModel,
-    ctx: &RunContext,
-    log: &[(Segment, [u8; 32])],
-) -> Result<(), InvariantViolation> {
-    let ns = ctx.ns;
-    let ckpt_prefix = keys::ckpt_prefix(ns);
-    let mut checkpoints = Vec::new();
-    for (key, bytes) in storage.objects() {
-        if !key.as_str().starts_with(ckpt_prefix.as_str()) {
-            continue;
-        }
-        let ck = decode_checkpoint(bytes).map_err(|e| InvariantViolation {
-            id: 5,
-            detail: format!("{} does not decode: {}", key.as_str(), e.reason),
-        })?;
-        if keys::parse_number(key) != Some(ck.segment.0) || ck.namespace != *ns {
-            return fail(
-                5,
-                format!("{} names segment {}", key.as_str(), ck.segment.0),
-            );
-        }
-        checkpoints.push(ck);
-    }
-    let last = log.len() as u64;
-    // Everything to compare against the replay prefix ending at a given segment.
-    let mut wanted: BTreeMap<u64, Vec<(String, Index)>> = BTreeMap::new();
-    for (i, idx) in ctx.owner_indexes.iter().enumerate() {
-        wanted
-            .entry(idx.last_segment().0)
-            .or_default()
-            .push((format!("owner index #{i}"), (*idx).clone()));
-    }
-    for ck in &checkpoints {
-        wanted.entry(ck.segment.0).or_default().push((
-            format!("checkpoint {}", ck.segment.0),
-            Index::from_checkpoint(ck),
-        ));
-    }
-    match &ctx.final_owner {
-        Some(f) if f.phase == "serving" && f.index.last_segment().0 == last => {
-            wanted
-                .entry(last)
-                .or_default()
-                .push(("the final owner".into(), f.index.clone()));
-        }
-        Some(f) => {
-            return fail(
-                5,
-                format!(
-                    "the final owner is {} at segment {}, the log ends at {last}",
-                    f.phase,
-                    f.index.last_segment().0
-                ),
-            )
-        }
-        None => return fail(5, "no final owner".into()),
-    }
-    if let Some((&beyond, _)) = wanted.range(last + 1..).next() {
-        return fail(
-            5,
-            format!("state at segment {beyond} is beyond the log's end {last}"),
-        );
-    }
-    let mut replayed = Index::empty();
-    let compare = |at: u64, replayed: &Index| -> Result<(), InvariantViolation> {
-        for (who, idx) in wanted.get(&at).into_iter().flatten() {
-            if idx != replayed {
-                return fail(
-                    5,
-                    format!("{who} differs from a replay of the log's first {at} segments"),
-                );
-            }
-        }
-        Ok(())
-    };
-    compare(0, &replayed)?;
-    for (seg, hash) in log {
-        replayed
-            .apply_chained(seg, *hash)
-            .map_err(|e| InvariantViolation {
-                id: 2,
-                detail: format!("replay of slot {}: {}", seg.header.segment.0, e.reason),
-            })?;
-        compare(seg.header.segment.0, &replayed)?;
     }
     Ok(())
 }
@@ -627,6 +911,28 @@ fn holds(req: &Requirement, version: Seq, live: bool) -> bool {
         Requirement::Exists => live,
         Requirement::VersionIs(v) => version == *v,
     }
+}
+
+/// Spec section 5.3's validity, written out again: some update, and each put's metadata at
+/// most 4 KiB.
+fn valid(op: &Op) -> bool {
+    !op.updates.is_empty()
+        && op.updates.values().all(|u| match u {
+            Update::Put { metadata, .. } => {
+                metadata
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum::<usize>()
+                    <= MAX_METADATA_BYTES
+            }
+            Update::Delete => true,
+        })
+}
+
+/// `ns/<n>/blob/`, from core's blob key minus its 64-digit hash.
+fn blob_prefix(ns: &Namespace) -> String {
+    let k = keys::blob(ns, &[0; 32]);
+    k.as_str()[..k.as_str().len() - 64].to_string()
 }
 
 fn hex(b: &[u8]) -> String {

@@ -16,6 +16,7 @@ fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
         paths: 16,
         zombie: false,
         crash_rate: 0.0,
+        pause_rate: 0.0,
         max_resubmits: 0,
         max_steps: 1_000_000,
     }

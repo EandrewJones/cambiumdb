@@ -94,6 +94,7 @@ struct Totals {
     passed: u64,
     steps: u64,
     crashes: u64,
+    pauses: u64,
     resubmits: u64,
     committed: u64,
     conflicts: u64,
@@ -108,6 +109,7 @@ impl Totals {
         self.passed += 1;
         self.steps += r.steps;
         self.crashes += u64::from(r.crashes);
+        self.pauses += u64::from(r.pauses);
         self.resubmits += u64::from(r.resubmits);
         self.fenced += r.closed.len() as u64;
         for (_, o, _) in &r.acks {
@@ -154,10 +156,11 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
         args.jobs
     );
     println!(
-        "  steps {}, crashes {}, resubmits {}, closes {}; acks: committed {}, conflict {}, \
-         unknown {}, not-committed {}",
+        "  steps {}, crashes {}, pauses {}, resubmits {}, closes {}; acks: committed {}, \
+         conflict {}, unknown {}, not-committed {}",
         t.steps,
         t.crashes,
+        t.pauses,
         t.resubmits,
         t.fenced,
         t.committed,
@@ -196,13 +199,14 @@ fn replay(seed: u64, args: &Args) -> ExitCode {
     }
     let r = &run.report;
     println!(
-        "seed {seed}{}: steps {}, trace {}, acks {}, crashes {}, resubmits {}, lost {}, \
-         owners {}, closed {:?}",
+        "seed {seed}{}: steps {}, trace {}, acks {}, crashes {}, pauses {}, resubmits {}, \
+         lost {}, owners {}, closed {:?}",
         if args.zombie { " (zombie)" } else { "" },
         r.steps,
         r.trace_len,
         r.acks.len(),
         r.crashes,
+        r.pauses,
         r.resubmits,
         r.lost.len(),
         run.sim.owner_count(),
