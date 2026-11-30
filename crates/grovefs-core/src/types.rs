@@ -39,12 +39,25 @@ id_newtype! {
 
 /// `[a-z0-9._-]`, 1..=128 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Namespace(String);
+
+impl TryFrom<String> for Namespace {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Namespace::new(&s)
+    }
+}
 
 impl Namespace {
     pub fn new(s: &str) -> Result<Self, NameError> {
         if s.is_empty() || s.len() > 128 {
             return Err(NameError("namespace must be 1..=128 bytes".into()));
+        }
+        if s == "." || s.contains("..") {
+            return Err(NameError(
+                "namespace may not be \".\" or contain \"..\"".into(),
+            ));
         }
         if !s
             .bytes()
@@ -61,7 +74,15 @@ impl Namespace {
 
 /// 1..=1024 bytes, no "..", no leading '/'.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Path(String);
+
+impl TryFrom<String> for Path {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Path::new(&s)
+    }
+}
 
 impl Path {
     pub fn new(s: &str) -> Result<Self, NameError> {

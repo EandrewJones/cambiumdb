@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 #[test]
 fn namespace_rejects_uppercase_slash_and_empty() {
     assert!(Namespace::new("workspace-a.v2_1").is_ok());
-    for bad in ["", "A", "a/b", &"x".repeat(129)] {
+    for bad in ["", "A", "a/b", ".", "..", "a..b", &"x".repeat(129)] {
         assert!(Namespace::new(bad).is_err(), "{bad}");
     }
 }
@@ -68,5 +68,16 @@ fn op_validate_rejects_metadata_over_4kib() {
     op.updates.insert(Path::new("a").unwrap(), put(10));
     assert!(op.validate().is_ok());
     op.updates.insert(Path::new("a").unwrap(), put(4097));
+    assert!(op.validate().is_err());
+}
+#[test]
+fn op_validate_rejects_empty_updates() {
+    let op = Op {
+        op_id: OpId([0; 16]),
+        origin: "t".into(),
+        requirements: BTreeMap::new(),
+        updates: BTreeMap::new(),
+        reads: BTreeMap::new(),
+    };
     assert!(op.validate().is_err());
 }
