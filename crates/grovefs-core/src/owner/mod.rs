@@ -1,7 +1,18 @@
-//! The owner state machine. Stubs; Task 7 onwards fills the bodies.
+//! The owner: a sans-IO state machine that recovers a namespace and then serves it.
+//!
+//! The owner never performs I/O or reads a clock. It emits `Output::Storage` requests, each
+//! tagged with a fresh `ReqId`, and the driver feeds every response back exactly once. Retries,
+//! backoff (via `Output::WakeAt`) and ambiguity resolution all happen here.
+//!
+//! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic.
+mod recovery;
+mod state;
+
 use crate::index::Index;
-use crate::storage::{StorageRequest, StorageResponse};
+use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
+use state::{Backoff, Phase, Purpose, Timer};
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -31,34 +42,238 @@ pub trait StateMachine {
 }
 
 pub struct Owner {
-    _private: (),
+    config: OwnerConfig,
+    ns: Namespace,
+    instance: InstanceId,
+    /// Our claimed epoch; `Epoch(0)` until the claim succeeds.
+    epoch: Epoch,
+    index: Index,
+    phase: Phase,
+    now: Instant,
+    /// The `batch` half of the next writer token we freeze.
+    batch_counter: u64,
+    outbox: VecDeque<Output>,
+    next_req: u64,
+    /// Outstanding requests of the current phase, with the request itself for retries.
+    pending: BTreeMap<ReqId, (Purpose, StorageRequest)>,
+    timers: Vec<Timer>,
+    /// The last `WakeAt` emitted and not yet delivered as a `Tick`.
+    armed: Option<Instant>,
+    backoff: Backoff,
+    /// Submissions that arrived before the owner could serve them.
+    queued_submits: Vec<(Op, ClientTag)>,
 }
 
 impl Owner {
+    /// Creates an owner and starts recovery; the returned outputs are its first requests.
     pub fn new(
-        _config: OwnerConfig,
-        _namespace: Namespace,
-        _instance: InstanceId,
-        _now: Instant,
+        config: OwnerConfig,
+        namespace: Namespace,
+        instance: InstanceId,
+        now: Instant,
     ) -> (Owner, Vec<Output>) {
-        todo!("Task 7")
+        let mut owner = Owner::blank(
+            config,
+            namespace,
+            instance,
+            Index::empty(),
+            Phase::ClaimEpoch,
+            now,
+        );
+        owner.start_recovery();
+        owner.arm();
+        let initial = owner.outbox.drain(..).collect();
+        (owner, initial)
+    }
+
+    /// An owner that is already serving `index` under `epoch`, as if its fence were the
+    /// index's last segment. For tests of the serving phase.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_serving(
+        config: OwnerConfig,
+        ns: Namespace,
+        instance: InstanceId,
+        index: Index,
+        epoch: Epoch,
+        now: Instant,
+    ) -> Owner {
+        let fence_slot = index.last_segment();
+        let mut owner = Owner::blank(
+            config,
+            ns,
+            instance,
+            index,
+            Phase::Serving(state::ServingState { fence_slot }),
+            now,
+        );
+        owner.epoch = epoch;
+        owner
+    }
+
+    fn blank(
+        config: OwnerConfig,
+        ns: Namespace,
+        instance: InstanceId,
+        index: Index,
+        phase: Phase,
+        now: Instant,
+    ) -> Owner {
+        Owner {
+            config,
+            ns,
+            instance,
+            epoch: Epoch(0),
+            index,
+            phase,
+            now,
+            batch_counter: 0,
+            outbox: VecDeque::new(),
+            next_req: 0,
+            pending: BTreeMap::new(),
+            timers: Vec::new(),
+            armed: None,
+            backoff: Backoff::new(),
+            queued_submits: Vec::new(),
+        }
+    }
+
+    /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `serving` or `closed`.
+    pub fn phase_name(&self) -> &'static str {
+        self.phase.name()
     }
 
     pub fn index(&self) -> &Index {
-        todo!("Task 7")
+        &self.index
     }
 
-    pub fn outcome(&self, _op_id: &OpId) -> Option<Outcome> {
-        todo!("Task 7")
+    pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
+        self.index.outcomes().get(op_id).cloned()
+    }
+
+    // ---- plumbing shared by every phase -------------------------------------------------
+
+    fn send(&mut self, purpose: Purpose, request: StorageRequest) {
+        let req = ReqId(self.next_req);
+        self.next_req += 1;
+        self.pending.insert(req, (purpose, request.clone()));
+        self.outbox.push_back(Output::Storage { req, request });
+    }
+
+    /// Re-issues `request` after the current backoff delay.
+    fn send_later(&mut self, purpose: Purpose, request: StorageRequest) {
+        let delay = self.backoff.next(&self.config);
+        self.timers.push(Timer {
+            due: Instant(self.now.0.saturating_add(delay)),
+            purpose,
+            request,
+        });
+    }
+
+    fn fire_timers(&mut self) {
+        let now = self.now;
+        let (due, later): (Vec<Timer>, Vec<Timer>) = std::mem::take(&mut self.timers)
+            .into_iter()
+            .partition(|t| t.due <= now);
+        self.timers = later;
+        for t in due {
+            self.send(t.purpose, t.request);
+        }
+    }
+
+    /// Emits `WakeAt` for the earliest timer when it differs from the one already armed. The
+    /// driver keeps only the latest `WakeAt`, so the earliest is always the one re-emitted.
+    fn arm(&mut self) {
+        let Some(earliest) = self.timers.iter().map(|t| t.due).min() else {
+            return;
+        };
+        if self.armed != Some(earliest) {
+            self.armed = Some(earliest);
+            self.outbox.push_back(Output::WakeAt(earliest));
+        }
+    }
+
+    /// Switches phase, abandoning the previous phase's outstanding requests and timers.
+    fn enter(&mut self, phase: Phase) {
+        self.pending.clear();
+        self.timers.clear();
+        self.backoff.reset();
+        self.phase = phase;
+    }
+
+    /// Terminal. Every waiting submission is acked `NotCommitted` before `Closed` is emitted.
+    fn close(&mut self, reason: CloseReason) {
+        if matches!(self.phase, Phase::Closed) {
+            return;
+        }
+        for (_, tag) in std::mem::take(&mut self.queued_submits) {
+            self.outbox.push_back(Output::Ack {
+                tag,
+                outcome: Outcome::NotCommitted,
+            });
+        }
+        self.enter(Phase::Closed);
+        self.outbox.push_back(Output::Closed { reason });
+    }
+
+    /// Shared error policy for a List or Get: `Transient` and `Ambiguous` retry the same
+    /// request after backoff, `Permanent` closes. `None` means the caller should stop.
+    fn take_read<T>(
+        &mut self,
+        purpose: Purpose,
+        request: StorageRequest,
+        result: Result<T, StorageError>,
+    ) -> Option<T> {
+        match result {
+            Ok(v) => {
+                self.backoff.reset();
+                Some(v)
+            }
+            Err(StorageError::Transient | StorageError::Ambiguous) => {
+                self.send_later(purpose, request);
+                None
+            }
+            Err(StorageError::Permanent(m)) => {
+                self.close(CloseReason::StoragePermanent(m));
+                None
+            }
+        }
+    }
+
+    fn on_submit(&mut self, op: Op, tag: ClientTag) {
+        match self.phase {
+            Phase::Closed => self.outbox.push_back(Output::Ack {
+                tag,
+                outcome: Outcome::NotCommitted,
+            }),
+            // Recovering: held until serving starts. Serving: Task 8 takes these over.
+            _ => self.queued_submits.push((op, tag)),
+        }
+    }
+
+    fn on_storage(&mut self, req: ReqId, resp: StorageResponse) {
+        // Unknown ids belong to an abandoned phase (or a duplicate delivery): ignore them.
+        let Some((purpose, request)) = self.pending.remove(&req) else {
+            return;
+        };
+        self.on_recovery_response(purpose, request, resp);
     }
 }
 
 impl StateMachine for Owner {
-    fn handle(&mut self, _input: Input, _now: Instant) {
-        todo!("Task 7")
+    fn handle(&mut self, input: Input, now: Instant) {
+        self.now = self.now.max(now);
+        match input {
+            Input::Submit { op, tag } => self.on_submit(op, tag),
+            Input::Tick => self.armed = None,
+            Input::Storage { req, resp } => self.on_storage(req, resp),
+        }
+        if !matches!(self.phase, Phase::Closed) {
+            self.fire_timers();
+            self.arm();
+        }
     }
 
     fn poll(&mut self) -> Option<Output> {
-        todo!("Task 7")
+        self.outbox.pop_front()
     }
 }

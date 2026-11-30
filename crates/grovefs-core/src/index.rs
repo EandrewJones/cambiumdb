@@ -164,6 +164,21 @@ impl Index {
         Ok(())
     }
 
+    /// Applies the next segment of the hash chain: its `prev_hash` must equal `last_hash`, and
+    /// `hash` (the SHA-256 of its encoded bytes) becomes the new `last_hash`. On error the index
+    /// is unchanged.
+    pub fn apply_chained(&mut self, seg: &Segment, hash: [u8; 32]) -> Result<(), CorruptError> {
+        if seg.header.prev_hash != self.last_hash {
+            return Err(corrupt(format!(
+                "prev_hash mismatch at segment {}",
+                seg.header.segment.0
+            )));
+        }
+        self.apply_segment(seg)?;
+        self.last_hash = hash;
+        Ok(())
+    }
+
     pub fn last_seq(&self) -> Seq {
         self.last_seq
     }
@@ -222,14 +237,7 @@ pub fn replay(
         .as_ref()
         .map_or_else(Index::empty, Index::from_checkpoint);
     for (seg, hash) in segments {
-        if seg.header.prev_hash != index.last_hash() {
-            return Err(corrupt(format!(
-                "prev_hash mismatch at segment {}",
-                seg.header.segment.0
-            )));
-        }
-        index.apply_segment(&seg)?;
-        index.set_last_hash(hash);
+        index.apply_chained(&seg, hash)?;
     }
     Ok(index)
 }
