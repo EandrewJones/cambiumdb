@@ -11,20 +11,30 @@
 //! 2. `link()` it to the final path. `link` fails with `EEXIST` if the target exists, so exactly
 //!    one racing creator wins, and the object appears fully written or not at all (unlike a bare
 //!    `O_CREAT|O_EXCL`, which would expose a partially written file to readers);
-//! 3. unlink the temp name, then fsync the object's directory (and the parents of any
-//!    directories we created) so the new name survives a crash.
+//! 3. unlink the temp name, then fsync the object's directory and every ancestor directory's
+//!    entry up to `objects/`, so the new name survives a crash. This runs on every put that
+//!    reaches the `link`, including `AlreadyExists` and puts that found a directory made by a
+//!    racing writer, so a directory is never trusted to be durable just because it exists. A
+//!    process-local set remembers directories whose own entry is already synced.
+//!
+//! Temp names are unique per attempt (pid, nanosecond clock, counter) and created with
+//! `create_new`; a collision with a stale file retries under a new name and never deletes a file
+//! we did not create. `new()` clears `<root>/tmp`, so a root must have one live instance.
 //!
 //! A failure before the `link` did not take effect (`Permanent`). A failure after a successful
-//! `link` is reported as `Ambiguous`: the object is visible, but we cannot promise durability.
+//! `link` is `Ambiguous`: the object is visible, but we cannot promise durability. A failed
+//! sync on the `AlreadyExists` path is `Transient` (our put had no effect; retry is safe).
 use crate::Storage;
 use bytes::Bytes;
 use grovefs_core::conformance::slice_range;
 use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -32,6 +42,8 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct LocalFsStorage {
     objects: Arc<PathBuf>,
     tmp: Arc<PathBuf>,
+    /// Directories whose entry in their parent is known to be fsynced.
+    synced: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl LocalFsStorage {
@@ -39,11 +51,18 @@ impl LocalFsStorage {
         let objects = root.join("objects");
         let tmp = root.join("tmp");
         fs::create_dir_all(&objects)?;
+        // Stale temp files from a previous run are garbage; start clean.
+        match fs::remove_dir_all(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         fs::create_dir_all(&tmp)?;
         sync_dir(&root)?;
         Ok(LocalFsStorage {
             objects: Arc::new(objects),
             tmp: Arc::new(tmp),
+            synced: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -63,45 +82,71 @@ impl LocalFsStorage {
     fn put(&self, key: &Key, bytes: &[u8]) -> Result<PutOutcome, StorageError> {
         let dest = self.path_of(key)?;
         let perm = |e: io::Error| StorageError::Permanent(e.to_string());
-        let tmp_path = self.tmp.join(format!(
-            "{}-{}",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let write = || -> io::Result<()> {
-            let mut f = File::create_new(&tmp_path)?;
-            f.write_all(bytes)?;
-            f.sync_all()
-        };
-        if let Err(e) = write() {
+        let (tmp_path, mut f) = self.create_temp().map_err(perm)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(perm(e));
         }
+        drop(f);
         let parent = dest.parent().expect("object paths have a parent");
-        let created_dirs = match create_dirs(parent) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(perm(e));
-            }
-        };
+        if let Err(e) = fs::create_dir_all(parent) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(perm(e));
+        }
         let linked = fs::hard_link(&tmp_path, &dest);
         let _ = fs::remove_file(&tmp_path);
         match linked {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(PutOutcome::AlreadyExists),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self
+                .sync_ancestors(parent)
+                .map(|()| PutOutcome::AlreadyExists)
+                .map_err(|_| StorageError::Transient),
             Err(e) => Err(perm(e)),
-            Ok(()) => {
-                // The object is visible now; failing to make it durable leaves its fate unknown.
-                let durable = sync_dir(parent).and_then(|()| {
-                    created_dirs
-                        .iter()
-                        .try_for_each(|d| sync_dir(d.parent().unwrap_or(d)))
-                });
-                durable
-                    .map(|()| PutOutcome::Created)
-                    .map_err(|_| StorageError::Ambiguous)
+            // The object is visible now; failing to make it durable leaves its fate unknown.
+            Ok(()) => self
+                .sync_ancestors(parent)
+                .map(|()| PutOutcome::Created)
+                .map_err(|_| StorageError::Ambiguous),
+        }
+    }
+
+    /// Create a uniquely named temp file, retrying under a new name if one already exists.
+    fn create_temp(&self) -> io::Result<(PathBuf, File)> {
+        for _ in 0..16 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = self.tmp.join(format!(
+                "{}-{nanos}-{}",
+                std::process::id(),
+                TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            match File::create_new(&path) {
+                Ok(f) => return Ok((path, f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
         }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not find an unused temp name",
+        ))
+    }
+
+    /// Make the entries on the path to `parent` durable: the file's own entry (in `parent`),
+    /// then each directory's entry in its parent, from `parent` up to `objects/`. Directories
+    /// already synced by this process are skipped.
+    fn sync_ancestors(&self, parent: &Path) -> io::Result<()> {
+        sync_dir(parent)?;
+        let mut dir = parent;
+        while dir != self.objects.as_path() {
+            let up = dir.parent().expect("under objects/");
+            if !self.synced.lock().unwrap().contains(dir) {
+                sync_dir(up)?;
+                self.synced.lock().unwrap().insert(dir.to_path_buf());
+            }
+            dir = up;
+        }
+        Ok(())
     }
 
     fn get(
@@ -168,21 +213,6 @@ impl LocalFsStorage {
         }
         Ok(out)
     }
-}
-
-/// Create `dir` and its missing ancestors; return the ones we created.
-fn create_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut missing = Vec::new();
-    let mut cur = Some(dir);
-    while let Some(d) = cur {
-        if d.exists() {
-            break;
-        }
-        missing.push(d.to_path_buf());
-        cur = d.parent();
-    }
-    fs::create_dir_all(dir)?;
-    Ok(missing)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

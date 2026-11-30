@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use grovefs_core::conformance::{check, TraceEvent};
+use grovefs_core::conformance::{check, slice_range, TraceEvent};
 use grovefs_core::storage::{
     Key, PutOutcome, StorageError, StorageRequest as Rq, StorageResponse as Rs,
 };
@@ -135,4 +135,79 @@ fn ambiguous_then_flipflop_gets_violates_property_6() {
         get("p/a", Some(0..1), Some(b"x"), 8, 9),
     ];
     assert_eq!(check(&t), Ok(()));
+}
+
+#[test]
+fn get_of_bytes_no_put_wrote_violates_property_5() {
+    let t = vec![
+        put("p/a", b"x", Err(StorageError::Transient), 0, 1),
+        get("p/a", None, Some(b"x"), 2, 3),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 5);
+}
+
+#[test]
+fn get_flip_flop_violates_property_7() {
+    let t = vec![
+        put("p/a", b"x", C, 0, 10),
+        get("p/a", None, Some(b"x"), 1, 2),
+        get("p/a", None, None, 3, 4),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 7);
+}
+
+#[test]
+fn list_then_missing_violates_property_7() {
+    let t = vec![
+        put("p/a", b"x", C, 0, 10),
+        list("p/", &["p/a"], 1, 2),
+        list("p/", &[], 3, 4),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 7);
+    let t = vec![
+        put("p/a", b"x", C, 0, 10),
+        list("p/", &["p/a"], 1, 2),
+        get("p/a", None, None, 3, 4),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 7);
+}
+
+#[test]
+fn ambiguous_window_not_cut_by_already_exists() {
+    let t = vec![
+        put("p/a", b"x", Err(StorageError::Ambiguous), 0, 5),
+        get("p/a", None, None, 6, 7),
+        put("p/a", b"y", Ok(PutOutcome::AlreadyExists), 8, 9),
+        get("p/a", None, Some(b"x"), 10, 11),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 6);
+}
+
+#[test]
+fn ambiguous_after_existing_key_allows_existing_bytes() {
+    let t = vec![
+        put("p/a", b"X", C, 0, 1),
+        put("p/a", b"Y", Err(StorageError::Ambiguous), 2, 3),
+        get("p/a", None, Some(b"X"), 4, 5),
+        get("p/a", None, Some(b"X"), 6, 7),
+    ];
+    assert_eq!(check(&t), Ok(()));
+    let t = vec![
+        put("p/a", b"X", Err(StorageError::Ambiguous), 0, 1),
+        put("p/a", b"Y", Err(StorageError::Ambiguous), 2, 3),
+        get("p/a", None, Some(b"X"), 4, 5),
+    ];
+    assert_eq!(check(&t), Ok(()));
+}
+
+#[test]
+fn slice_range_edges() {
+    let b = b"hello";
+    assert_eq!(slice_range(b, &None), b"hello");
+    assert_eq!(slice_range(b, &Some(0..0)), b"");
+    assert_eq!(slice_range(b, &Some(9..12)), b"");
+    #[allow(clippy::reversed_empty_ranges)]
+    let reversed = Some(3..1);
+    assert_eq!(slice_range(b, &reversed), b"");
+    assert_eq!(slice_range(b, &Some(3..99)), b"lo");
 }
