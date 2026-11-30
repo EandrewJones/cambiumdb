@@ -9,7 +9,3 @@ publish = false
 grovefs-core = { path = "../grovefs-core" }
 bytes = "1"
 rand_chacha = "0.9"
-
-[features]
-# Enables the test that needs `grovefs_core::conformance::check` (Task 4). Remove at merge.
-conformance-check = []

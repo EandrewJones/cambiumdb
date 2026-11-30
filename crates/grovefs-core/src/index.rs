@@ -234,34 +234,18 @@ pub fn replay(
     Ok(index)
 }
 
-// TODO(merge): use keys::log / keys::blob once Task 2 lands
-fn log_key(ns: &Namespace, segment: SegNo) -> String {
-    format!("ns/{}/log/{:020}", ns.as_str(), segment.0)
-}
-
-// TODO(merge): use keys::log / keys::blob once Task 2 lands
-fn blob_key(ns: &Namespace, hash: &[u8; 32]) -> String {
-    use std::fmt::Write;
-    let mut s = format!("ns/{}/blob/", ns.as_str());
-    for b in hash {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 /// The single layout-to-key mapping: where to fetch an entry's bytes, and which byte range.
 /// `None` for a tombstone.
 pub fn fetch_for(ns: &Namespace, entry: &Entry) -> Option<(Key, Option<Range<u64>>)> {
     let (key, range) = match &entry.location {
         Location::Inline { segment, range } => (
-            log_key(ns, *segment),
+            crate::keys::log(ns, *segment),
             Some(u64::from(range.start)..u64::from(range.end)),
         ),
-        Location::Blob { hash } => (blob_key(ns, hash), None),
+        Location::Blob { hash } => (crate::keys::blob(ns, hash), None),
         Location::Tombstone => return None,
     };
-    // Namespace is validated, so the key is always within Key's limits.
-    Key::new(key).ok().map(|k| (k, range))
+    Some((key, range))
 }
 
 impl Default for Index {

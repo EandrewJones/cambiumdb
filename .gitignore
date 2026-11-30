@@ -2,3 +2,4 @@
 /.protoc/
 .env
 .superpowers/
+.claude/worktrees/

@@ -233,9 +233,7 @@ fn step_cap_stops_run() {
     assert!(report.hit_step_cap);
 }
 
-#[cfg(feature = "conformance-check")]
 #[test]
-#[ignore = "enable after Task 4 merges"]
 fn model_trace_passes_conformance_check() {
     let sim = run(42, 500, some_faults());
     assert_eq!(sim.trace().len(), 500);
