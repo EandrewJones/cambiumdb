@@ -68,27 +68,17 @@ impl Index {
         self.entries.get(path).map_or(Seq(0), |e| e.version)
     }
 
-    pub fn check(&self, path: &Path, req: &Requirement) -> Result<(), FailedRequirement> {
-        let actual = self.version(path);
-        let live = self
-            .entries
-            .get(path)
-            .is_some_and(|e| e.location != Location::Tombstone);
-        let holds = match req {
-            Requirement::Absent => !live,
-            Requirement::Exists => live,
-            Requirement::VersionIs(v) => actual == *v,
-        };
-        if holds {
-            Ok(())
-        } else {
-            Err(FailedRequirement {
-                path: path.clone(),
-                required: *req,
-                actual,
-                actual_live: live,
-            })
+    /// The path's version and whether it is live (written and not deleted).
+    pub fn state(&self, path: &Path) -> (Seq, bool) {
+        match self.entries.get(path) {
+            None => (Seq(0), false),
+            Some(e) => (e.version, e.location != Location::Tombstone),
         }
+    }
+
+    pub fn check(&self, path: &Path, req: &Requirement) -> Result<(), FailedRequirement> {
+        let (actual, live) = self.state(path);
+        check_requirement(path, req, actual, live)
     }
 
     /// Applies one segment. Only `Committed` entries change paths; every entry records an
@@ -196,6 +186,32 @@ impl Index {
     }
     pub fn outcomes(&self) -> &BTreeMap<OpId, Outcome> {
         &self.outcomes
+    }
+}
+
+/// Requirement semantics (spec section 5.3) for a path at `actual` that is `live` or not:
+/// `Absent` holds for never-written or deleted paths, `Exists` only for live ones, and
+/// `VersionIs(v)` compares by equality (0 for never written, a tombstone's own seq).
+pub fn check_requirement(
+    path: &Path,
+    req: &Requirement,
+    actual: Seq,
+    live: bool,
+) -> Result<(), FailedRequirement> {
+    let holds = match req {
+        Requirement::Absent => !live,
+        Requirement::Exists => live,
+        Requirement::VersionIs(v) => actual == *v,
+    };
+    if holds {
+        Ok(())
+    } else {
+        Err(FailedRequirement {
+            path: path.clone(),
+            required: *req,
+            actual,
+            actual_live: live,
+        })
     }
 }
 

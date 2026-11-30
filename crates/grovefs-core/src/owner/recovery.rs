@@ -1,7 +1,7 @@
 //! Recovery, S1-S4 (spec section 5.5): claim an epoch, load the latest checkpoint, probe and
 //! replay the log tail, then write a fence segment.
 use super::state::{FenceState, Phase, ProbeState, Purpose, ServingState};
-use super::{CloseReason, Owner};
+use super::{corrupt, mismatched, CloseReason, Owner};
 use crate::encoding::{decode_checkpoint, decode_segment, encode_segment, segment_hash};
 use crate::index::Index;
 use crate::keys;
@@ -19,14 +19,6 @@ fn epoch_record(instance: InstanceId) -> Bytes {
     b.push(EPOCH_VERSION);
     b.extend_from_slice(&instance.0);
     Bytes::from(b)
-}
-
-fn corrupt(reason: impl Into<String>) -> CloseReason {
-    CloseReason::Corrupt(reason.into())
-}
-
-fn mismatched() -> CloseReason {
-    CloseReason::StoragePermanent("response kind does not match request".into())
 }
 
 /// What a slot holds, once its bytes decode and belong to this namespace and slot.
@@ -494,6 +486,7 @@ impl Owner {
         if let Err(e) = self.index.apply_chained(&segment, hash) {
             return self.close(corrupt(e.reason));
         }
-        self.enter(Phase::Serving(ServingState { fence_slot: slot }));
+        self.enter(Phase::Serving(Box::new(ServingState::new(slot))));
+        self.start_serving();
     }
 }

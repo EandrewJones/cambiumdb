@@ -4,7 +4,9 @@
 //! tagged with a fresh `ReqId`, and the driver feeds every response back exactly once. Retries,
 //! backoff (via `Output::WakeAt`) and ambiguity resolution all happen here.
 //!
-//! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic.
+//! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic,
+//! `commit` serving (S5-S8: group commit, blobs, acks, exactly-once).
+mod commit;
 mod recovery;
 mod state;
 
@@ -60,8 +62,9 @@ pub struct Owner {
     /// The last `WakeAt` emitted and not yet delivered as a `Tick`.
     armed: Option<Instant>,
     backoff: Backoff,
-    /// Submissions that arrived before the owner could serve them.
-    queued_submits: Vec<(Op, ClientTag)>,
+    /// Submissions not yet admitted, in arrival order: those that arrived during recovery,
+    /// and, while serving, those that did not fit the building batch while one is in flight.
+    queued_submits: VecDeque<(Op, ClientTag)>,
 }
 
 impl Owner {
@@ -103,7 +106,7 @@ impl Owner {
             ns,
             instance,
             index,
-            Phase::Serving(state::ServingState { fence_slot }),
+            Phase::Serving(Box::new(state::ServingState::new(fence_slot))),
             now,
         );
         owner.epoch = epoch;
@@ -133,7 +136,7 @@ impl Owner {
             timers: Vec::new(),
             armed: None,
             backoff: Backoff::new(),
-            queued_submits: Vec::new(),
+            queued_submits: VecDeque::new(),
         }
     }
 
@@ -146,6 +149,8 @@ impl Owner {
         &self.index
     }
 
+    /// The durable outcome of `op_id`: `Committed` or `Conflict` once the segment recording it
+    /// is durable (or was found in the log). `None` for an op that is unknown or still pending.
     pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
         self.index.outcomes().get(op_id).cloned()
     }
@@ -183,7 +188,13 @@ impl Owner {
     /// Emits `WakeAt` for the earliest timer when it differs from the one already armed. The
     /// driver keeps only the latest `WakeAt`, so the earliest is always the one re-emitted.
     fn arm(&mut self) {
-        let Some(earliest) = self.timers.iter().map(|t| t.due).min() else {
+        let Some(earliest) = self
+            .timers
+            .iter()
+            .map(|t| t.due)
+            .chain(self.window_wake())
+            .min()
+        else {
             return;
         };
         if self.armed != Some(earliest) {
@@ -205,6 +216,7 @@ impl Owner {
         if matches!(self.phase, Phase::Closed) {
             return;
         }
+        self.ack_pending_on_close();
         for (_, tag) in std::mem::take(&mut self.queued_submits) {
             self.outbox.push_back(Output::Ack {
                 tag,
@@ -246,8 +258,9 @@ impl Owner {
                 tag,
                 outcome: Outcome::NotCommitted,
             }),
-            // Recovering: held until serving starts. Serving: Task 8 takes these over.
-            _ => self.queued_submits.push((op, tag)),
+            Phase::Serving(_) => self.on_serving_submit(op, tag),
+            // Recovering: held until serving starts.
+            _ => self.queued_submits.push_back((op, tag)),
         }
     }
 
@@ -256,8 +269,20 @@ impl Owner {
         let Some((purpose, request)) = self.pending.remove(&req) else {
             return;
         };
-        self.on_recovery_response(purpose, request, resp);
+        if matches!(self.phase, Phase::Serving(_)) {
+            self.on_serving_response(purpose, request, resp);
+        } else {
+            self.on_recovery_response(purpose, request, resp);
+        }
     }
+}
+
+fn corrupt(reason: impl Into<String>) -> CloseReason {
+    CloseReason::Corrupt(reason.into())
+}
+
+fn mismatched() -> CloseReason {
+    CloseReason::StoragePermanent("response kind does not match request".into())
 }
 
 impl StateMachine for Owner {
@@ -270,6 +295,7 @@ impl StateMachine for Owner {
         }
         if !matches!(self.phase, Phase::Closed) {
             self.fire_timers();
+            self.serving_pump();
             self.arm();
         }
     }

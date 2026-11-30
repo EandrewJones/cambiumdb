@@ -17,9 +17,8 @@ pub(crate) enum Phase {
     ProbeTail(ProbeState),
     /// S4: put our empty fence segment at the next slot.
     WriteFence(FenceState),
-    // Read from Task 8 on (batching) and by the slot rule (Task 9).
-    #[allow(dead_code)]
-    Serving(ServingState),
+    /// S5-S8: group commit (see `commit`).
+    Serving(Box<ServingState>),
     Closed,
 }
 
@@ -46,8 +45,10 @@ pub(crate) enum Purpose {
     ListCheckpoints,
     GetCheckpoint(SegNo),
     Probe(SegNo),
-    /// A segment put at a slot (the fence, during recovery).
+    /// A segment put at a slot: the fence during recovery, a batch while serving.
     PutSegment(SegNo),
+    /// A content-addressed blob put, by SHA-256, ahead of the segment that references it.
+    PutBlob([u8; 32]),
     /// The slot rule's Get after a non-`Created` segment put.
     GetSlot(SegNo),
 }
@@ -123,9 +124,92 @@ pub(crate) struct FenceState {
     pub(crate) hash: [u8; 32],
 }
 
-/// Serving state. Task 8 adds batching; `fence_slot` lets the slot rule tell a zombie that won
-/// a slot before our fence (absorb) from one after it (impossible).
+/// Serving state: at most one building batch and at most one batch in flight.
+///
+/// Every op that is pending (in either batch) has an entry in `waiters`, which is therefore
+/// also the set of pending `op_id`s: a duplicate attaches its tag there and never enters a
+/// batch. An op leaves `waiters` exactly when it is acked.
 pub(crate) struct ServingState {
+    /// Lets the slot rule (Task 9) tell a zombie that won a slot before our fence (absorb)
+    /// from one after it (impossible).
     #[allow(dead_code)]
     pub(crate) fence_slot: SegNo,
+    pub(crate) building: Batch,
+    pub(crate) inflight: Option<InFlight>,
+    /// Pending op_id -> the client tags to ack once its outcome is durable (the original's
+    /// tag first, then any duplicates' in arrival order).
+    pub(crate) waiters: BTreeMap<OpId, Vec<ClientTag>>,
+}
+
+impl ServingState {
+    pub(crate) fn new(fence_slot: SegNo) -> Self {
+        ServingState {
+            fence_slot,
+            building: Batch::default(),
+            inflight: None,
+            waiters: BTreeMap::new(),
+        }
+    }
+}
+
+/// A path's state as seen by requirement checks: its version and whether it is live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathState {
+    pub(crate) version: Seq,
+    pub(crate) live: bool,
+}
+
+/// The validation verdict for an op, decided on arrival. Task 9 may flip it when a zombie's
+/// segment is absorbed, so the op itself is kept alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Commit,
+    Reject(ConflictRecord),
+}
+
+pub(crate) struct BatchOp {
+    pub(crate) op: Op,
+    pub(crate) verdict: Verdict,
+}
+
+/// The batch accepting ops. Seqs are provisional here; they are assigned when it is frozen.
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub(crate) ops: Vec<BatchOp>,
+    /// Estimated encoded size, checked against `max_batch_bytes`.
+    pub(crate) bytes: u64,
+    /// Ops with a `Commit` verdict.
+    pub(crate) committed: u64,
+    /// The state of every path this batch's committed ops write, as of its last such op.
+    pub(crate) overlay: BTreeMap<Path, PathState>,
+    /// When the window closes: set by the first op.
+    pub(crate) due: Option<Instant>,
+}
+
+impl Batch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// The frozen batch: blobs being stored, then its segment put. Its bytes never change once the
+/// segment put is first issued.
+pub(crate) struct InFlight {
+    pub(crate) slot: SegNo,
+    /// The frozen ops, kept for Task 9's revalidation and for acks on close.
+    pub(crate) ops: Vec<BatchOp>,
+    pub(crate) overlay: BTreeMap<Path, PathState>,
+    /// The segment with final seqs; inline ranges are filled in when it is encoded.
+    pub(crate) segment: Segment,
+    /// Blobs not yet stored. The segment put waits until this is empty.
+    pub(crate) blobs_pending: BTreeSet<[u8; 32]>,
+    /// Set when the segment put is first issued.
+    pub(crate) put: Option<FrozenPut>,
+}
+
+/// An encoded segment: the bytes put, their hash, and the range-filled segment for the index.
+pub(crate) struct FrozenPut {
+    pub(crate) bytes: Bytes,
+    pub(crate) hash: [u8; 32],
+    pub(crate) filled: Segment,
 }
