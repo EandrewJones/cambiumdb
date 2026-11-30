@@ -160,8 +160,15 @@ pub struct ConflictRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
-    Committed { seq: Seq },
-    Conflict { record: ConflictRecord },
+    Committed {
+        seq: Seq,
+    },
+    /// A requirement failed. Like `Committed`, this is the op id's stored outcome: resubmitting
+    /// the same id returns this `Conflict` again, so a retry after updating the requirements
+    /// needs a fresh op id (`OpBuilder::with_new_id` in the engine).
+    Conflict {
+        record: ConflictRecord,
+    },
     NotCommitted,
     Unknown,
 }

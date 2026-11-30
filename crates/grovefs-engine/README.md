@@ -29,7 +29,9 @@ let outcome = ns.submit(op).await.unwrap();
 let stale = OpBuilder::new("bob")
     .require("notes/a.txt", Requirement::Absent)
     .put("notes/a.txt", Bytes::from("x"), Metadata::new());
-let conflict = ns.submit(stale).await.unwrap();
+let conflict = ns.submit(stale.clone()).await.unwrap();
+// A conflict consumes the op id: retry with `stale.with_new_id()` after fixing the
+// requirements. After `Unknown` or `SubmitError::Closed`, resubmit with the same id instead.
 # let _ = (outcome, conflict);
 # }
 ```

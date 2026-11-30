@@ -57,6 +57,9 @@ pub enum SubmitError {
     /// A bad path, no updates, or metadata over 4 KiB. Nothing was sent.
     #[error(transparent)]
     Invalid(NameError),
+    /// The owner closed before the op was answered. **The outcome is unknown**: the op may
+    /// have committed. Resubmit the same op (same id, e.g. a clone of the builder) to a live
+    /// owner; exactly-once returns the original outcome if it did commit.
     #[error(transparent)]
     Closed(Closed),
 }
@@ -472,6 +475,20 @@ impl Engine {
 /// The op id is fixed when the builder is created (random unless `.op_id(..)` replaces it), so
 /// a clone resubmits the same op: after `Outcome::Unknown`, `submit(op.clone())` (to this or a
 /// new owner) returns the original outcome and never commits twice.
+///
+/// # Retrying
+///
+/// Exactly-once stores the first definitive outcome of an op id, and that includes
+/// `Outcome::Conflict`. So the retry rule depends on the outcome:
+///
+/// - `Unknown`, `Outcome::NotCommitted` and `SubmitError::Closed`: keep the same id. Resubmit
+///   the same op (`op.clone()`) to a live owner; if it had committed, the stored outcome comes
+///   back, and if not, it is evaluated now.
+/// - `Conflict`: the id is consumed. Resubmitting it returns the stored `Conflict` again, with
+///   its stale `actual` versions, and never re-evaluates the requirements. Retry with
+///   [`with_new_id`](OpBuilder::with_new_id) after updating the requirements.
+///
+/// `Clone` copies the id; it does not make a new op.
 #[derive(Debug, Clone)]
 pub struct OpBuilder {
     origin: String,
@@ -495,6 +512,14 @@ impl OpBuilder {
     /// The id this op will be submitted with, for `NamespaceHandle::outcome`.
     pub fn id(&self) -> OpId {
         self.op_id
+    }
+
+    /// This builder's content with a new random op id, for retrying after `Outcome::Conflict`
+    /// (which consumes the old id). Do not use it to retry after `Unknown`: that would commit
+    /// twice if the first attempt landed.
+    pub fn with_new_id(mut self) -> OpBuilder {
+        self.op_id = random_op_id();
+        self
     }
 
     /// Use this id instead of the random one, to resubmit safely across processes.

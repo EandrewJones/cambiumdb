@@ -232,6 +232,30 @@ async fn conflict_outcome_names_failed_path() {
 }
 
 #[tokio::test]
+async fn retry_after_conflict_needs_a_fresh_op_id() {
+    let (engine, _) = engine();
+    let ns = engine.open("conflict-retry").await.unwrap();
+    let wants_a = put("x", b"v").require("a", Requirement::Exists);
+    let first = ns.submit(wants_a.clone()).await.unwrap();
+    assert!(matches!(first, Outcome::Conflict { .. }));
+
+    // Make the requirement true, then retry.
+    ns.submit(put("a", b"1")).await.unwrap();
+
+    // Same id: the stored Conflict is returned, the requirement is not re-evaluated.
+    let same = ns.submit(wants_a.clone()).await.unwrap();
+    assert_eq!(same, first);
+    assert_eq!(ns.read("x").await.unwrap(), None);
+
+    // A fresh id re-evaluates, and commits.
+    let fresh = wants_a.clone().with_new_id();
+    assert_ne!(fresh.id(), wants_a.id());
+    let out = ns.submit(fresh).await.unwrap();
+    assert!(matches!(out, Outcome::Committed { .. }), "got {out:?}");
+    assert!(ns.read("x").await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn state_at_returns_past_value_after_overwrite() {
     let config = OwnerConfig {
         checkpoint_every_segments: 2,
