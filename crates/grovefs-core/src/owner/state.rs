@@ -60,7 +60,7 @@ pub(crate) struct Timer {
 }
 
 /// Retry delay: starts at `backoff_initial_us`, doubles up to `backoff_max_us`, and resets on
-/// any successful storage response.
+/// progress (a phase change or a replayed probe slot), never merely on a successful response.
 pub(crate) struct Backoff {
     next_us: Option<u64>,
 }

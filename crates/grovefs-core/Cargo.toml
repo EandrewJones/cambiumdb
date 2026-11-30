@@ -18,4 +18,5 @@ thiserror = "2"
 test-support = []
 
 [dev-dependencies]
+# Self dependency: turns on `test-support` for this crate's own integration tests (`tests/`).
 grovefs-core = { path = ".", features = ["test-support"] }

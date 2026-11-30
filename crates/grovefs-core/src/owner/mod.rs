@@ -217,6 +217,10 @@ impl Owner {
 
     /// Shared error policy for a List or Get: `Transient` and `Ambiguous` retry the same
     /// request after backoff, `Permanent` closes. `None` means the caller should stop.
+    ///
+    /// A successful read does not reset the backoff: in a retry loop (put, read the slot,
+    /// re-put) the read succeeds every time, and the delay must still grow. The backoff resets
+    /// only on progress: a phase change or a replayed probe slot.
     fn take_read<T>(
         &mut self,
         purpose: Purpose,
@@ -224,10 +228,7 @@ impl Owner {
         result: Result<T, StorageError>,
     ) -> Option<T> {
         match result {
-            Ok(v) => {
-                self.backoff.reset();
-                Some(v)
-            }
+            Ok(v) => Some(v),
             Err(StorageError::Transient | StorageError::Ambiguous) => {
                 self.send_later(purpose, request);
                 None

@@ -578,3 +578,158 @@ fn checkpoint_from_higher_epoch_closes_fenced() {
     assert_eq!(s.closed, Some(CloseReason::Fenced));
     assert_eq!(owner.phase_name(), "closed");
 }
+
+/// Gaps between successive `WakeAt`s, starting from time 0. Every storage answer is instant in
+/// `ScriptedStorage`, so each gap is exactly one backoff delay.
+fn wake_gaps_ms(s: &ScriptedStorage) -> Vec<u64> {
+    let mut prev = 0;
+    s.wakes
+        .iter()
+        .map(|w| {
+            let gap = w.0 - prev;
+            prev = w.0;
+            gap / 1000
+        })
+        .collect()
+}
+
+#[test]
+fn fence_put_always_ambiguous_backoff_doubles_to_cap() {
+    let mut s = ScriptedStorage::new();
+    let k = keys::log(&ns(), SegNo(1));
+    s.on_times(
+        move |r| is_put_to(r, &k),
+        StorageResponse::Put(Err(StorageError::Ambiguous)),
+        10,
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_serving(&owner, &s);
+    assert_eq!(
+        wake_gaps_ms(&s),
+        vec![10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000]
+    );
+    assert_eq!(
+        s.count_issued(|r| is_put_to(r, &keys::log(&ns(), SegNo(1)))),
+        11
+    );
+}
+
+#[test]
+fn epoch_claim_always_ambiguous_backs_off() {
+    let mut s = ScriptedStorage::new();
+    let k = keys::epoch(&ns(), Epoch(1));
+    s.on_times(
+        move |r| is_put_to(r, &k),
+        StorageResponse::Put(Err(StorageError::Ambiguous)),
+        6,
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_serving(&owner, &s);
+    assert_eq!(wake_gaps_ms(&s), vec![10, 20, 40, 80, 160, 320]);
+    assert_eq!(
+        s.count_issued(|r| is_list_of(r, &keys::epoch_prefix(&ns()))),
+        7
+    );
+    assert_eq!(fence_at(&s, 1).header.epoch, Epoch(1));
+}
+
+#[test]
+fn listed_checkpoint_missing_is_corrupt() {
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.on(
+        |r| is_list_of(r, &keys::ckpt_prefix(&ns())),
+        Action::Respond(StorageResponse::List(Ok(vec![keys::ckpt(&ns(), SegNo(5))]))),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+}
+
+#[test]
+fn own_epoch_in_tail_is_corrupt() {
+    // epoch/1 exists, so we claim 2; the tail already holds an epoch-2 segment.
+    let log = build_log(
+        &ns(),
+        &[
+            SegSpec::puts(1, vec![(1, "a", b"1")]),
+            SegSpec::puts(2, vec![(2, "a", b"2")]),
+        ],
+    );
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.insert_log(&ns(), &log);
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert!(!s.objects.contains_key(&keys::log(&ns(), SegNo(3))));
+}
+
+#[test]
+fn fence_transient_reads_slot_then_reputs() {
+    let mut s = ScriptedStorage::new();
+    let k = keys::log(&ns(), SegNo(1));
+    let kc = k.clone();
+    s.on(
+        move |r| is_put_to(r, &kc),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Transient))),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_serving(&owner, &s);
+    // One Get from the probe (slot 1 was empty), one from the slot rule.
+    assert_eq!(
+        s.count_issued(|r| is_get_of(r, &k)),
+        2,
+        "slot rule read the slot"
+    );
+    assert_eq!(s.count_issued(|r| is_put_to(r, &k)), 2);
+    assert_eq!(wake_gaps_ms(&s), vec![10]);
+    assert_eq!(owner.index().last_segment(), SegNo(1));
+}
+
+#[test]
+fn growing_segments_under_reverse_order_drop_and_refetch_within_budget() {
+    const KIB: usize = 1 << 10;
+    let big = Bytes::from(vec![5u8; 20 * KIB]);
+    let mut specs: Vec<SegSpec> = (0..5)
+        .map(|i| SegSpec::puts(1, vec![(i as u8, "small", b"s")]))
+        .collect();
+    specs.extend((5..15).map(|i| SegSpec {
+        epoch: 1,
+        writer: ZOMBIE,
+        puts: vec![(i as u8, "big", big.clone())],
+    }));
+    let log = build_log(&ns(), &specs);
+    let mut s = ScriptedStorage::new();
+    s.order = Order::ReverseBatch;
+    s.insert_epochs(&ns(), &[1]);
+    s.insert_log(&ns(), &log);
+    let config = OwnerConfig {
+        probe_bytes: 64 * KIB as u64,
+        ..cfg()
+    };
+    // The owner's debug_assert checks the buffer bound at every admission.
+    let owner = s.start(config, &ns(), US);
+    assert_serving(&owner, &s);
+    assert_same_entries(
+        owner.index(),
+        &replay_all(&log),
+        &BTreeSet::from(["small", "big"]),
+    );
+    assert_eq!(owner.index().last_segment(), SegNo(16));
+    let refetched = (1..=15)
+        .filter(|&slot| s.count_issued(|r| is_get_of(r, &keys::log(&ns(), SegNo(slot)))) > 1)
+        .count();
+    assert!(
+        refetched > 0,
+        "the backstop dropped and refetched some slot"
+    );
+}

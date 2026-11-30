@@ -57,11 +57,18 @@ impl Owner {
             (Purpose::PutEpoch(e), StorageResponse::Put(r)) => self.on_put_epoch(e, request, r),
             (Purpose::GetEpoch(e), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
-                    if got.as_deref() == Some(&epoch_record(self.instance)[..]) {
-                        self.claimed(e);
-                    } else {
-                        // Not ours (a rival's, or nothing landed): look again.
-                        self.list_epochs();
+                    match got {
+                        Some(b) if b[..] == epoch_record(self.instance)[..] => self.claimed(e),
+                        // A rival holds it: they made progress, so look again at once.
+                        Some(_) => self.list_epochs(),
+                        // Nothing landed: claim again, after backoff, so a store that keeps
+                        // answering Ambiguous is not hammered.
+                        None => self.send_later(
+                            Purpose::ListEpochs,
+                            StorageRequest::List {
+                                prefix: keys::epoch_prefix(&self.ns),
+                            },
+                        ),
                     }
                 }
             }
@@ -222,6 +229,13 @@ impl Owner {
             let Phase::ProbeTail(p) = &mut self.phase else {
                 return;
             };
+            // `next_replay` is never buffered (it replays on arrival), so the buffer alone must
+            // respect the budget.
+            debug_assert!(
+                p.buffered_bytes <= budget && !p.buffer.contains_key(&next_replay),
+                "probe buffer {} over budget {budget}",
+                p.buffered_bytes
+            );
             if p.outstanding.len() >= window {
                 return;
             }
@@ -346,7 +360,9 @@ impl Owner {
         self.check_epoch(seg.header.epoch)?;
         self.index
             .apply_chained(&seg, segment_hash(bytes))
-            .map_err(|e| corrupt(e.reason))
+            .map_err(|e| corrupt(e.reason))?;
+        self.backoff.reset();
+        Ok(())
     }
 
     // ---- S4: write the fence --------------------------------------------------------------

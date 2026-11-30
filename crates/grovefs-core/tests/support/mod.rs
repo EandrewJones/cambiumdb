@@ -39,6 +39,8 @@ pub enum Action {
 struct Override {
     matcher: Matcher,
     action: Option<Action>,
+    /// Further matches that repeat a `Respond` action after this one.
+    repeats: usize,
 }
 
 pub struct ScriptedStorage {
@@ -96,6 +98,24 @@ impl ScriptedStorage {
         self.overrides.push(Override {
             matcher: Box::new(matcher),
             action: Some(action),
+            repeats: 0,
+        });
+        self
+    }
+
+    /// Answers the first `times` requests matching `matcher` with `resp`, without touching the
+    /// store.
+    pub fn on_times(
+        &mut self,
+        matcher: impl FnMut(&StorageRequest) -> bool + 'static,
+        resp: StorageResponse,
+        times: usize,
+    ) -> &mut Self {
+        assert!(times > 0);
+        self.overrides.push(Override {
+            matcher: Box::new(matcher),
+            action: Some(Action::Respond(resp)),
+            repeats: times - 1,
         });
         self
     }
@@ -197,7 +217,11 @@ impl ScriptedStorage {
 
     /// `None` when the request is held.
     fn execute(&mut self, req: ReqId, request: &StorageRequest) -> Option<StorageResponse> {
-        let action = self.overrides.iter_mut().find_map(|o| match o.action {
+        let action = self.overrides.iter_mut().find_map(|o| match &o.action {
+            Some(Action::Respond(resp)) if o.repeats > 0 && (o.matcher)(request) => {
+                o.repeats -= 1;
+                Some(Action::Respond(resp.clone()))
+            }
             Some(_) if (o.matcher)(request) => o.action.take(),
             _ => None,
         });
