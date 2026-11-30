@@ -1,4 +1,4 @@
-use grovefs::auth::policy::ClientPolicy;
+use cambiumdb_server::auth::policy::ClientPolicy;
 
 use super::common;
 
@@ -472,12 +472,14 @@ async fn batch_all_paths_allowed() {
 
 #[tokio::test]
 async fn grpc_auth_rejects_invalid_key() {
-    use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-    use grovefs::transport::grpc::proto::ReadRequest;
+    use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+    use cambiumdb_server::transport::grpc::proto::ReadRequest;
 
     let svc = common::start_service_with_auth(TEST_AUTH_KEY, "test").await;
 
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let mut request = tonic::Request::new(ReadRequest {
         path: "test/hello.txt".to_string(),
@@ -498,12 +500,14 @@ async fn grpc_auth_rejects_invalid_key() {
 
 #[tokio::test]
 async fn grpc_auth_allows_valid_key() {
-    use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-    use grovefs::transport::grpc::proto::WriteRequest;
+    use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+    use cambiumdb_server::transport::grpc::proto::WriteRequest;
 
     let svc = common::start_service_with_auth(TEST_AUTH_KEY, "test").await;
 
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let mut request = tonic::Request::new(WriteRequest {
         path: "test/grpc-auth.txt".to_string(),
@@ -525,8 +529,8 @@ async fn grpc_auth_allows_valid_key() {
 
 #[tokio::test]
 async fn grpc_prefix_enforcement() {
-    use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-    use grovefs::transport::grpc::proto::WriteRequest;
+    use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+    use cambiumdb_server::transport::grpc::proto::WriteRequest;
 
     let policy = ClientPolicy {
         name: "grpc_agent".to_string(),
@@ -540,7 +544,9 @@ async fn grpc_prefix_enforcement() {
     let svc =
         common::start_service_with_policy(&[policy], &[("AUTH_KEY_GRPC", "grpc-secret")]).await;
 
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     // Write to wrong prefix → PERMISSION_DENIED
     let mut request = tonic::Request::new(WriteRequest {
@@ -648,8 +654,8 @@ async fn list_with_no_prefix_restriction_succeeds() {
 
 #[tokio::test]
 async fn grpc_list_with_allowed_prefix_succeeds() {
-    use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-    use grovefs::transport::grpc::proto::ListRequest;
+    use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+    use cambiumdb_server::transport::grpc::proto::ListRequest;
 
     let policy = ClientPolicy {
         name: "scoped".to_string(),
@@ -662,7 +668,9 @@ async fn grpc_list_with_allowed_prefix_succeeds() {
     let svc =
         common::start_service_with_policy(&[policy], &[("AUTH_KEY_SCOPED", "scoped-key")]).await;
 
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let mut request = tonic::Request::new(ListRequest {
         prefix: "scoped/".to_string(),
@@ -677,8 +685,8 @@ async fn grpc_list_with_allowed_prefix_succeeds() {
 
 #[tokio::test]
 async fn grpc_list_with_disallowed_prefix_returns_permission_denied() {
-    use grovefs::transport::grpc::proto::grove_fs_client::GroveFsClient;
-    use grovefs::transport::grpc::proto::ListRequest;
+    use cambiumdb_server::transport::grpc::proto::cambium_db_client::CambiumDbClient;
+    use cambiumdb_server::transport::grpc::proto::ListRequest;
 
     let policy = ClientPolicy {
         name: "scoped".to_string(),
@@ -691,7 +699,9 @@ async fn grpc_list_with_disallowed_prefix_returns_permission_denied() {
     let svc =
         common::start_service_with_policy(&[policy], &[("AUTH_KEY_SCOPED", "scoped-key")]).await;
 
-    let mut client = GroveFsClient::connect(svc.grpc_addr.clone()).await.unwrap();
+    let mut client = CambiumDbClient::connect(svc.grpc_addr.clone())
+        .await
+        .unwrap();
 
     let mut request = tonic::Request::new(ListRequest {
         prefix: "other/".to_string(),

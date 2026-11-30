@@ -1,10 +1,10 @@
-# GroveFS deployment. Expects a Secret named `grovefs-secrets` holding at least
-# GROVEFS_REDIS_URL, GROVEFS_AUTH_CLIENTS, the API keys those clients name, and
+# CambiumDB deployment. Expects a Secret named `cambiumdb-secrets` holding at least
+# CAMBIUMDB_REDIS_URL, CAMBIUMDB_AUTH_CLIENTS, the API keys those clients name, and
 # S3 credentials (or use workload identity / IRSA instead of static keys).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: grovefs
+  name: cambiumdb
 spec:
   replicas: 2
   template:
@@ -12,14 +12,14 @@ spec:
       securityContext:
         runAsNonRoot: true
       containers:
-        - name: grovefs
-          image: ghcr.io/example/grovefs:latest
+        - name: cambiumdb
+          image: ghcr.io/example/cambiumdb:latest
           ports:
             - { name: http, containerPort: 8080 }
             - { name: grpc, containerPort: 50051 }
           envFrom:
-            - configMapRef: { name: grovefs-config }
-            - secretRef: { name: grovefs-secrets }
+            - configMapRef: { name: cambiumdb-config }
+            - secretRef: { name: cambiumdb-secrets }
           readinessProbe:
             httpGet: { path: /health, port: http }
             periodSeconds: 5

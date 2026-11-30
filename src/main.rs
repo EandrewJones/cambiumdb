@@ -1,4 +1,4 @@
-//! GroveFS server entry point.
+//! CambiumDB server entry point.
 //!
 //! `main()` is intentionally **synchronous**: optional integrations (e.g.
 //! Sentry) hold guards that must outlive the Tokio runtime so in-flight events
@@ -8,18 +8,18 @@
 //! ## Startup sequence
 //!
 //! 1. Initialize structured logging (`RUST_LOG` controls the filter).
-//! 2. Load [`Config`](grovefs::config::Config) from `GROVEFS_*` env vars.
+//! 2. Load [`Config`](cambiumdb_server::config::Config) from `CAMBIUMDB_*` env vars.
 //! 3. With the `sentry` feature, initialize Sentry if `SENTRY_DSN` is set.
 //! 4. Build the Tokio runtime and enter the async entry point.
-//! 5. Create the [`Store`](grovefs::store::Store) (connects to Redis and S3,
+//! 5. Create the [`Store`](cambiumdb_server::store::Store) (connects to Redis and S3,
 //!    spawns the flush worker).
 //! 6. Resolve client API keys and start HTTP and/or gRPC transports.
 
-use grovefs::auth::policy::{AuthConfig, EnvSecretResolver, SecretResolver};
-use grovefs::auth::AuthLayer;
-use grovefs::config::{self, AuthKeySource, Config, TransportMode};
-use grovefs::store::Store;
-use grovefs::transport;
+use cambiumdb_server::auth::policy::{AuthConfig, EnvSecretResolver, SecretResolver};
+use cambiumdb_server::auth::AuthLayer;
+use cambiumdb_server::config::{self, AuthKeySource, Config, TransportMode};
+use cambiumdb_server::store::Store;
+use cambiumdb_server::transport;
 use std::sync::Arc;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(async_main(config));
 
     if let Err(ref e) = result {
-        tracing::error!(error = %e, "grovefs exited with error");
+        tracing::error!(error = %e, "cambiumdb exited with error");
     }
 
     result
@@ -101,22 +101,24 @@ async fn secret_resolver(
         AuthKeySource::AwsSsm => {
             let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
             let client = aws_sdk_ssm::Client::new(&aws_config);
-            Ok(Box::new(grovefs::auth::policy::AwsSsmResolver::new(
-                client,
-                config.auth_ssm_prefix.clone(),
-            )))
+            Ok(Box::new(
+                cambiumdb_server::auth::policy::AwsSsmResolver::new(
+                    client,
+                    config.auth_ssm_prefix.clone(),
+                ),
+            ))
         }
         #[cfg(not(feature = "aws-ssm"))]
         AuthKeySource::AwsSsm => Err(
-            "GROVEFS_AUTH_KEY_SOURCE=aws-ssm requires building with the `aws-ssm` feature".into(),
+            "CAMBIUMDB_AUTH_KEY_SOURCE=aws-ssm requires building with the `aws-ssm` feature".into(),
         ),
     }
 }
 
 async fn async_main(config: Config) -> Result<(), Box<dyn std::error::Error>> {
-    let auth_json = std::env::var("GROVEFS_AUTH_CLIENTS")
-        .map_err(|_| "GROVEFS_AUTH_CLIENTS env var is required")?;
-    let policies = grovefs::auth::policy::parse_client_policies(&auth_json)?;
+    let auth_json = std::env::var("CAMBIUMDB_AUTH_CLIENTS")
+        .map_err(|_| "CAMBIUMDB_AUTH_CLIENTS env var is required")?;
+    let policies = cambiumdb_server::auth::policy::parse_client_policies(&auth_json)?;
     let resolver = secret_resolver(&config).await?;
     let auth = Arc::new(AuthConfig::from_resolver(&policies, resolver.as_ref()).await);
     if auth.is_empty() {
@@ -139,7 +141,7 @@ async fn async_main(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         auto_compress = config.auto_compress_text,
         pubsub_enabled = config.pubsub_enabled,
         metadata_index = config.metadata_index_enabled,
-        "grovefs started"
+        "cambiumdb started"
     );
 
     match config.transport {
@@ -189,7 +191,7 @@ async fn start_grpc(
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
-        .set_serving::<transport::grpc::proto::grove_fs_server::GroveFsServer<
+        .set_serving::<transport::grpc::proto::cambium_db_server::CambiumDbServer<
             transport::grpc::GrpcService,
         >>()
         .await;

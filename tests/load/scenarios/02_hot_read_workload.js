@@ -10,7 +10,7 @@
 // Target: 200 req/s sustained, spike to 500 req/s.
 //
 // Run:
-//   k6 run -e BASE_URL=http://grovefs:8080 \
+//   k6 run -e BASE_URL=http://cambiumdb:8080 \
 //          -e API_KEY_READER=xxx \
 //          scenarios/02_hot_read_workload.js
 // ------------------------------------------------------------------
@@ -77,7 +77,7 @@ export const options = {
   },
 };
 
-// --------------- Setup: seed documents into GroveFS ---------------
+// --------------- Setup: seed documents into CambiumDB ---------------
 
 export function setup() {
   // Seed a subset of documents so we get a mix of cache hits and misses.
@@ -105,7 +105,7 @@ export function setup() {
     }
   }
 
-  console.log(`Seeded ${seeded} documents into GroveFS`);
+  console.log(`Seeded ${seeded} documents into CambiumDB`);
   return { seedCount };
 }
 

@@ -1,16 +1,20 @@
 [workspace]
-members = [".", "crates/grovefs-core", "crates/grovefs-storage", "crates/grovefs-engine", "crates/grovefs-sim"]
+members = [".", "crates/core", "crates/storage", "crates/engine", "crates/sim"]
 resolver = "2"
 
 [package]
-name = "grovefs"
+name = "cambiumdb-server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Path-addressed object store with a tiered cache over S3-compatible storage"
+description = "CambiumDB's original cache-over-S3 service: a path-addressed object store with a tiered cache"
 readme = "README.md"
 keywords = ["storage", "s3", "cache", "grpc"]
-categories = ["database", "caching", "filesystem"]
+categories = ["database", "caching"]
+
+[[bin]]
+name = "cambiumdb"
+path = "src/main.rs"
 
 [features]
 default = []

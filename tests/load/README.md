@@ -1,6 +1,6 @@
-# GroveFS Load Tests
+# CambiumDB Load Tests
 
-k6 load test suite for GroveFS. For meaningful latency numbers, run against a deployment with production-like Redis and S3 (or your S3-compatible store). Local emulators are fine for smoke-testing the scripts but produce unrealistic latency profiles.
+k6 load test suite for CambiumDB. For meaningful latency numbers, run against a deployment with production-like Redis and S3 (or your S3-compatible store). Local emulators are fine for smoke-testing the scripts but produce unrealistic latency profiles.
 
 ## Structure
 
@@ -24,7 +24,7 @@ tests/load/
 
 ## Running on Kubernetes
 
-The load tests run as a k8s Job in the same cluster as GroveFS (e.g. the `deploy/k8s/overlays/dev` deployment). API keys are injected from a Secret.
+The load tests run as a k8s Job in the same cluster as CambiumDB (e.g. the `deploy/k8s/overlays/dev` deployment). API keys are injected from a Secret.
 
 ### One-time setup
 
@@ -33,15 +33,15 @@ The load tests run as a k8s Job in the same cluster as GroveFS (e.g. the `deploy
 kubectl create namespace load-testing
 
 # 2. Create the API key secret. The keys must match clients configured in
-#    GROVEFS_AUTH_CLIENTS on the target deployment.
-kubectl create secret generic grovefs-load-test-keys \
+#    CAMBIUMDB_AUTH_CLIENTS on the target deployment.
+kubectl create secret generic cambiumdb-load-test-keys \
   --from-literal=API_KEY_AGENT="<agent client key>" \
   --from-literal=API_KEY_READER="<reader client key>" \
   -n load-testing
 
 # 3. Upload test scripts as a ConfigMap
 cd tests/load
-kubectl create configmap grovefs-load-tests \
+kubectl create configmap cambiumdb-load-tests \
   --from-file=shared/config.js \
   --from-file=shared/client.js \
   --from-file=shared/data.js \
@@ -58,16 +58,16 @@ kubectl create configmap grovefs-load-tests \
 
 ```bash
 # Edit SCENARIO env var in the job manifest, or override inline:
-kubectl delete job grovefs-load-test -n load-testing 2>/dev/null
+kubectl delete job cambiumdb-load-test -n load-testing 2>/dev/null
 
 # Run agent workload
 kubectl apply -f k8s/load-test-job.yaml -n load-testing
 
 # Watch output
-kubectl logs -f job/grovefs-load-test -n load-testing
+kubectl logs -f job/cambiumdb-load-test -n load-testing
 
 # Run a different scenario (delete + re-apply with override)
-kubectl delete job grovefs-load-test -n load-testing
+kubectl delete job cambiumdb-load-test -n load-testing
 cat k8s/load-test-job.yaml | \
   sed 's/value: "01_agent_workload.js"/value: "05_noisy_neighbor.js"/' | \
   kubectl apply -f - -n load-testing
@@ -76,8 +76,8 @@ cat k8s/load-test-job.yaml | \
 ### Updating test scripts
 
 ```bash
-kubectl delete configmap grovefs-load-tests -n load-testing
-kubectl create configmap grovefs-load-tests \
+kubectl delete configmap cambiumdb-load-tests -n load-testing
+kubectl create configmap cambiumdb-load-tests \
   --from-file=shared/config.js \
   --from-file=shared/client.js \
   --from-file=shared/data.js \
@@ -162,14 +162,14 @@ All scenarios (except 03 and 04) include a metrics scraper that samples the serv
 
 | k6 Gauge | Server Metric | What to Check |
 |---|---|---|
-| `server_l1_hits` | `grovefs_reads_total{tier="l1",result="hit"}` | Should grow during sustained read load |
-| `server_l1_misses` | `grovefs_reads_total{tier="l1",result="miss"}` | Should be low after warm-up |
-| `server_l2_hits` | `grovefs_reads_total{tier="l2",result="hit"}` | L2 catches L1 misses |
-| `server_writes_hot` | `grovefs_write_freq_profile_total{profile="hot"}` | Hot-path detection working |
-| `server_l1_skips` | `grovefs_write_freq_l1_skips_total` | Hot writes not polluting L1 |
-| `server_pubsub_skips` | `grovefs_write_freq_pubsub_skips_total` | Hot writes not flooding pubsub |
-| `server_flush_overflows` | `grovefs_flush_overflow_total` | Channel backpressure → write-through fallback |
-| `server_dlq_size` | `grovefs_dlq_size` | Should be 0 under normal operation |
+| `server_l1_hits` | `cambiumdb_reads_total{tier="l1",result="hit"}` | Should grow during sustained read load |
+| `server_l1_misses` | `cambiumdb_reads_total{tier="l1",result="miss"}` | Should be low after warm-up |
+| `server_l2_hits` | `cambiumdb_reads_total{tier="l2",result="hit"}` | L2 catches L1 misses |
+| `server_writes_hot` | `cambiumdb_write_freq_profile_total{profile="hot"}` | Hot-path detection working |
+| `server_l1_skips` | `cambiumdb_write_freq_l1_skips_total` | Hot writes not polluting L1 |
+| `server_pubsub_skips` | `cambiumdb_write_freq_pubsub_skips_total` | Hot writes not flooding pubsub |
+| `server_flush_overflows` | `cambiumdb_flush_overflow_total` | Channel backpressure → write-through fallback |
+| `server_dlq_size` | `cambiumdb_dlq_size` | Should be 0 under normal operation |
 
 ## Configuration
 
@@ -177,7 +177,7 @@ Override via environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
-| `BASE_URL` | `http://grovefs.grovefs-dev:8080` | Service endpoint |
+| `BASE_URL` | `http://cambiumdb.cambiumdb-dev:8080` | Service endpoint |
 | `API_KEY_AGENT` | `test-agent-key` | API key for agent client |
 | `API_KEY_READER` | `test-reader-key` | API key for the read-heavy client |
 | `NUM_DOCS` | `10000` | Size of document ID space for Zipfian distribution |
@@ -195,6 +195,6 @@ Beyond pass/fail thresholds:
 
 3. **Memory growth over time.** RSS should plateau, not grow linearly.
 
-4. **`server_flush_overflows` > 0 at moderate load** means the flush worker can't keep up and is falling back to write-through. Check `GROVEFS_FLUSH_MAX_CONCURRENT_PUTS` tuning.
+4. **`server_flush_overflows` > 0 at moderate load** means the flush worker can't keep up and is falling back to write-through. Check `CAMBIUMDB_FLUSH_MAX_CONCURRENT_PUTS` tuning.
 
-5. **`server_writes_hot` staying at 0** during the noisy neighbor test means `GROVEFS_WRITE_FREQ_HOT_THRESHOLD` is too high for your write rate. Lower it.
+5. **`server_writes_hot` staying at 0** during the noisy neighbor test means `CAMBIUMDB_WRITE_FREQ_HOT_THRESHOLD` is too high for your write rate. Lower it.

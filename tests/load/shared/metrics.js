@@ -2,7 +2,7 @@
 // ------------------------------------------------------------------
 // Server-side Prometheus metrics scraper.
 //
-// Fetches the GroveFS's /metrics endpoint and parses the
+// Fetches the CambiumDB's /metrics endpoint and parses the
 // Prometheus text exposition format into k6 custom metrics. This
 // lets us correlate server-side cache behavior (hit rates, hot path
 // detections, flush overflows) with client-observed latency during
@@ -59,20 +59,20 @@ export function scrapeMetrics() {
   const body = res.body;
 
   // Parse and record key metrics
-  serverMetrics.l1Hits.add(extractMetric(body, "grovefs_reads_total", { tier: "l1", result: "hit" }));
-  serverMetrics.l1Misses.add(extractMetric(body, "grovefs_reads_total", { tier: "l1", result: "miss" }));
-  serverMetrics.l2Hits.add(extractMetric(body, "grovefs_reads_total", { tier: "l2", result: "hit" }));
-  serverMetrics.l2Misses.add(extractMetric(body, "grovefs_reads_total", { tier: "l2", result: "miss" }));
-  serverMetrics.l3Hits.add(extractMetric(body, "grovefs_reads_total", { tier: "l3", result: "hit" }));
+  serverMetrics.l1Hits.add(extractMetric(body, "cambiumdb_reads_total", { tier: "l1", result: "hit" }));
+  serverMetrics.l1Misses.add(extractMetric(body, "cambiumdb_reads_total", { tier: "l1", result: "miss" }));
+  serverMetrics.l2Hits.add(extractMetric(body, "cambiumdb_reads_total", { tier: "l2", result: "hit" }));
+  serverMetrics.l2Misses.add(extractMetric(body, "cambiumdb_reads_total", { tier: "l2", result: "miss" }));
+  serverMetrics.l3Hits.add(extractMetric(body, "cambiumdb_reads_total", { tier: "l3", result: "hit" }));
 
-  serverMetrics.writesNormal.add(extractMetric(body, "grovefs_write_freq_profile_total", { profile: "normal" }));
-  serverMetrics.writesHot.add(extractMetric(body, "grovefs_write_freq_profile_total", { profile: "hot" }));
+  serverMetrics.writesNormal.add(extractMetric(body, "cambiumdb_write_freq_profile_total", { profile: "normal" }));
+  serverMetrics.writesHot.add(extractMetric(body, "cambiumdb_write_freq_profile_total", { profile: "hot" }));
   serverMetrics.l1Skips.add(extractMetric(body, "write_freq_l1_skips_total", {}));
-  serverMetrics.pubsubSkips.add(extractMetric(body, "grovefs_write_freq_pubsub_skips_total", {}));
-  serverMetrics.trackerErrors.add(extractMetric(body, "grovefs_write_freq_tracker_errors_total", {}));
+  serverMetrics.pubsubSkips.add(extractMetric(body, "cambiumdb_write_freq_pubsub_skips_total", {}));
+  serverMetrics.trackerErrors.add(extractMetric(body, "cambiumdb_write_freq_tracker_errors_total", {}));
 
-  serverMetrics.flushOverflows.add(extractMetric(body, "grovefs_flush_overflow_total", {}));
-  serverMetrics.dlqSize.add(extractMetric(body, "grovefs_dlq_size", {}));
+  serverMetrics.flushOverflows.add(extractMetric(body, "cambiumdb_flush_overflow_total", {}));
+  serverMetrics.dlqSize.add(extractMetric(body, "cambiumdb_dlq_size", {}));
 }
 
 /**

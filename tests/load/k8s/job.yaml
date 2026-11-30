@@ -1,16 +1,16 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: grovefs-load-test
+  name: cambiumdb-load-test
   labels:
-    app: grovefs-load-test
+    app: cambiumdb-load-test
 spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
       labels:
-        app: grovefs-load-test
+        app: cambiumdb-load-test
     spec:
       restartPolicy: Never
       containers:
@@ -35,18 +35,18 @@ spec:
                 "/tests/scenarios/${SCENARIO}"
           env:
             - name: BASE_URL
-              value: "http://grovefs.grovefs-dev:8080"
+              value: "http://cambiumdb.cambiumdb-dev:8080"
             - name: SCENARIO
               value: "01_agent_workload.js"
             - name: API_KEY_AGENT
               valueFrom:
                 secretKeyRef:
-                  name: grovefs-load-test-keys
+                  name: cambiumdb-load-test-keys
                   key: API_KEY_AGENT
             - name: API_KEY_READER
               valueFrom:
                 secretKeyRef:
-                  name: grovefs-load-test-keys
+                  name: cambiumdb-load-test-keys
                   key: API_KEY_READER
           resources:
             requests:

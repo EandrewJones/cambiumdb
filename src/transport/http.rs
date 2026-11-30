@@ -155,7 +155,7 @@ struct DlqStatusResponse {
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "GroveFS",
+        title = "CambiumDB",
         version = "0.1.0",
         description = "Path-addressed object store with a tiered cache (in-process → Redis → S3)"
     ),

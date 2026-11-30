@@ -2,12 +2,12 @@
 //! conditional writes, since the commit protocol would silently lose updates.
 
 use crate::common;
-use grovefs::store::backend_check::{
+use cambiumdb_server::store::backend_check::{
     check_concurrent_if_match, check_sequential, probe_conditional_writes,
     verify_conditional_writes,
 };
-use grovefs::store::l3::L3Store;
-use grovefs::store::{Store, StoreError};
+use cambiumdb_server::store::l3::L3Store;
+use cambiumdb_server::store::{Store, StoreError};
 
 fn l3(client: aws_sdk_s3::Client) -> L3Store {
     L3Store::with_client(client, common::TEST_BUCKET.to_string())
@@ -38,7 +38,7 @@ async fn probe_passes_on_seaweedfs() {
     let leftovers = client
         .list_objects_v2()
         .bucket(&bucket)
-        .prefix(".grovefs/probe/")
+        .prefix(".cambiumdb/probe/")
         .send()
         .await
         .unwrap();
@@ -54,7 +54,7 @@ async fn probe_passes_on_seaweedfs() {
 #[tokio::test]
 async fn sequential_check_updates_through_if_match() {
     let l3 = l3(common::shared_s3_client().await);
-    let key = format!(".grovefs/probe-test/{}", uuid::Uuid::new_v4());
+    let key = format!(".cambiumdb/probe-test/{}", uuid::Uuid::new_v4());
 
     check_sequential(&l3, &key)
         .await
@@ -86,7 +86,7 @@ async fn if_match_race_rejects_seaweedfs_3_97() {
         for task in warm {
             task.await.unwrap().unwrap();
         }
-        let key = format!(".grovefs/probe-test/{}", uuid::Uuid::new_v4());
+        let key = format!(".cambiumdb/probe-test/{}", uuid::Uuid::new_v4());
         last = check_concurrent_if_match(&l3, &key).await;
         if last.is_err() {
             break;

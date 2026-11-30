@@ -1,6 +1,6 @@
 //! Client policy model and API key authentication.
 //!
-//! Policies are defined in the `GROVEFS_AUTH_CLIENTS` environment variable as
+//! Policies are defined in the `CAMBIUMDB_AUTH_CLIENTS` environment variable as
 //! a JSON array. Each entry names an env var holding the raw API key, plus
 //! optional path prefixes and operation restrictions. At startup, raw keys are
 //! SHA-256 hashed for constant-time lookup and never stored in plaintext.
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-/// Per-client authorization policy parsed from `GROVEFS_AUTH_CLIENTS` JSON.
+/// Per-client authorization policy parsed from `CAMBIUMDB_AUTH_CLIENTS` JSON.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientPolicy {
     pub name: String,
@@ -79,7 +79,7 @@ impl From<&ClientPolicy> for ClientContext {
     }
 }
 
-/// Parse `ClientPolicy` entries from a JSON string (the `GROVEFS_AUTH_CLIENTS` env var).
+/// Parse `ClientPolicy` entries from a JSON string (the `CAMBIUMDB_AUTH_CLIENTS` env var).
 pub fn parse_client_policies(json: &str) -> Result<Vec<ClientPolicy>, serde_json::Error> {
     serde_json::from_str(json)
 }
@@ -94,15 +94,15 @@ pub struct AuthConfig {
 impl AuthConfig {
     /// Load client config from environment.
     ///
-    /// Reads `GROVEFS_AUTH_CLIENTS` JSON env var. Each entry's `key_env` field
+    /// Reads `CAMBIUMDB_AUTH_CLIENTS` JSON env var. Each entry's `key_env` field
     /// names the env var holding the raw API key. The raw key is hashed for storage.
     ///
     /// # Errors
     ///
-    /// Returns an error if `GROVEFS_AUTH_CLIENTS` is not set or contains invalid JSON.
+    /// Returns an error if `CAMBIUMDB_AUTH_CLIENTS` is not set or contains invalid JSON.
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let json = std::env::var("GROVEFS_AUTH_CLIENTS")
-            .map_err(|_| "GROVEFS_AUTH_CLIENTS env var is required")?;
+        let json = std::env::var("CAMBIUMDB_AUTH_CLIENTS")
+            .map_err(|_| "CAMBIUMDB_AUTH_CLIENTS env var is required")?;
         let policies = parse_client_policies(&json)?;
         Ok(Self::from_client_policies(&policies))
     }

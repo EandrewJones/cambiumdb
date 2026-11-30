@@ -1,7 +1,7 @@
 //! gRPC transport layer (Tonic).
 //!
 //! Provides the same operations as the HTTP layer but over gRPC, using types
-//! generated from `grovefs/v1/grovefs.proto`.
+//! generated from `cambiumdb/v1/cambiumdb.proto`.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -62,7 +62,7 @@ where
     }
 
     fn call(&mut self, req: axum::http::Request<B>) -> Self::Future {
-        // Extract the gRPC method from the URI path (e.g. "/grovefs.v1.GroveFs/Read")
+        // Extract the gRPC method from the URI path (e.g. "/cambiumdb.v1.CambiumDb/Read")
         let method = req
             .uri()
             .path()
@@ -103,14 +103,14 @@ where
 /// Include generated protobuf code.
 ///
 /// `tonic::include_proto!` pulls in the Rust types that `tonic-build` generated
-/// from `grovefs/v1/grovefs.proto` at compile time. The generated module contains
+/// from `cambiumdb/v1/cambiumdb.proto` at compile time. The generated module contains
 /// request/response structs (e.g. `ReadRequest`, `WriteResponse`) and a
-/// `GroveFsServer` trait that we implement below.
+/// `CambiumDbServer` trait that we implement below.
 pub mod proto {
-    tonic::include_proto!("grovefs.v1");
+    tonic::include_proto!("cambiumdb.v1");
 }
 
-use proto::grove_fs_server::{GroveFs as GroveFsService, GroveFsServer};
+use proto::cambium_db_server::{CambiumDb as CambiumDbService, CambiumDbServer};
 use proto::{
     DeleteRequest, DeleteResponse, ExistsRequest, ExistsResponse, InvalidateRequest,
     InvalidateResponse, ListRequest, ListResponse, ReadBatchItem, ReadBatchRequest, ReadRequest,
@@ -118,7 +118,7 @@ use proto::{
     WriteResponse,
 };
 
-/// Adapts [`Store`] to the tonic gRPC interface generated from `grovefs/v1/grovefs.proto`.
+/// Adapts [`Store`] to the tonic gRPC interface generated from `cambiumdb/v1/cambiumdb.proto`.
 ///
 /// Each RPC method is a thin wrapper that converts proto types to domain types,
 /// delegates to `Store`, and maps errors to gRPC status codes.
@@ -136,10 +136,10 @@ impl GrpcService {
         }
     }
 
-    /// Wrap this adapter in the generated [`GroveFsServer`] for use with tonic's
+    /// Wrap this adapter in the generated [`CambiumDbServer`] for use with tonic's
     /// `Server::builder().add_service(...)`.
-    pub fn into_server(self) -> GroveFsServer<Self> {
-        GroveFsServer::new(self)
+    pub fn into_server(self) -> CambiumDbServer<Self> {
+        CambiumDbServer::new(self)
     }
 }
 
@@ -206,7 +206,7 @@ fn effective_max_size(
 }
 
 #[tonic::async_trait]
-impl GroveFsService for GrpcService {
+impl CambiumDbService for GrpcService {
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
         let ctx = client_context(&request);
         let req = request.into_inner();

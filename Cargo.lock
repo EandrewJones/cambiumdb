@@ -1059,6 +1059,103 @@ dependencies = [
 ]
 
 [[package]]
+name = "cambiumdb-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cambiumdb-core",
+ "crc32c",
+ "postcard",
+ "serde",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "cambiumdb-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cambiumdb-core",
+ "cambiumdb-storage",
+ "futures",
+ "rand 0.10.1",
+ "tempfile",
+ "testcontainers",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
+name = "cambiumdb-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-s3",
+ "aws-sdk-ssm",
+ "axum 0.8.9",
+ "base64 0.22.1",
+ "bytes",
+ "envy",
+ "futures",
+ "hex",
+ "libc",
+ "lz4_flex",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "moka",
+ "prost 0.13.5",
+ "rand 0.10.1",
+ "redis",
+ "reqwest 0.12.28",
+ "rustls",
+ "sentry",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tonic-build",
+ "tonic-health",
+ "tower 0.4.13",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "cambiumdb-sim"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cambiumdb-core",
+ "rand_chacha 0.9.0",
+]
+
+[[package]]
+name = "cambiumdb-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cambiumdb-core",
+ "futures",
+ "object_store",
+ "tempfile",
+ "testcontainers",
+ "tokio",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.61"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1879,103 +1976,6 @@ dependencies = [
  "ff",
  "rand_core 0.6.4",
  "subtle",
-]
-
-[[package]]
-name = "grovefs"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "aws-config",
- "aws-sdk-s3",
- "aws-sdk-ssm",
- "axum 0.8.9",
- "base64 0.22.1",
- "bytes",
- "envy",
- "futures",
- "hex",
- "libc",
- "lz4_flex",
- "metrics",
- "metrics-exporter-prometheus",
- "moka",
- "prost 0.13.5",
- "rand 0.10.1",
- "redis",
- "reqwest 0.12.28",
- "rustls",
- "sentry",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "testcontainers",
- "testcontainers-modules",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tonic 0.12.3",
- "tonic-build",
- "tonic-health",
- "tower 0.4.13",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "utoipa",
- "utoipa-axum",
- "uuid",
-]
-
-[[package]]
-name = "grovefs-core"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32c",
- "grovefs-core",
- "postcard",
- "serde",
- "sha2 0.11.0",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "grovefs-engine"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "grovefs-core",
- "grovefs-storage",
- "rand 0.10.1",
- "tempfile",
- "testcontainers",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
-name = "grovefs-sim"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "grovefs-core",
- "rand_chacha 0.9.0",
-]
-
-[[package]]
-name = "grovefs-storage"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "grovefs-core",
- "object_store",
- "tempfile",
- "testcontainers",
- "tokio",
 ]
 
 [[package]]

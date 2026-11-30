@@ -14,7 +14,7 @@
 // then switches to write-behind and validates flush behavior.
 //
 // Run:
-//   k6 run -e BASE_URL=http://grovefs:8080 \
+//   k6 run -e BASE_URL=http://cambiumdb:8080 \
 //          -e API_KEY_AGENT=xxx \
 //          scenarios/04_consistency_validation.js
 // ------------------------------------------------------------------

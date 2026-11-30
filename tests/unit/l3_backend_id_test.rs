@@ -1,7 +1,7 @@
 //! `L3Store::backend_id` reads the endpoint from the client config. The SDK has
 //! no getter, so this pins the workaround against real clients.
 
-use grovefs::store::l3::{configured_endpoint, ConfiguredEndpoint, L3Store};
+use cambiumdb_server::store::l3::{configured_endpoint, ConfiguredEndpoint, L3Store};
 
 async fn store(endpoint: Option<&str>) -> L3Store {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())

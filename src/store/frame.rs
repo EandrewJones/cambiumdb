@@ -14,11 +14,11 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 /// Leading bytes of every framed body.
-pub const MAGIC: [u8; 4] = *b"GFS\x01";
+pub const MAGIC: [u8; 4] = *b"CDB\x01";
 /// Frame prefix length: magic plus a 16-byte nonce.
 pub const FRAME_LEN: usize = 20;
 /// S3 metadata key marking a framed body.
-pub const FORMAT_KEY: &str = "grovefs-format";
+pub const FORMAT_KEY: &str = "cambiumdb-format";
 /// [`FORMAT_KEY`] value for the frame defined here.
 pub const FORMAT_V1: &str = "1";
 

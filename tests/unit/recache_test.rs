@@ -1,8 +1,8 @@
 //! Branches of the write path's post-commit re-cache (`evict_and_recache`),
 //! driven with stub tier and S3 operations.
 
-use grovefs::store::evict_and_recache;
-use grovefs::store::types::CacheWrite;
+use cambiumdb_server::store::evict_and_recache;
+use cambiumdb_server::store::types::CacheWrite;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 

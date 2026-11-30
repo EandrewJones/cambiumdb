@@ -4,14 +4,14 @@
 //
 // Simulates concurrent agent sessions performing hydration (batch read)
 // and flush (batch write) cycles. Tests the primary agent path through
-// the GroveFS.
+// the CambiumDB.
 //
 // Since k6 doesn't support gRPC server-streaming, we test via the HTTP
 // batch endpoints which exercise the same Store code path. gRPC
 // streaming correctness is validated separately in integration tests.
 //
 // Run:
-//   k6 run -e BASE_URL=http://grovefs:8080 \
+//   k6 run -e BASE_URL=http://cambiumdb:8080 \
 //          -e API_KEY_AGENT=xxx \
 //          scenarios/01_agent_workload.js
 // ------------------------------------------------------------------

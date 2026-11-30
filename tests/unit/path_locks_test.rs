@@ -1,4 +1,4 @@
-use grovefs::store::path_locks::PathLocks;
+use cambiumdb_server::store::path_locks::PathLocks;
 use std::sync::Arc;
 use std::time::Duration;
 

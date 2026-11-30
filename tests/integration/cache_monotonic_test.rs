@@ -2,8 +2,8 @@
 
 use crate::common;
 use bytes::Bytes;
-use grovefs::store::metadata_index::MetadataIndex;
-use grovefs::store::types::{CacheEntry, CacheWrite, ObjectMeta};
+use cambiumdb_server::store::metadata_index::MetadataIndex;
+use cambiumdb_server::store::types::{CacheEntry, CacheWrite, ObjectMeta};
 
 const TTL: u64 = 300;
 
@@ -369,8 +369,8 @@ async fn write_evicts_cached_newer_version() {
     assert_eq!(cached.meta.version, 4);
 }
 
-async fn direct_store() -> grovefs::store::Store {
-    grovefs::store::Store::new_with_s3_client(
+async fn direct_store() -> cambiumdb_server::store::Store {
+    cambiumdb_server::store::Store::new_with_s3_client(
         common::base_config().await,
         common::shared_s3_client().await,
     )
@@ -386,7 +386,7 @@ async fn write_does_not_clobber_legitimately_newer_cache() {
     let store = direct_store().await;
     let path = unique_path();
     let prefix = path.split('/').next().unwrap().to_string() + "/";
-    let opts = grovefs::store::types::WriteOpts::default();
+    let opts = cambiumdb_server::store::types::WriteOpts::default();
 
     assert_eq!(
         store
@@ -422,7 +422,7 @@ async fn write_does_not_clobber_legitimately_newer_cache() {
 
     // L1 is checked first, so this read shows what L1 holds (or L2 if empty).
     let got = store
-        .read(&path, &grovefs::store::types::ReadOpts::default())
+        .read(&path, &cambiumdb_server::store::types::ReadOpts::default())
         .await
         .unwrap();
     assert_eq!(got.meta.version, 2, "L1 regressed to the late v1");
@@ -510,7 +510,7 @@ async fn write_recaches_over_stale_newer_entry_in_every_tier() {
     let store = direct_store().await;
     let path = unique_path();
     let prefix = path.split('/').next().unwrap().to_string() + "/";
-    let opts = grovefs::store::types::WriteOpts::default();
+    let opts = cambiumdb_server::store::types::WriteOpts::default();
 
     for version in 1..=3u64 {
         let body = Bytes::from(format!("v{version}"));
@@ -523,7 +523,7 @@ async fn write_recaches_over_stale_newer_entry_in_every_tier() {
     store
         .cache_committed(&path, &stale_meta, Bytes::from_static(b"deleted"), &opts)
         .await;
-    let read_opts = grovefs::store::types::ReadOpts::default();
+    let read_opts = cambiumdb_server::store::types::ReadOpts::default();
     assert_eq!(
         store.read(&path, &read_opts).await.unwrap().meta.version,
         5,
@@ -598,10 +598,11 @@ async fn each_refusing_tier_issues_its_own_head() {
             })
             .build(),
     );
-    let store = grovefs::store::Store::new_with_s3_client(common::base_config().await, counted)
-        .await
-        .unwrap();
-    let opts = grovefs::store::types::WriteOpts::default();
+    let store =
+        cambiumdb_server::store::Store::new_with_s3_client(common::base_config().await, counted)
+            .await
+            .unwrap();
+    let opts = cambiumdb_server::store::types::WriteOpts::default();
 
     for version in 1..=4u64 {
         let body = Bytes::from(format!("v{version}"));

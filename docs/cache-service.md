@@ -2,16 +2,16 @@
 
 This is the service in `src/`: a path-addressed object store that serves objects over HTTP or gRPC through a tiered cache (in-process, then Redis) in front of an S3-compatible bucket. It works and is tested, and it is what `docker compose up` and the Docker image run.
 
-It is **not** where GroveFS is going. The log engine in `crates/` replaces its storage design, and Redis and the cache tiers are not part of that plan. This page documents the service as it is until the engine is wired in; see the [README](../README.md) for the direction and [cache-service-architecture.md](cache-service-architecture.md) for how the service works inside.
+It is **not** where CambiumDB is going. The log engine in `crates/` replaces its storage design, and Redis and the cache tiers are not part of that plan. This page documents the service as it is until the engine is wired in; see the [README](../README.md) for the direction and [cache-service-architecture.md](cache-service-architecture.md) for how the service works inside.
 
 ## Features
 
-- **Filesystem-like API:** read, write, delete, exists, list by prefix, batch read/write; identical over HTTP (axum, OpenAPI at `/api-docs/openapi.json`) and gRPC (tonic, server-streaming batch reads).
+- **Path-based API:** read, write, delete, exists, list by prefix, batch read/write; identical over HTTP (axum, OpenAPI at `/api-docs/openapi.json`) and gRPC (tonic, server-streaming batch reads).
 - **Three tiers:** in-process LRU (moka) → Redis → S3. Reads fall through and backfill; writes commit to S3 before caching (write-behind is accepted but currently synchronous).
-- **Caller-controlled caching:** TTL, size limit, write mode and cache bypass are per-request parameters. GroveFS never interprets paths or content.
+- **Caller-controlled caching:** TTL, size limit, write mode and cache bypass are per-request parameters. CambiumDB never interprets paths or content.
 - **Optimistic concurrency:** every write commits through an S3 conditional put, so `if_version` conditional writes are atomic and per-path versions are durable and monotonic (they live in S3, not Redis). See [known limitations](cache-service-architecture.md#known-limitations) for the remaining caveats.
 - **Operational safety:** Redis circuit breaker with S3 fallback, pub/sub L1 invalidation across instances, hot-path detection.
-- **Bring your own bucket:** AWS S3, or an S3-compatible store via `GROVEFS_S3_ENDPOINT`, provided it enforces conditional writes. GroveFS checks this at startup and refuses to run on a store that does not (see [Configuration](#configuration)). GroveFS stores objects in its own framed format, so the bucket must be dedicated to GroveFS and read only through its API (see [Storage format](cache-service-architecture.md#storage-format)).
+- **Bring your own bucket:** AWS S3, or an S3-compatible store via `CAMBIUMDB_S3_ENDPOINT`, provided it enforces conditional writes. CambiumDB checks this at startup and refuses to run on a store that does not (see [Configuration](#configuration)). CambiumDB stores objects in its own framed format, so the bucket must be dedicated to CambiumDB and read only through its API (see [Storage format](cache-service-architecture.md#storage-format)).
 - **Observability:** `tracing` logs and Prometheus metrics at `/metrics`. Sentry is an optional cargo feature.
 
 ## Quick start
@@ -20,7 +20,7 @@ It is **not** where GroveFS is going. The log engine in `crates/` replaces its s
 docker compose up --build
 ```
 
-This starts Redis, SeaweedFS (S3-compatible) and GroveFS. The dev API key is `dev-key`.
+This starts Redis, SeaweedFS (S3-compatible) and CambiumDB. The dev API key is `dev-key`.
 
 ```bash
 # write
@@ -55,20 +55,20 @@ curl 'localhost:8080/v1/objects?prefix=notes/' -H 'Authorization: Bearer dev-key
 | `POST` | `/admin/drain` | Drain the write-behind worker |
 | `GET` | `/health`, `/metrics` | Unauthenticated probes |
 
-The authoritative reference is the OpenAPI document served at `/api-docs/openapi.json`. The gRPC service is `grovefs.v1.GroveFs` in [`proto/grovefs/v1/grovefs.proto`](../proto/grovefs/v1/grovefs.proto).
+The authoritative reference is the OpenAPI document served at `/api-docs/openapi.json`. The gRPC service is `cambiumdb.v1.CambiumDb` in [`proto/cambiumdb/v1/cambiumdb.proto`](../proto/cambiumdb/v1/cambiumdb.proto).
 
 ## Configuration
 
-All settings are `GROVEFS_`-prefixed environment variables; see [`src/config.rs`](../src/config.rs) for the full list and defaults.
+All settings are `CAMBIUMDB_`-prefixed environment variables; see [`src/config.rs`](../src/config.rs) for the full list and defaults.
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `GROVEFS_REDIS_URL` | yes | Redis connection string |
-| `GROVEFS_S3_BUCKET`, `GROVEFS_S3_REGION` | yes | Backing bucket |
-| `GROVEFS_S3_ENDPOINT`, `GROVEFS_S3_FORCE_PATH_STYLE` | no | S3-compatible stores |
-| `GROVEFS_AUTH_CLIENTS` | yes | JSON array of client policies (below) |
-| `GROVEFS_AUTH_KEY_SOURCE` | no | `env` (default) or `aws-ssm` |
-| `GROVEFS_TRANSPORT` | no | `http`, `grpc` or `both` (default) |
+| `CAMBIUMDB_REDIS_URL` | yes | Redis connection string |
+| `CAMBIUMDB_S3_BUCKET`, `CAMBIUMDB_S3_REGION` | yes | Backing bucket |
+| `CAMBIUMDB_S3_ENDPOINT`, `CAMBIUMDB_S3_FORCE_PATH_STYLE` | no | S3-compatible stores |
+| `CAMBIUMDB_AUTH_CLIENTS` | yes | JSON array of client policies (below) |
+| `CAMBIUMDB_AUTH_KEY_SOURCE` | no | `env` (default) or `aws-ssm` |
+| `CAMBIUMDB_TRANSPORT` | no | `http`, `grpc` or `both` (default) |
 
 S3 credentials come from the standard AWS credential chain (`AWS_ACCESS_KEY_ID`, instance roles, workload identity, ...).
 
@@ -79,9 +79,9 @@ Every write commits through an S3 conditional put (`If-None-Match` / `If-Match`)
 - **AWS S3**
 - **SeaweedFS ≥ 4.55**: verified, including under concurrent writes. SeaweedFS 3.97 fails: it rejects a second conditional put but lets concurrent ones all succeed.
 
-Any other S3-compatible store must pass the startup check. On startup GroveFS writes probe objects under `.grovefs/probe/` and checks both `If-None-Match` and `If-Match`, sequentially and concurrently: a repeated create-only put and a put on a stale ETag must be rejected, a put on the current ETag must succeed, and at most one of several concurrent create-only puts, or of several concurrent puts on the same ETag, may succeed. It then deletes the probe objects. If the backend fails, GroveFS refuses to start with `S3 backend does not enforce conditional writes`.
+Any other S3-compatible store must pass the startup check. On startup CambiumDB writes probe objects under `.cambiumdb/probe/` and checks both `If-None-Match` and `If-Match`, sequentially and concurrently: a repeated create-only put and a put on a stale ETag must be rejected, a put on the current ETag must succeed, and at most one of several concurrent create-only puts, or of several concurrent puts on the same ETag, may succeed. It then deletes the probe objects. If the backend fails, CambiumDB refuses to start with `S3 backend does not enforce conditional writes`.
 
-In a versioned bucket, each process start leaves delete markers and noncurrent versions under `.grovefs/probe/`; a lifecycle rule on that prefix can expire them.
+In a versioned bucket, each process start leaves delete markers and noncurrent versions under `.cambiumdb/probe/`; a lifecycle rule on that prefix can expire them.
 
 ### Authentication
 
@@ -89,12 +89,12 @@ Clients authenticate with `Authorization: Bearer <key>`. Each client policy name
 
 ```json
 [
-  {"name": "ingest", "key_env": "GROVEFS_KEY_INGEST", "allowed_prefixes": ["raw/"], "allowed_operations": ["write"]},
-  {"name": "reader", "key_env": "GROVEFS_KEY_READER", "allowed_operations": ["read"]}
+  {"name": "ingest", "key_env": "CAMBIUMDB_KEY_INGEST", "allowed_prefixes": ["raw/"], "allowed_operations": ["write"]},
+  {"name": "reader", "key_env": "CAMBIUMDB_KEY_READER", "allowed_operations": ["read"]}
 ]
 ```
 
-By default `key_env` is an environment variable name. With the `aws-ssm` feature and `GROVEFS_AUTH_KEY_SOURCE=aws-ssm`, keys are read from SSM Parameter Store at `{GROVEFS_AUTH_SSM_PREFIX}{key_env}`. Keys are stored only as SHA-256 hashes in memory.
+By default `key_env` is an environment variable name. With the `aws-ssm` feature and `CAMBIUMDB_AUTH_KEY_SOURCE=aws-ssm`, keys are read from SSM Parameter Store at `{CAMBIUMDB_AUTH_SSM_PREFIX}{key_env}`. Keys are stored only as SHA-256 hashes in memory.
 
 ### Cargo features
 
@@ -107,8 +107,8 @@ Docker: `docker build --build-arg FEATURES="sentry aws-ssm" .`
 
 ## Deployment
 
-- **Local:** `docker compose up --build` (full stack) or `make dev` (dependencies in Docker, GroveFS via `cargo run` with settings from `.env`; copy `.env.example`).
-- **Kubernetes:** kustomize manifests in [`deploy/k8s`](../deploy/k8s). `base/` is the GroveFS Deployment and Service and expects a `grovefs-secrets` Secret; `overlays/dev` adds in-cluster Redis and SeaweedFS for a self-contained test install (`kubectl apply -k deploy/k8s/overlays/dev`).
+- **Local:** `docker compose up --build` (full stack) or `make dev` (dependencies in Docker, CambiumDB via `cargo run` with settings from `.env`; copy `.env.example`).
+- **Kubernetes:** kustomize manifests in [`deploy/k8s`](../deploy/k8s). `base/` is the CambiumDB Deployment and Service and expects a `cambiumdb-secrets` Secret; `overlays/dev` adds in-cluster Redis and SeaweedFS for a self-contained test install (`kubectl apply -k deploy/k8s/overlays/dev`).
 
 ## Development
 

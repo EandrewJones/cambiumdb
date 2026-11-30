@@ -23,9 +23,9 @@ pub enum L3Error {
     /// no longer matches (`IfMatch`).
     #[error("S3 precondition failed")]
     PreconditionFailed,
-    /// The object is marked framed (`grovefs-format: 1`) but its body is not a
-    /// valid frame, or its `grovefs-format` value is unknown.
-    #[error("stored object {path} has a malformed GroveFS frame: {reason}")]
+    /// The object is marked framed (`cambiumdb-format: 1`) but its body is not a
+    /// valid frame, or its `cambiumdb-format` value is unknown.
+    #[error("stored object {path} has a malformed CambiumDB frame: {reason}")]
     CorruptFrame { path: String, reason: FrameError },
 }
 
@@ -43,12 +43,12 @@ pub enum PutCondition {
 pub struct L3Head {
     pub meta: ObjectMeta,
     pub etag: String,
-    /// The `grovefs-commit-id` of the put that wrote this object, if any.
+    /// The `cambiumdb-commit-id` of the put that wrote this object, if any.
     pub commit_id: Option<String>,
 }
 
 /// S3 metadata key holding the id of the commit attempt that wrote the object.
-const COMMIT_ID_KEY: &str = "grovefs-commit-id";
+const COMMIT_ID_KEY: &str = "cambiumdb-commit-id";
 
 /// S3-backed durable store — the source of truth for all content.
 ///
@@ -70,16 +70,16 @@ fn parse_s3_metadata(
     fallback_content_type: Option<&str>,
 ) -> (u64, String, i64) {
     let version: u64 = metadata
-        .get("grovefs-version")
+        .get("cambiumdb-version")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let content_type = metadata
-        .get("grovefs-content-type")
+        .get("cambiumdb-content-type")
         .cloned()
         .or_else(|| fallback_content_type.map(|s| s.to_string()))
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let updated_at: i64 = metadata
-        .get("grovefs-updated-at")
+        .get("cambiumdb-updated-at")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     (version, content_type, updated_at)
@@ -114,17 +114,17 @@ fn reported_size(metadata: &HashMap<String, String>, stored_size: u64) -> Result
 }
 
 /// Custom metadata headers written with every object, including the
-/// `grovefs-format` marker: every body this store writes is framed.
+/// `cambiumdb-format` marker: every body this store writes is framed.
 fn build_put_metadata(meta: &ObjectMeta) -> HashMap<String, String> {
     let mut metadata = HashMap::with_capacity(4);
     metadata.insert(FORMAT_KEY.to_string(), FORMAT_V1.to_string());
-    metadata.insert("grovefs-version".to_string(), meta.version.to_string());
+    metadata.insert("cambiumdb-version".to_string(), meta.version.to_string());
     metadata.insert(
-        "grovefs-content-type".to_string(),
+        "cambiumdb-content-type".to_string(),
         meta.content_type.clone(),
     );
     metadata.insert(
-        "grovefs-updated-at".to_string(),
+        "cambiumdb-updated-at".to_string(),
         meta.updated_at.to_string(),
     );
     metadata
@@ -216,10 +216,10 @@ impl L3Store {
         Some((endpoint, self.bucket.clone()))
     }
 
-    /// Fetch an object and its custom metadata (`grovefs-version`, `grovefs-content-type`,
-    /// `grovefs-updated-at`). These headers are the only reliable way to recover version
+    /// Fetch an object and its custom metadata (`cambiumdb-version`, `cambiumdb-content-type`,
+    /// `cambiumdb-updated-at`). These headers are the only reliable way to recover version
     /// and content-type since S3 doesn't track them natively.
-    /// A framed body (`grovefs-format: 1`) is returned without its frame; an
+    /// A framed body (`cambiumdb-format: 1`) is returned without its frame; an
     /// unframed one is returned as-is. A malformed frame or an unknown format is
     /// [`L3Error::CorruptFrame`].
     pub async fn get(&self, path: &str) -> Result<Option<Object>, L3Error> {
@@ -275,8 +275,8 @@ impl L3Store {
         }
     }
 
-    /// Store an object with custom metadata headers (`grovefs-version`, `grovefs-content-type`,
-    /// `grovefs-updated-at`) so they can be recovered on subsequent reads.
+    /// Store an object with custom metadata headers (`cambiumdb-version`, `cambiumdb-content-type`,
+    /// `cambiumdb-updated-at`) so they can be recovered on subsequent reads.
     /// The body is stored framed with a fresh nonce (see [`frame`]).
     pub async fn put(&self, path: &str, content: &Bytes, meta: &ObjectMeta) -> Result<(), L3Error> {
         let metadata = build_put_metadata(meta);
@@ -298,7 +298,7 @@ impl L3Store {
     /// Write an object only if `cond` holds, returning the new ETag (unique per
     /// call, because the body is framed with a fresh nonce; see [`frame`]). A lost race
     /// surfaces as [`L3Error::PreconditionFailed`]. This is the commit point for writes.
-    /// `commit_id` is stored as `grovefs-commit-id` so a writer can recognise its own
+    /// `commit_id` is stored as `cambiumdb-commit-id` so a writer can recognise its own
     /// write after an ambiguous outcome (see [`L3Head::commit_id`]).
     pub async fn put_conditional(
         &self,

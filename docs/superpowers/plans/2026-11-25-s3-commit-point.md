@@ -27,7 +27,7 @@
 ## Global Constraints
 
 - Versions are `u64`, start at 1, and increase by exactly 1 per committed write of a path.
-- S3 object metadata keys stay `grovefs-version`, `grovefs-content-type`, `grovefs-updated-at`.
+- S3 object metadata keys stay `cambiumdb-version`, `cambiumdb-content-type`, `cambiumdb-updated-at`.
 - Redis key prefix stays `gfs:`; the companion version key is `gfs:v:{path}`, used only for cache comparisons.
 - HTTP: `VersionConflict` → 409 (unchanged); `Contended` → 503. gRPC: `VersionConflict` → `ABORTED` (unchanged); `Contended` → `UNAVAILABLE`.
 - `cargo clippy --all-targets --all-features -- -D warnings` and `cargo fmt -- --check` pass after every task.
@@ -125,7 +125,7 @@
 - [ ] **Step 1: Write / replace the failing tests:**
   - Replace the phase2 test that asserts `gfs:v:{path}` has a TTL with `version_survives_redis_flush`: PUT twice → versions 1, 2; run `FLUSHALL` on the test Redis; PUT → body `{"version":3}`.
   - Add `concurrent_http_conditional_writes_one_winner` (in `read_write_test.rs`): create (v1); 10 concurrent PUTs with `X-If-Version: 1` → exactly one 200 with version 2, nine 409.
-  - Replace `write_behind_not_in_s3_before_flush` with `write_behind_is_committed_synchronously`: PUT with `X-Write-Mode: write-behind`; immediately `head_object` on S3 → exists with `grovefs-version` = the returned version.
+  - Replace `write_behind_not_in_s3_before_flush` with `write_behind_is_committed_synchronously`: PUT with `X-Write-Mode: write-behind`; immediately `head_object` on S3 → exists with `cambiumdb-version` = the returned version.
   - Add `contended_maps_to_503` as a unit test of the HTTP error mapping (`StoreError::Contended` → 503), next to the existing `AppError` mapping tests, or create `tests/unit/http_error_test.rs` if none exist.
 - [ ] **Step 2: Run** `cargo test --test integration` and `cargo test --test unit` → the new tests FAIL.
 - [ ] **Step 3: Implement.** In `Store::write`:
@@ -182,11 +182,11 @@
 - Produces: `pub async fn verify_conditional_writes(l3: &L3Store) -> Result<(), StoreError>`, which returns `StoreError::Internal("S3 backend does not enforce conditional writes (If-None-Match); refusing to start because concurrent writes could be lost")`.
 
 - [ ] **Step 1: Write the failing tests:**
-  - `probe_passes_on_seaweedfs`: `verify_conditional_writes` → Ok, and no object remains under `.grovefs/probe/` afterwards (`list_objects_v2` with that prefix is empty).
+  - `probe_passes_on_seaweedfs`: `verify_conditional_writes` → Ok, and no object remains under `.cambiumdb/probe/` afterwards (`list_objects_v2` with that prefix is empty).
   - `probe_rejects_localstack_3_0`: start `localstack/localstack:3.0` (S3 only) through the existing testcontainers-modules LocalStack image → `verify_conditional_writes` returns `Err(StoreError::Internal(msg))` with `msg` containing `"does not enforce conditional writes"`.
   - `store_new_fails_on_unsafe_backend`: `Store::new_with_s3_client` against that LocalStack → `Err`.
 - [ ] **Step 2: Run** → FAIL.
-- [ ] **Step 3: Implement.** Key `.grovefs/probe/{uuid v4}`: put `IfAbsent` → must be Ok; put `IfAbsent` again → must be `Err(PreconditionFailed)`, anything else fails the check; always attempt `delete` of the key before returning. Errors other than `PreconditionFailed` on the second put (network, auth) are returned as `StoreError::S3` so that misconfiguration isn't reported as an unsafe backend.
+- [ ] **Step 3: Implement.** Key `.cambiumdb/probe/{uuid v4}`: put `IfAbsent` → must be Ok; put `IfAbsent` again → must be `Err(PreconditionFailed)`, anything else fails the check; always attempt `delete` of the key before returning. Errors other than `PreconditionFailed` on the second put (network, auth) are returned as `StoreError::S3` so that misconfiguration isn't reported as an unsafe backend.
 - [ ] **Step 4: Update docs.** README "Configuration": supported backends are AWS S3 and SeaweedFS ≥ 3.97 (verified); any other S3-compatible store must pass the startup check. ARCHITECTURE: one line on the probe.
 - [ ] **Step 5: Run** `cargo test --test unit && cargo test --test integration` → PASS; `docker compose up --build`, then the README curl examples still return 200 / 409 as documented.
 - [ ] **Step 6: Commit** `feat(store): refuse to start on S3 backends that ignore conditional writes`
