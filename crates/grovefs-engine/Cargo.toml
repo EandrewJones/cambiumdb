@@ -10,6 +10,9 @@ grovefs-core = { path = "../grovefs-core" }
 grovefs-storage = { path = "../grovefs-storage" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 futures = "0.3"
+bytes = "1"
+rand = "0.10"
+thiserror = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util"] }
