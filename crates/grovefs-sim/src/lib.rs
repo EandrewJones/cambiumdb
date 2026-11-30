@@ -3,10 +3,12 @@
 //! One seeded `ChaCha8Rng`, one `BinaryHeap` ordered by (time, insertion sequence), no wall
 //! clock, no threads and no hash-order iteration: the same seed always yields the same trace.
 pub mod faults;
+pub mod invariants;
+pub mod real;
 pub mod scheduler;
 pub mod storage_model;
 pub mod workload;
 
 pub use faults::FaultRates;
-pub use scheduler::{Sim, SimConfig, SimReport};
-pub use storage_model::{LatencyProfile, StorageModel};
+pub use scheduler::{Monitor, Sim, SimConfig, SimReport};
+pub use storage_model::{FaultCounts, LatencyProfile, StorageModel};

@@ -367,6 +367,10 @@ impl Owner {
         if blobs.is_empty() {
             return self.put_segment();
         }
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::SegmentBeforeBlobs) {
+            self.put_segment();
+        }
         for (hash, bytes) in blobs {
             let key = keys::blob(&self.ns, &hash);
             self.send(
@@ -398,6 +402,40 @@ impl Owner {
         };
         let slot = f.slot;
         self.send(Purpose::PutSegment(slot), request);
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::AckBeforeDurable) {
+            self.ack_inflight_early();
+        }
+    }
+
+    /// Mutation `AckBeforeDurable`: acks every waiter of the in-flight batch with the outcome
+    /// its segment will record, before the put has landed.
+    #[cfg(feature = "mutation-testing")]
+    fn ack_inflight_early(&mut self) {
+        let Some(st) = self.serving() else {
+            return;
+        };
+        let Some(f) = st.inflight.as_ref() else {
+            return;
+        };
+        let acks: Vec<(ClientTag, Outcome)> = f
+            .segment
+            .entries
+            .iter()
+            .flat_map(|e| {
+                let outcome = match &e.status {
+                    LogStatus::Committed { seq } => Outcome::Committed { seq: *seq },
+                    LogStatus::Rejected { record } => Outcome::Conflict {
+                        record: record.clone(),
+                    },
+                };
+                let tags = st.waiters.get(&e.op_id).cloned().unwrap_or_default();
+                tags.into_iter().map(move |t| (t, outcome.clone()))
+            })
+            .collect();
+        for (tag, outcome) in acks {
+            self.ack(tag, outcome);
+        }
     }
 
     // ---- responses ----------------------------------------------------------------------

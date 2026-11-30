@@ -55,7 +55,13 @@ impl Owner {
             return;
         }
         let slot = self.index.last_segment();
-        let bytes = encode_checkpoint(&self.index.to_checkpoint(&self.ns));
+        #[allow(unused_mut)]
+        let mut ck = self.index.to_checkpoint(&self.ns);
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::CheckpointOmitsOutcomes) {
+            ck.outcomes.clear();
+        }
+        let bytes = encode_checkpoint(&ck);
         let covers = (c.segments, c.bytes);
         c.inflight = Some(CkptInFlight {
             slot,

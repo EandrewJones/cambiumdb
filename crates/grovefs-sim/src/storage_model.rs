@@ -1,9 +1,10 @@
 //! In-memory object store with latency and fault injection that records a conformance trace.
-use crate::faults::{roll, unit, Fault, FaultRates};
+use crate::faults::{roll, unit, Fault, FaultRates, STALL_MAX_US, STALL_MIN_US};
 use bytes::Bytes;
 use grovefs_core::conformance::TraceEvent;
 use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use grovefs_core::types::Instant;
+use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
 
@@ -75,12 +76,22 @@ pub struct Issued {
     pub fault: Fault,
 }
 
+/// How many of each fault the model has injected, counted when the request completes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FaultCounts {
+    pub put_lands_but_ambiguous: u64,
+    pub put_ambiguous_not_landed: u64,
+    pub transient: u64,
+    pub stall: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageModel {
     objects: BTreeMap<Key, Bytes>,
     trace: Vec<TraceEvent>,
     latency: LatencyProfile,
     faults: FaultRates,
+    counts: FaultCounts,
 }
 
 impl StorageModel {
@@ -90,6 +101,7 @@ impl StorageModel {
             trace: Vec::new(),
             latency,
             faults,
+            counts: FaultCounts::default(),
         }
     }
 
@@ -101,15 +113,29 @@ impl StorageModel {
         self.objects.contains_key(key)
     }
 
+    /// Replaces an object outside any request, leaving no trace event. Only for tests that
+    /// plant a bug in the store to prove the invariant checker notices.
+    pub fn overwrite(&mut self, key: Key, bytes: Bytes) {
+        self.objects.insert(key, bytes);
+    }
+
+    pub fn fault_counts(&self) -> FaultCounts {
+        self.counts
+    }
+
     pub fn trace(&self) -> &[TraceEvent] {
         &self.trace
     }
 
-    /// Draws the fault and latency for a request. Exactly three random draws.
+    /// Draws the fault and latency for a request: three random draws, plus one for the stall
+    /// duration when the request stalls.
     pub fn issue(&self, rng: &mut ChaCha8Rng, request: &StorageRequest) -> Issued {
         let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
         let fault = roll(&self.faults, rng, is_put);
-        let latency_us = self.latency.sample_us(rng, is_put);
+        let mut latency_us = self.latency.sample_us(rng, is_put);
+        if fault == Fault::Stall {
+            latency_us += STALL_MIN_US + rng.next_u64() % (STALL_MAX_US - STALL_MIN_US + 1);
+        }
         Issued { latency_us, fault }
     }
 
@@ -122,6 +148,15 @@ impl StorageModel {
         start: Instant,
         end: Instant,
     ) -> StorageResponse {
+        let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
+        let c = &mut self.counts;
+        match fault {
+            Fault::Transient => c.transient += 1,
+            Fault::Stall => c.stall += 1,
+            Fault::PutLandsButAmbiguous if is_put => c.put_lands_but_ambiguous += 1,
+            Fault::PutAmbiguousNotLanded if is_put => c.put_ambiguous_not_landed += 1,
+            _ => {}
+        }
         let resp = match (&request, fault) {
             (_, Fault::Transient) => transient(&request),
             (StorageRequest::PutIfAbsent { .. }, Fault::PutAmbiguousNotLanded) => {
