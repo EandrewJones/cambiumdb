@@ -1,1 +1,216 @@
-//! Stub; filled by a later task.
+//! S3 backend on `object_store`: one attempt per request, create-only puts, and honest errors.
+//!
+//! The core resolves an ambiguous put by reading the slot back, which only works if this
+//! backend never retries on its own (a retry of a landed-but-unacknowledged put would come
+//! back as `AlreadyExists`) and reports an unknown outcome as `Ambiguous`.
+use crate::Storage;
+use bytes::Bytes;
+use futures::TryStreamExt;
+use grovefs_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
+use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
+use object_store::client::HttpError;
+use object_store::path::Path;
+use object_store::{
+    ClientOptions, Error as OsError, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode,
+    PutOptions, PutPayload, RetryConfig,
+};
+use std::error::Error as StdError;
+use std::ops::Range;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct S3Config {
+    pub bucket: String,
+    pub region: String,
+    pub endpoint: Option<String>,
+    pub allow_http: bool,
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
+    /// Use S3 Express One Zone session authentication.
+    pub express: bool,
+    /// Per-request timeout; a put that hits it is `Ambiguous`.
+    pub request_timeout: Duration,
+}
+
+pub struct S3Storage {
+    store: AmazonS3,
+}
+
+impl S3Storage {
+    pub fn new(cfg: S3Config) -> Result<Self, StorageError> {
+        let mut b = AmazonS3Builder::new()
+            .with_bucket_name(cfg.bucket)
+            .with_region(cfg.region)
+            .with_s3_express(cfg.express)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .with_client_options(
+                // `with_client_options` replaces all client options, so allow_http lives here.
+                ClientOptions::new()
+                    .with_allow_http(cfg.allow_http)
+                    .with_timeout(cfg.request_timeout)
+                    .with_connect_timeout(cfg.request_timeout),
+            );
+        if let Some(e) = cfg.endpoint {
+            b = b.with_endpoint(e);
+        }
+        if let Some(a) = cfg.access_key {
+            b = b.with_access_key_id(a);
+        }
+        if let Some(s) = cfg.secret_key {
+            b = b.with_secret_access_key(s);
+        }
+        let store = b
+            .build()
+            .map_err(|e| StorageError::Permanent(e.to_string()))?;
+        Ok(S3Storage { store })
+    }
+}
+
+fn path(key: &Key) -> Result<Path, StorageError> {
+    Path::parse(key.as_str().trim_end_matches('/'))
+        .map_err(|e| StorageError::Permanent(format!("key not representable: {e}")))
+}
+
+/// What the wire told us, found by walking the error's source chain.
+enum Cause {
+    /// The server answered with this HTTP status.
+    Status(u16),
+    /// The request failed at the transport level (timeout, reset, connect, ...).
+    Transport,
+    Unknown,
+}
+
+/// `object_store` keeps its retry-layer error types private, so the status code is read from
+/// the stable text of `RequestError::Status`: "Server returned non-2xx status code: 503 ...".
+fn status_in(msg: &str) -> Option<u16> {
+    let rest = msg.split("non-2xx status code: ").nth(1)?;
+    rest.get(..3)?.parse().ok()
+}
+
+fn cause(e: &OsError) -> Cause {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.downcast_ref::<HttpError>().is_some() {
+            return Cause::Transport;
+        }
+        if let Some(s) = status_in(&err.to_string()) {
+            return Cause::Status(s);
+        }
+        cur = err.source();
+    }
+    Cause::Unknown
+}
+
+fn put_error(e: &OsError) -> StorageError {
+    match cause(e) {
+        Cause::Status(s) if (400..500).contains(&s) && s != 429 => {
+            StorageError::Permanent(e.to_string())
+        }
+        // Timeout, reset, 5xx, throttling, or something we cannot classify: the server may
+        // have applied the put, so the caller must read the slot back.
+        _ => StorageError::Ambiguous,
+    }
+}
+
+fn read_error(e: &OsError) -> StorageError {
+    match cause(e) {
+        Cause::Transport => StorageError::Transient,
+        Cause::Status(s) if s >= 500 || s == 429 => StorageError::Transient,
+        _ => StorageError::Permanent(e.to_string()),
+    }
+}
+
+impl S3Storage {
+    async fn put(&self, key: &Key, bytes: Bytes) -> Result<PutOutcome, StorageError> {
+        let opts = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&path(key)?, PutPayload::from(bytes), opts)
+            .await
+        {
+            Ok(_) => Ok(PutOutcome::Created),
+            Err(OsError::AlreadyExists { .. }) => Ok(PutOutcome::AlreadyExists),
+            Err(e) => Err(put_error(&e)),
+        }
+    }
+
+    async fn get(
+        &self,
+        key: &Key,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<Bytes>, StorageError> {
+        let p = path(key)?;
+        let range = match range {
+            // A bounded empty range is invalid on the wire; an empty read of anything is empty.
+            Some(r) if r.start >= r.end => {
+                return match self.store.head(&p).await {
+                    Ok(_) => Ok(Some(Bytes::new())),
+                    Err(OsError::NotFound { .. }) => Ok(None),
+                    Err(e) => Err(read_error(&e)),
+                };
+            }
+            Some(r) => Some(GetRange::Bounded(r)),
+            None => None,
+        };
+        let opts = GetOptions {
+            range,
+            ..Default::default()
+        };
+        match self.store.get_opts(&p, opts).await {
+            Ok(r) => r.bytes().await.map(Some).map_err(|e| read_error(&e)),
+            Err(OsError::NotFound { .. }) => Ok(None),
+            // The range starts at or past the end of the object: nothing to read.
+            Err(e) if matches!(cause(&e), Cause::Status(416)) => Ok(Some(Bytes::new())),
+            Err(e) => Err(read_error(&e)),
+        }
+    }
+
+    async fn list(&self, prefix: &Key) -> Result<Vec<Key>, StorageError> {
+        // `object_store` lists by directory; list the directory containing the prefix and
+        // filter on the exact string prefix.
+        let s = prefix.as_str();
+        let dir = s.rfind('/').map(|i| &s[..i]).unwrap_or("");
+        let dir_path =
+            if dir.is_empty() {
+                None
+            } else {
+                Some(Path::parse(dir).map_err(|e| {
+                    StorageError::Permanent(format!("prefix not representable: {e}"))
+                })?)
+            };
+        let metas: Vec<_> = self
+            .store
+            .list(dir_path.as_ref())
+            .try_collect()
+            .await
+            .map_err(|e| read_error(&e))?;
+        metas
+            .into_iter()
+            .filter(|m| m.location.as_ref().starts_with(s))
+            .map(|m| {
+                Key::new(m.location.as_ref().to_string())
+                    .map_err(|e| StorageError::Permanent(e.to_string()))
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for S3Storage {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        match req {
+            StorageRequest::PutIfAbsent { key, bytes } => {
+                StorageResponse::Put(self.put(&key, bytes).await)
+            }
+            StorageRequest::Get { key, range } => StorageResponse::Get(self.get(&key, range).await),
+            StorageRequest::List { prefix } => StorageResponse::List(self.list(&prefix).await),
+        }
+    }
+}

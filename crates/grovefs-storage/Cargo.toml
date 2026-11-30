@@ -10,7 +10,10 @@ grovefs-core = { path = "../grovefs-core" }
 async-trait = "0.1"
 bytes = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+object_store = { version = "0.14", features = ["aws"] }
+futures = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+testcontainers = "0.27"
