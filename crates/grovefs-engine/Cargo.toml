@@ -8,3 +8,10 @@ publish = false
 [dependencies]
 grovefs-core = { path = "../grovefs-core" }
 grovefs-storage = { path = "../grovefs-storage" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+futures = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util"] }
+async-trait = "0.1"
+bytes = "1"

@@ -1932,8 +1932,12 @@ dependencies = [
 name = "grovefs-engine"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
  "grovefs-core",
  "grovefs-storage",
+ "tokio",
 ]
 
 [[package]]
