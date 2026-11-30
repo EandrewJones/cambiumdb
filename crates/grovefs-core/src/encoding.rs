@@ -1,1 +1,143 @@
-//! Stub; filled by a later task.
+//! Versioned, checksummed encoding of segments and checkpoints.
+//!
+//! Segment layout:
+//! `"GFSL" | version u8 | crc32c u32le | meta_len u32le | meta | data`.
+//! The CRC covers everything after the CRC field. `meta` is the postcard encoding of the
+//! `Segment` with every inline payload replaced by an empty `Bytes` and `range = 0..len`.
+//! `data` is the concatenation of all inline payloads in entry order, then path order,
+//! so the exact byte range of each payload inside the object is known and stable.
+//!
+//! Checkpoint layout: `"GFSC" | version u8 | crc32c u32le | postcard(Checkpoint)`.
+use crate::types::{Checkpoint, Content, CorruptError, LoggedUpdate, Segment};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+
+const SEG_MAGIC: &[u8; 4] = b"GFSL";
+const CKPT_MAGIC: &[u8; 4] = b"GFSC";
+const VERSION: u8 = 1;
+/// magic + version + crc
+const PREFIX: usize = 9;
+
+fn corrupt(reason: &str) -> CorruptError {
+    CorruptError {
+        reason: reason.to_string(),
+    }
+}
+
+fn check_frame<'a>(buf: &'a [u8], magic: &[u8; 4]) -> Result<&'a [u8], CorruptError> {
+    if buf.len() < PREFIX {
+        return Err(corrupt("truncated header"));
+    }
+    if &buf[..4] != magic {
+        return Err(corrupt("bad magic"));
+    }
+    if buf[4] != VERSION {
+        return Err(corrupt("unsupported version"));
+    }
+    let crc = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
+    if crc32c::crc32c(&buf[PREFIX..]) != crc {
+        return Err(corrupt("crc mismatch"));
+    }
+    Ok(&buf[PREFIX..])
+}
+
+fn frame(magic: &[u8; 4], body_parts: &[&[u8]], body_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PREFIX + body_len);
+    out.extend_from_slice(magic);
+    out.push(VERSION);
+    out.extend_from_slice(&[0; 4]);
+    for p in body_parts {
+        out.extend_from_slice(p);
+    }
+    let crc = crc32c::crc32c(&out[PREFIX..]);
+    out[5..9].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Encode a segment. The input `range`s are ignored; `decode_segment` of the result yields each
+/// inline put's exact byte range inside the encoded object (meta stores lengths only, so the
+/// offsets never affect the meta size).
+pub fn encode_segment(seg: &Segment) -> Bytes {
+    let mut meta_seg = seg.clone();
+    let mut data: Vec<u8> = Vec::new();
+    for e in &mut meta_seg.entries {
+        for u in e.updates.values_mut() {
+            if let LoggedUpdate::Put {
+                content: Content::Inline { bytes, range },
+                ..
+            } = u
+            {
+                let len = u32::try_from(bytes.len()).expect("inline payload fits u32");
+                data.extend_from_slice(bytes);
+                *bytes = Bytes::new();
+                *range = 0..len;
+            }
+        }
+    }
+    let meta = postcard::to_allocvec(&meta_seg).expect("segment serializes");
+    let meta_len = u32::try_from(meta.len()).expect("segment meta fits u32");
+    let ml = meta_len.to_le_bytes();
+    let out = frame(SEG_MAGIC, &[&ml, &meta, &data], 4 + meta.len() + data.len());
+    Bytes::from(out)
+}
+
+pub fn decode_segment(buf: &[u8]) -> Result<Segment, CorruptError> {
+    let body = check_frame(buf, SEG_MAGIC)?;
+    if body.len() < 4 {
+        return Err(corrupt("truncated meta length"));
+    }
+    let meta_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let rest = &body[4..];
+    if rest.len() < meta_len {
+        return Err(corrupt("meta length exceeds segment"));
+    }
+    let (meta, data) = rest.split_at(meta_len);
+    let (mut seg, tail): (Segment, &[u8]) =
+        postcard::take_from_bytes(meta).map_err(|_| corrupt("undecodable segment meta"))?;
+    if !tail.is_empty() {
+        return Err(corrupt("trailing bytes in meta"));
+    }
+    let data_start = PREFIX + 4 + meta_len;
+    let mut off = 0usize;
+    for e in &mut seg.entries {
+        for u in e.updates.values_mut() {
+            if let LoggedUpdate::Put {
+                content: Content::Inline { bytes, range },
+                ..
+            } = u
+            {
+                if range.start != 0 {
+                    return Err(corrupt("bad inline length"));
+                }
+                let len = range.end as usize;
+                let end = off
+                    .checked_add(len)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| corrupt("inline data out of bounds"))?;
+                *bytes = Bytes::copy_from_slice(&data[off..end]);
+                *range = u32::try_from(data_start + off).map_err(|_| corrupt("range overflow"))?
+                    ..u32::try_from(data_start + end).map_err(|_| corrupt("range overflow"))?;
+                off = end;
+            }
+        }
+    }
+    if off != data.len() {
+        return Err(corrupt("unaccounted inline data"));
+    }
+    Ok(seg)
+}
+
+/// SHA-256 of the full encoded segment.
+pub fn segment_hash(encoded: &[u8]) -> [u8; 32] {
+    Sha256::digest(encoded).into()
+}
+
+pub fn encode_checkpoint(ck: &Checkpoint) -> Bytes {
+    let body = postcard::to_allocvec(ck).expect("checkpoint serializes");
+    Bytes::from(frame(CKPT_MAGIC, &[&body], body.len()))
+}
+
+pub fn decode_checkpoint(buf: &[u8]) -> Result<Checkpoint, CorruptError> {
+    let body = check_frame(buf, CKPT_MAGIC)?;
+    postcard::from_bytes(body).map_err(|_| corrupt("undecodable checkpoint"))
+}
