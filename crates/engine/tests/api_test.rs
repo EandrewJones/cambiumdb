@@ -172,7 +172,9 @@ async fn open_submit_read_round_trip() {
         .submit(OpBuilder::new("alice").put("big", big.clone(), Metadata::new()))
         .await
         .unwrap();
+    storage.clear_gets();
     let value = ns.read("big").await.unwrap().unwrap();
+    assert_eq!(storage.gets_containing("/blob/"), 1);
     assert_eq!(value.version, seq_of(&out));
     assert_eq!(value.content, big);
 
@@ -299,6 +301,23 @@ async fn state_at_returns_past_value_after_overwrite() {
     } else {
         (s2, b"x2", b"x1")
     };
+
+    // x1 and x2 landed in one segment (two entries touching "b"), so the snapshot at `first`
+    // really is cut mid-segment.
+    let name = Namespace::new("history").unwrap();
+    let mut b_segments = vec![];
+    for key in list(&storage.inner, keys::log_prefix(&name)).await {
+        let seg = decode_segment(&get(&storage.inner, &key).await).unwrap();
+        let n = seg
+            .entries
+            .iter()
+            .filter(|e| e.updates.keys().any(|p| p.as_str() == "b"))
+            .count();
+        if n > 0 {
+            b_segments.push(n);
+        }
+    }
+    assert_eq!(b_segments, vec![2], "x1 and x2 must share one segment");
 
     // Wait for the periodic checkpoint so state_at starts from one.
     let ckpt_prefix = keys::ckpt_prefix(&Namespace::new("history").unwrap());

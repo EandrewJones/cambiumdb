@@ -54,14 +54,12 @@ pub struct ValueInfo {
     pub deleted: bool,
 }
 
-impl From<&Entry> for ValueInfo {
-    fn from(e: &Entry) -> Self {
-        ValueInfo {
-            version: e.version,
-            metadata: e.metadata.clone(),
-            size: e.size,
-            deleted: matches!(e.location, Location::Tombstone),
-        }
+fn value_info(e: &Entry) -> ValueInfo {
+    ValueInfo {
+        version: e.version,
+        metadata: e.metadata.clone(),
+        size: e.size,
+        deleted: matches!(e.location, Location::Tombstone),
     }
 }
 
@@ -848,7 +846,7 @@ impl Snapshot {
     /// What the snapshot knows about `path` as of `seq`, tombstones included (`deleted: true`);
     /// `None` if never written (or `path` is not a valid path).
     pub fn get(&self, path: &str) -> Option<ValueInfo> {
-        self.index.get(&Path::new(path).ok()?).map(ValueInfo::from)
+        self.index.get(&Path::new(path).ok()?).map(value_info)
     }
 
     /// The live value at `path` as of `seq`.
