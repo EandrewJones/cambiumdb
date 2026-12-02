@@ -218,11 +218,12 @@ pub fn check_requirement(
 fn entry_for(segment: SegNo, seq: Seq, u: &LoggedUpdate) -> Entry {
     match u {
         LoggedUpdate::Put { content, metadata } => match content {
-            Content::Inline { range, .. } => Entry {
+            Content::Inline { range, crc32c, .. } => Entry {
                 version: seq,
                 location: Location::Inline {
                     segment,
                     range: range.clone(),
+                    crc32c: *crc32c,
                 },
                 metadata: metadata.clone(),
                 size: u64::from(range.end.saturating_sub(range.start)),
@@ -262,7 +263,7 @@ pub fn replay(
 /// `None` for a tombstone.
 pub fn fetch_for(ns: &Namespace, entry: &Entry) -> Option<(Key, Option<Range<u64>>)> {
     let (key, range) = match &entry.location {
-        Location::Inline { segment, range } => (
+        Location::Inline { segment, range, .. } => (
             crate::keys::log(ns, *segment),
             Some(u64::from(range.start)..u64::from(range.end)),
         ),

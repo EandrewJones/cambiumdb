@@ -3,7 +3,8 @@
 //! Segment layout:
 //! `"CDBL" | version u8 | crc32c u32le | meta_len u32le | meta | data`.
 //! The CRC covers everything after the CRC field. `meta` is the postcard encoding of the
-//! `Segment` with every inline payload replaced by an empty `Bytes` and `range = 0..len`.
+//! `Segment` with every inline payload replaced by an empty `Bytes`, `range = 0..len` and the
+//! payload's CRC32C, so meta keeps each payload's length and checksum.
 //! `data` is the concatenation of all inline payloads in entry order, then path order,
 //! so the exact byte range of each payload inside the object is known and stable.
 //!
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 const SEG_MAGIC: &[u8; 4] = b"CDBL";
 const CKPT_MAGIC: &[u8; 4] = b"CDBC";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 /// magic + version + crc
 const PREFIX: usize = 9;
 
@@ -71,11 +72,17 @@ pub fn encode_segment_filled(seg: &Segment) -> (Bytes, Segment) {
     for e in &mut meta_seg.entries {
         for u in e.updates.values_mut() {
             if let LoggedUpdate::Put {
-                content: Content::Inline { bytes, range },
+                content:
+                    Content::Inline {
+                        bytes,
+                        range,
+                        crc32c,
+                    },
                 ..
             } = u
             {
                 let len = u32::try_from(bytes.len()).expect("inline payload fits u32");
+                *crc32c = crc32c::crc32c(bytes);
                 data.extend_from_slice(bytes);
                 *bytes = Bytes::new();
                 *range = 0..len;
@@ -91,10 +98,16 @@ pub fn encode_segment_filled(seg: &Segment) -> (Bytes, Segment) {
     for e in &mut filled.entries {
         for u in e.updates.values_mut() {
             if let LoggedUpdate::Put {
-                content: Content::Inline { bytes, range },
+                content:
+                    Content::Inline {
+                        bytes,
+                        range,
+                        crc32c,
+                    },
                 ..
             } = u
             {
+                *crc32c = crc32c::crc32c(bytes);
                 let start = u32::try_from(off).expect("range fits u32");
                 off += bytes.len();
                 *range = start..u32::try_from(off).expect("range fits u32");
@@ -127,7 +140,12 @@ pub fn decode_segment(buf: &[u8]) -> Result<Segment, CorruptError> {
     for e in &mut seg.entries {
         for u in e.updates.values_mut() {
             if let LoggedUpdate::Put {
-                content: Content::Inline { bytes, range },
+                content:
+                    Content::Inline {
+                        bytes,
+                        range,
+                        crc32c,
+                    },
                 ..
             } = u
             {
@@ -139,6 +157,9 @@ pub fn decode_segment(buf: &[u8]) -> Result<Segment, CorruptError> {
                     .checked_add(len)
                     .filter(|&e| e <= data.len())
                     .ok_or_else(|| corrupt("inline data out of bounds"))?;
+                if crc32c::crc32c(&data[off..end]) != *crc32c {
+                    return Err(corrupt("inline crc mismatch"));
+                }
                 *bytes = Bytes::copy_from_slice(&data[off..end]);
                 *range = u32::try_from(data_start + off).map_err(|_| corrupt("range overflow"))?
                     ..u32::try_from(data_start + end).map_err(|_| corrupt("range overflow"))?;

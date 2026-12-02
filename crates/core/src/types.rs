@@ -175,8 +175,15 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Location {
-    Inline { segment: SegNo, range: Range<u32> },
-    Blob { hash: [u8; 32] },
+    Inline {
+        segment: SegNo,
+        range: Range<u32>,
+        /// CRC32C of the payload; the encoder fills it when the segment is written.
+        crc32c: u32,
+    },
+    Blob {
+        hash: [u8; 32],
+    },
     Tombstone,
 }
 
@@ -196,8 +203,16 @@ pub struct WriterToken {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Content {
-    Inline { bytes: Bytes, range: Range<u32> },
-    Blob { hash: [u8; 32], size: u64 },
+    Inline {
+        bytes: Bytes,
+        range: Range<u32>,
+        /// CRC32C of `bytes`; callers pass 0 and the encoder fills it, as it fills `range`.
+        crc32c: u32,
+    },
+    Blob {
+        hash: [u8; 32],
+        size: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

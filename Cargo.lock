@@ -1138,6 +1138,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "cambiumdb-core",
+ "crc32c",
  "rand_chacha 0.9.0",
 ]
 

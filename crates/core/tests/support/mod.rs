@@ -404,6 +404,7 @@ pub fn build_next(
                         content: Content::Inline {
                             bytes: c.clone(),
                             range: 0..0,
+                            crc32c: 0,
                         },
                         metadata: Metadata::new(),
                     },

@@ -619,7 +619,7 @@ fn modelled_entries(
                     return bad(format!("metadata of {} differs", p.as_str()));
                 }
                 let location = match c {
-                    Content::Inline { range, .. } => {
+                    Content::Inline { range, crc32c, .. } => {
                         let (s, e) = (range.start as usize, range.end as usize);
                         if object.get(s..e) != Some(content.as_ref()) {
                             return bad(format!(
@@ -627,9 +627,13 @@ fn modelled_entries(
                                 p.as_str()
                             ));
                         }
+                        if *crc32c != crc32c::crc32c(content) {
+                            return bad(format!("inline crc of {} is wrong", p.as_str()));
+                        }
                         Location::Inline {
                             segment: SegNo(slot),
                             range: range.clone(),
+                            crc32c: *crc32c,
                         }
                     }
                     Content::Blob { hash, size } => {
