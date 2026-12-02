@@ -1,14 +1,23 @@
 //! The simulator driving the real owner, checked against spec section 5.7's invariants.
 use cambiumdb_core::encoding::{encode_segment, segment_hash};
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::CloseReason;
+use cambiumdb_core::owner::{CloseReason, Notice};
 use cambiumdb_core::types::{LogStatus, Outcome, Seq};
 use cambiumdb_sim::invariants::read_log;
-use cambiumdb_sim::real::{self, namespace};
-use cambiumdb_sim::LatencyProfile;
+use cambiumdb_sim::real::{self, namespace, FaultProfile};
+use cambiumdb_sim::{LatencyProfile, SimConfig};
 
 fn profile() -> LatencyProfile {
     LatencyProfile::s3_standard()
+}
+
+/// A standard-faults run of `seed`.
+fn standard(seed: u64, zombie: bool) -> SimConfig {
+    real::sim_config(seed, profile(), zombie, FaultProfile::Standard)
+}
+
+fn simulate(cfg: SimConfig) -> real::RealRun {
+    real::simulate(cfg, FaultProfile::Standard.owner_config())
 }
 
 #[test]
@@ -17,7 +26,7 @@ fn seeds_0_to_200_pass_all_invariants() {
     let (mut lost, mut not_landed, mut stalls, mut crashes, mut pauses, mut blobs) =
         (0, 0, 0, 0, 0, 0);
     for seed in 0..200 {
-        let run = real::simulate(real::sim_config(seed, profile(), false));
+        let run = simulate(standard(seed, false));
         if let Err(v) = run.check() {
             panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
         }
@@ -66,9 +75,9 @@ fn two_owner_seeds_0_to_100_pass_invariant_8() {
     let mut fenced = 0;
     let mut logs_with_two_writing_epochs = 0;
     for seed in 0..100 {
-        let mut cfg = real::sim_config(seed, profile(), true);
+        let mut cfg = standard(seed, true);
         cfg.crash_rate = 0.0;
-        let run = real::simulate(cfg);
+        let run = simulate(cfg);
         if let Err(v) = run.check() {
             panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
         }
@@ -102,9 +111,9 @@ fn crash_heavy_seeds_pass_invariant_5() {
     let mut crashes = 0;
     let mut crashed_with_state = 0;
     for seed in 0..50 {
-        let mut cfg = real::sim_config(seed, profile(), false);
+        let mut cfg = standard(seed, false);
         cfg.crash_rate = 0.01;
-        let run = real::simulate(cfg);
+        let run = simulate(cfg);
         if let Err(v) = run.check() {
             panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
         }
@@ -126,7 +135,7 @@ fn crash_heavy_seeds_pass_invariant_5() {
 
 #[test]
 fn injected_bug_is_caught() {
-    let mut run = real::simulate(real::sim_config(1, profile(), false));
+    let mut run = simulate(standard(1, false));
     run.check().expect("the unmodified run passes");
     // The bug: an op acked Committed silently vanishes from the log. Drop its entry, renumber
     // the seqs after it and re-chain every later segment, so the log is still well-formed.
@@ -177,12 +186,34 @@ fn injected_bug_is_caught() {
 #[test]
 fn replay_reproduces_identical_trace() {
     for zombie in [false, true] {
-        let a = real::simulate(real::sim_config(7, profile(), zombie));
-        let b = real::simulate(real::sim_config(7, profile(), zombie));
+        let a = simulate(standard(7, zombie));
+        let b = simulate(standard(7, zombie));
         assert!(!a.sim.trace().is_empty());
         assert_eq!(a.sim.trace(), b.sim.trace());
         assert_eq!(a.report, b.report);
-        let c = real::simulate(real::sim_config(8, profile(), zombie));
+        let c = simulate(standard(8, zombie));
         assert_ne!(a.sim.trace(), c.sim.trace());
     }
+}
+
+#[test]
+fn checkpoint_damage_runs_pass_and_corrupt_checkpoints() {
+    let damage = FaultProfile::CheckpointDamage;
+    let (mut corrupted, mut skipped) = (0, 0);
+    for seed in 0..50 {
+        let cfg = real::sim_config(seed, profile(), false, damage);
+        let run = real::simulate(cfg, damage.owner_config());
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        corrupted += run.report.fault_counts.corrupt_checkpoint;
+        skipped += run
+            .report
+            .notices
+            .iter()
+            .filter(|(_, n)| matches!(n, Notice::CheckpointSkipped { .. }))
+            .count();
+    }
+    assert!(corrupted > 0, "corrupted checkpoints {corrupted}");
+    assert!(skipped > 0, "skipped checkpoints {skipped}");
 }

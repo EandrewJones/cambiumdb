@@ -26,24 +26,76 @@ pub fn owner_config() -> OwnerConfig {
 
 /// The fault mix of a standard run: 2% each of a landed-but-ambiguous put, an ambiguous put
 /// that did not land, and a transient error on any request, plus 0.2% of requests stalling
-/// for 31 s, past the op deadline, so that deadline `Unknown`s occur.
+/// for 31 s, past the op deadline, so that deadline `Unknown`s occur. No checkpoint damage.
 pub fn standard_faults() -> FaultRates {
     FaultRates {
         put_lands_but_ambiguous: 0.02,
         put_ambiguous_not_landed: 0.02,
         transient: 0.02,
         stall: 0.002,
+        corrupt_checkpoint: 0.0,
     }
 }
 
-/// A standard run: 4 clients, 200 ops over 16 paths, standard faults, a crash every 500
+/// [`standard_faults`] plus 30% of checkpoint puts stored with one byte flipped, so recovery
+/// must fall back past bad checkpoints.
+pub fn checkpoint_damage_faults() -> FaultRates {
+    FaultRates {
+        corrupt_checkpoint: 0.3,
+        ..standard_faults()
+    }
+}
+
+/// A named fault mix and the owner config that goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultProfile {
+    /// [`standard_faults`] with [`owner_config`].
+    Standard,
+    /// [`checkpoint_damage_faults`], with a checkpoint every 2 segments so many are written.
+    CheckpointDamage,
+}
+
+impl FaultProfile {
+    /// `"standard"` or `"checkpoint-damage"`.
+    pub fn parse(s: &str) -> Option<FaultProfile> {
+        match s {
+            "standard" => Some(FaultProfile::Standard),
+            "checkpoint-damage" => Some(FaultProfile::CheckpointDamage),
+            _ => None,
+        }
+    }
+
+    pub fn faults(self) -> FaultRates {
+        match self {
+            FaultProfile::Standard => standard_faults(),
+            FaultProfile::CheckpointDamage => checkpoint_damage_faults(),
+        }
+    }
+
+    pub fn owner_config(self) -> OwnerConfig {
+        match self {
+            FaultProfile::Standard => owner_config(),
+            FaultProfile::CheckpointDamage => OwnerConfig {
+                checkpoint_every_segments: 2,
+                ..owner_config()
+            },
+        }
+    }
+}
+
+/// A standard run: 4 clients, 200 ops over 16 paths, the profile's faults, a crash every 500
 /// steps and a pause attempt every 200 steps on average, and clients that retry until they get a definitive
 /// answer.
-pub fn sim_config(seed: u64, latency: LatencyProfile, zombie: bool) -> SimConfig {
+pub fn sim_config(
+    seed: u64,
+    latency: LatencyProfile,
+    zombie: bool,
+    profile: FaultProfile,
+) -> SimConfig {
     SimConfig {
         seed,
         latency,
-        faults: standard_faults(),
+        faults: profile.faults(),
         clients: 4,
         ops: 200,
         paths: 16,
@@ -109,7 +161,7 @@ impl RealRun {
 /// Runs the configured simulation to quiescence under the per-step [`LogChecker`], then,
 /// with crashes and pauses off, starts one more
 /// owner on the finished log and runs until it has recovered and gone idle.
-pub fn simulate(cfg: SimConfig) -> RealRun {
+pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
     let instances = Rc::new(RefCell::new(Vec::new()));
     let ids = Rc::clone(&instances);
     let monitor = Box::new(LogChecker::new(namespace()));
@@ -119,7 +171,7 @@ pub fn simulate(cfg: SimConfig) -> RealRun {
             let mut id = [0u8; 16];
             rng.fill_bytes(&mut id);
             ids.borrow_mut().push(InstanceId(id));
-            Owner::new(owner_config(), namespace(), InstanceId(id), now)
+            Owner::new(owner.clone(), namespace(), InstanceId(id), now)
         },
         Some(monitor),
     );
@@ -138,13 +190,17 @@ pub fn simulate(cfg: SimConfig) -> RealRun {
     }
 }
 
-/// One standard run of `seed`, checked.
+/// One run of `seed` under `profile`, checked.
 pub fn run_seed(
     seed: u64,
     latency: LatencyProfile,
     zombie: bool,
+    profile: FaultProfile,
 ) -> Result<SimReport, InvariantViolation> {
-    let run = simulate(sim_config(seed, latency, zombie));
+    let run = simulate(
+        sim_config(seed, latency, zombie, profile),
+        profile.owner_config(),
+    );
     run.check()?;
     Ok(run.report)
 }

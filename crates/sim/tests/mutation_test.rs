@@ -24,7 +24,8 @@ fn run_mutated(
     zombie: bool,
     eligible: impl Fn(&real::RealRun) -> bool,
 ) -> Caught {
-    let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie);
+    let profile = real::FaultProfile::Standard;
+    let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie, profile);
     let mut c = Caught {
         eligible: 0,
         caught: 0,
@@ -32,11 +33,11 @@ fn run_mutated(
     };
     for seed in seeds {
         mutation::set(None);
-        let clean = real::simulate(cfg(seed));
+        let clean = real::simulate(cfg(seed), profile.owner_config());
         clean.check().expect("the clean run passes");
         let can_bite = eligible(&clean);
         mutation::set(Some(m));
-        let result = real::simulate(cfg(seed)).check();
+        let result = real::simulate(cfg(seed), profile.owner_config()).check();
         mutation::set(None);
         if let Err(v) = result {
             if !c.ids.contains(&v.id) {
@@ -141,6 +142,12 @@ fn higher_epoch_absorbed_is_caught() {
 fn no_mutation_passes() {
     mutation::set(None);
     for seed in 0..20 {
-        real::run_seed(seed, LatencyProfile::s3_standard(), true).expect("clean");
+        real::run_seed(
+            seed,
+            LatencyProfile::s3_standard(),
+            true,
+            real::FaultProfile::Standard,
+        )
+        .expect("clean");
     }
 }

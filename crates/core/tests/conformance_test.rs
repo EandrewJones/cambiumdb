@@ -1,9 +1,10 @@
 use bytes::Bytes;
-use cambiumdb_core::conformance::{check, slice_range, TraceEvent};
+use cambiumdb_core::conformance::{check, check_except, slice_range, TraceEvent};
 use cambiumdb_core::storage::{
     Key, PutOutcome, StorageError, StorageRequest as Rq, StorageResponse as Rs,
 };
 use cambiumdb_core::types::Instant;
+use std::collections::BTreeSet;
 
 fn k(s: &str) -> Key {
     Key::new(s.to_string()).unwrap()
@@ -210,4 +211,19 @@ fn slice_range_edges() {
     let reversed = Some(3..1);
     assert_eq!(slice_range(b, &reversed), b"");
     assert_eq!(slice_range(b, &Some(3..99)), b"lo");
+}
+
+#[test]
+fn check_except_ignores_exempt_keys_only() {
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        get("p/a", None, Some(b"y"), 2, 3),
+        put("p/b", b"z", C, 0, 1),
+        get("p/b", None, Some(b"z"), 2, 3),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 2);
+    assert_eq!(check_except(&t, &BTreeSet::new()), check(&t));
+    assert_eq!(check_except(&t, &BTreeSet::from([k("p/a")])), Ok(()));
+    let other = check_except(&t, &BTreeSet::from([k("p/b")]));
+    assert_eq!(other.unwrap_err().property, 2);
 }

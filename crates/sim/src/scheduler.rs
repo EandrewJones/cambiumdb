@@ -1,7 +1,7 @@
 //! The discrete-event scheduler that drives a `StateMachine` against a `StorageModel`.
 use crate::faults::{unit, Fault, FaultRates};
 use crate::invariants::InvariantViolation;
-use crate::storage_model::{LatencyProfile, StorageModel};
+use crate::storage_model::{FaultCounts, LatencyProfile, StorageModel};
 use crate::workload;
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
@@ -47,6 +47,8 @@ pub struct SimReport {
     /// Every notice, with the owner slot that emitted it, in emission order.
     pub notices: Vec<(usize, Notice)>,
     pub trace_len: usize,
+    /// The faults the storage model injected over the whole run.
+    pub fault_counts: FaultCounts,
     pub hit_step_cap: bool,
     pub crashes: u32,
     pub pauses: u32,
@@ -392,6 +394,7 @@ impl<M: StateMachine> Sim<M> {
             closed: self.closed.clone(),
             notices: self.notices.clone(),
             trace_len: self.storage.trace().len(),
+            fault_counts: self.storage.fault_counts(),
             hit_step_cap: self.violation.is_none() && !self.queue.is_empty(),
             crashes: self.crashes,
             pauses: self.pauses,

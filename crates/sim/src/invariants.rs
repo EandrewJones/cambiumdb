@@ -674,8 +674,9 @@ pub fn check_invariants(
     if let Some(v) = ctx.per_step {
         return Err(v.clone());
     }
-    // 10: the storage model honoured the conformance properties.
-    if let Err(v) = conformance::check(trace) {
+    // 10: the storage model honoured the conformance properties, except on the keys its
+    // checkpoint-damage fault corrupted on purpose.
+    if let Err(v) = conformance::check_except(trace, storage.corrupted()) {
         return fail(
             10,
             format!("conformance property {}: {}", v.property, v.detail),
@@ -739,8 +740,8 @@ pub fn check_invariants(
 }
 
 /// Everything invariant 5 compares with the model, keyed by the segment it claims to be at:
-/// every owner's index, every stored checkpoint, and the final owner, which must be serving
-/// at the log's end.
+/// every owner's index, every stored checkpoint the fault model did not corrupt, and the final
+/// owner, which must be serving at the log's end.
 fn recovery_targets(
     storage: &StorageModel,
     ctx: &RunContext,
@@ -755,7 +756,7 @@ fn recovery_targets(
     }
     let ckpt_prefix = keys::ckpt_prefix(ns);
     for (key, bytes) in storage.objects() {
-        if !key.as_str().starts_with(ckpt_prefix.as_str()) {
+        if !key.as_str().starts_with(ckpt_prefix.as_str()) || storage.corrupted().contains(key) {
             continue;
         }
         let ck = decode_checkpoint(bytes)
