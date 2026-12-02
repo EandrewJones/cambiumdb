@@ -195,6 +195,8 @@ impl StorageModel {
                 damaged[at] ^= 0xFF;
                 self.objects.insert(key.clone(), Bytes::from(damaged));
                 self.corrupted.insert(key.clone());
+                // Counted here, not with the other faults above, because it only happens when
+                // the put creates the object.
                 self.counts.corrupt_checkpoint += 1;
                 StorageResponse::Put(Ok(PutOutcome::Created))
             }

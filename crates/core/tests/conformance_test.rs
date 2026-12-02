@@ -227,3 +227,12 @@ fn check_except_ignores_exempt_keys_only() {
     let other = check_except(&t, &BTreeSet::from([k("p/b")]));
     assert_eq!(other.unwrap_err().property, 2);
 }
+
+#[test]
+fn check_except_still_checks_puts_and_missing_reads_of_exempt_keys() {
+    let exempt = BTreeSet::from([k("p/a")]);
+    let two_created = vec![put("p/a", b"x", C, 0, 1), put("p/a", b"y", C, 2, 3)];
+    assert_eq!(check_except(&two_created, &exempt).unwrap_err().property, 1);
+    let vanished = vec![put("p/a", b"x", C, 0, 1), get("p/a", None, None, 2, 3)];
+    assert_eq!(check_except(&vanished, &exempt).unwrap_err().property, 2);
+}

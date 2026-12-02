@@ -56,20 +56,21 @@ pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
     check_events(trace)
 }
 
-/// [`check`], except that puts and Gets of the `exempt` keys are ignored: the simulator's
-/// fault model damaged those objects on purpose, so their content is expected not to match.
-/// Lists are checked as in [`check`].
+/// [`check`], except that bytes read from the `exempt` keys are ignored: the simulator's fault
+/// model damaged those objects on purpose, so their content is expected not to match. Only
+/// Gets of an exempt key that return bytes are dropped; its puts, its Gets that return `None`
+/// and Lists are still checked, so properties 1, 3 and 6 and Get-`None` visibility still hold.
 pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), Violation> {
     if exempt.is_empty() {
         return check_events(trace);
     }
     let kept: Vec<TraceEvent> = trace
         .iter()
-        .filter(|e| match &e.req {
-            StorageRequest::PutIfAbsent { key, .. } | StorageRequest::Get { key, .. } => {
+        .filter(|e| match (&e.req, &e.resp) {
+            (StorageRequest::Get { key, .. }, StorageResponse::Get(Ok(Some(_)))) => {
                 !exempt.contains(key)
             }
-            StorageRequest::List { .. } => true,
+            _ => true,
         })
         .cloned()
         .collect();

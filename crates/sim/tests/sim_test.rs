@@ -134,6 +134,33 @@ fn crash_heavy_seeds_pass_invariant_5() {
 }
 
 #[test]
+fn undecodable_uncorrupted_checkpoint_is_still_invariant_5() {
+    let damage = FaultProfile::CheckpointDamage;
+    let mut run = real::simulate(
+        real::sim_config(0, profile(), false, damage),
+        damage.owner_config(),
+    );
+    run.check().expect("the unmodified run passes");
+    // Stands in for an encoder bug: a checkpoint the fault model did not touch fails to decode.
+    let ns = namespace();
+    let storage = run.sim.storage();
+    let key = storage
+        .objects()
+        .keys()
+        .find(|k| {
+            k.as_str().starts_with(keys::ckpt_prefix(&ns).as_str())
+                && !storage.corrupted().contains(*k)
+        })
+        .expect("some checkpoint escaped the fault")
+        .clone();
+    run.sim
+        .storage_mut()
+        .overwrite(key, bytes::Bytes::from_static(b"garbage"));
+    let v = run.check().expect_err("the bad checkpoint is caught");
+    assert_eq!(v.id, 5, "{}", v.detail);
+}
+
+#[test]
 fn injected_bug_is_caught() {
     let mut run = simulate(standard(1, false));
     run.check().expect("the unmodified run passes");
