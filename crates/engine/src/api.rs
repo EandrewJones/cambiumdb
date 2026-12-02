@@ -5,7 +5,7 @@
 //! engine gives out for it. Reads take the entry from the owner's index and fetch its bytes from
 //! storage through the engine's shared content cache. Every object the cache holds is written
 //! once (put-if-absent), so cached bytes never go stale.
-use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
+use crate::driver::{Clock, Driver, DriverHandle, QueryError, RecoveryTimings, SystemClock};
 use bytes::Bytes;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::{fetch_for, Index};
@@ -505,7 +505,13 @@ impl Engine {
         let clock = Arc::new(SystemClock::new());
         let instance = InstanceId(rand::random());
         let (owner, initial) = Owner::new(self.config.clone(), ns.clone(), instance, clock.now());
-        let driver = Driver::spawn(owner, initial, self.storage.clone(), clock);
+        let driver = Driver::spawn_with_phases(
+            owner,
+            initial,
+            self.storage.clone(),
+            clock,
+            Owner::phase_name,
+        );
         let mut delay = OPEN_POLL_START;
         loop {
             match driver.query(|o| o.phase_name()).await {
@@ -670,6 +676,11 @@ impl NamespaceHandle {
     /// Why the handle closed, once it has.
     pub fn closed(&self) -> Option<ClosedBy> {
         self.inner.driver.closed()
+    }
+
+    /// Per-phase timings of this handle's recovery; `Some` once `Engine::open` has returned.
+    pub fn recovery_timings(&self) -> Option<RecoveryTimings> {
+        self.inner.driver.recovery_timings()
     }
 
     /// Validates and submits `op` under its op id (`OpBuilder::id`).

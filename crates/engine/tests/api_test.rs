@@ -714,3 +714,26 @@ async fn snapshot_get_reports_tombstone_as_deleted() {
     assert!(!live.deleted);
     assert_eq!(live.size, 1);
 }
+
+#[tokio::test]
+async fn recovery_timings_cover_each_recovery_phase() {
+    let (engine, _storage) = engine();
+    let ns = engine.open("workspace-a").await.unwrap();
+
+    let timings = ns.recovery_timings().unwrap();
+    let names: Vec<&str> = timings.phases.iter().map(|p| p.phase).collect();
+    assert_eq!(
+        names,
+        [
+            "claim_epoch",
+            "load_checkpoint",
+            "probe_tail",
+            "write_fence"
+        ]
+    );
+    for span in &timings.phases {
+        assert!(span.in_handle <= span.wall, "{span:?}");
+    }
+    let sum: Duration = timings.phases.iter().map(|p| p.wall).sum();
+    assert_eq!(timings.total(), sum);
+}
