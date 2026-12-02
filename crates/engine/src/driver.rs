@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+// Wall-clock time for timings; `Instant` here is the state machine's own clock type.
 use std::time::Instant as WallInstant;
 use tokio::sync::{mpsc, oneshot};
 
@@ -136,7 +137,6 @@ struct PhaseTracker<M> {
     entered: WallInstant,
     in_handle: Duration,
     spans: Vec<PhaseSpan>,
-    done: bool,
 }
 
 impl<M> PhaseTracker<M> {
@@ -147,7 +147,6 @@ impl<M> PhaseTracker<M> {
             entered: WallInstant::now(),
             in_handle: Duration::ZERO,
             spans: Vec::new(),
-            done: false,
         }
     }
 
@@ -157,9 +156,6 @@ impl<M> PhaseTracker<M> {
 
     /// Closes the current span if the phase changed; `Some` once recovery is over.
     fn observe(&mut self, machine: &M) -> Option<RecoveryTimings> {
-        if self.done {
-            return None;
-        }
         let next = (self.phase_of)(machine);
         if next == self.current {
             return None;
@@ -174,7 +170,6 @@ impl<M> PhaseTracker<M> {
         self.entered = now;
         self.in_handle = Duration::ZERO;
         if Self::is_final(next) {
-            self.done = true;
             return Some(RecoveryTimings {
                 phases: std::mem::take(&mut self.spans),
             });
@@ -424,6 +419,8 @@ impl<M: StateMachine + Send + 'static> Task<M> {
         if let Some(t) = &mut self.tracker {
             if let Some(timings) = t.observe(&self.machine) {
                 *self.shared.timings.lock().unwrap() = Some(timings);
+                // Recovery is over: later feeds are not timed.
+                self.tracker = None;
             }
         }
     }

@@ -737,3 +737,48 @@ async fn recovery_timings_cover_each_recovery_phase() {
     let sum: Duration = timings.phases.iter().map(|p| p.wall).sum();
     assert_eq!(timings.total(), sum);
 }
+
+#[tokio::test]
+async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
+    let config = OwnerConfig {
+        checkpoint_every_segments: 1,
+        ..OwnerConfig::default()
+    };
+    let (engine, storage) = engine_with(config.clone());
+    let ns = engine.open("cold").await.unwrap();
+    for v in [&b"v1"[..], b"v2", b"v3"] {
+        ns.submit(put("a", v)).await.unwrap();
+    }
+    let ckpt_prefix = keys::ckpt_prefix(&Namespace::new("cold").unwrap());
+    for _ in 0..200 {
+        if !list(&storage.inner, ckpt_prefix.clone()).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!list(&storage.inner, ckpt_prefix).await.is_empty());
+    drop(ns);
+    drop(engine);
+
+    let engine = Engine::new(storage.clone(), config);
+    let ns = engine.open("cold").await.unwrap();
+    let timings = ns.recovery_timings().unwrap();
+    let names: Vec<&str> = timings.phases.iter().map(|p| p.phase).collect();
+    assert_eq!(
+        names,
+        [
+            "claim_epoch",
+            "load_checkpoint",
+            "probe_tail",
+            "write_fence"
+        ]
+    );
+    assert_eq!(
+        timings
+            .phases
+            .iter()
+            .filter(|p| p.phase == "load_checkpoint")
+            .count(),
+        1
+    );
+}
