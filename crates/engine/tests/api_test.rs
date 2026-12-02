@@ -7,7 +7,7 @@ use cambiumdb_core::types::*;
 use cambiumdb_engine::api::{Engine, OpBuilder, OpenError, ReadError, SubmitError};
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,7 @@ struct TestStorage {
     gets: Mutex<Vec<String>>,
     fail_gets: AtomicUsize,
     slow_log_puts: AtomicBool,
+    corrupt_keys: Mutex<BTreeSet<String>>,
 }
 
 impl TestStorage {
@@ -33,6 +34,14 @@ impl TestStorage {
     }
     fn clear_gets(&self) {
         self.gets.lock().unwrap().clear();
+    }
+    /// While `key` is corrupt, every Get of it that finds bytes returns them with the last
+    /// byte XOR 0x01.
+    fn corrupt(&self, key: &str) {
+        self.corrupt_keys.lock().unwrap().insert(key.to_string());
+    }
+    fn heal(&self, key: &str) {
+        self.corrupt_keys.lock().unwrap().remove(key);
     }
 }
 
@@ -57,7 +66,17 @@ impl Storage for TestStorage {
             }
             _ => {}
         }
-        self.inner.execute(req).await
+        let corrupt_key = matches!(&req, StorageRequest::Get { key, .. }
+            if self.corrupt_keys.lock().unwrap().contains(key.as_str()));
+        let resp = self.inner.execute(req).await;
+        match resp {
+            StorageResponse::Get(Ok(Some(b))) if corrupt_key && !b.is_empty() => {
+                let mut v = b.to_vec();
+                *v.last_mut().unwrap() ^= 0x01;
+                StorageResponse::Get(Ok(Some(Bytes::from(v))))
+            }
+            other => other,
+        }
     }
 }
 
@@ -548,4 +567,37 @@ async fn txn_commit_without_updates_is_invalid_like_submit() {
     let from_submit = ns.submit(OpBuilder::new("t")).await.unwrap_err();
     assert!(matches!(from_txn, SubmitError::Invalid(_)));
     assert_eq!(from_txn, from_submit);
+}
+
+#[tokio::test]
+async fn inline_read_with_flipped_byte_is_corrupt_and_not_cached() {
+    let (engine, storage) = engine();
+    let ns = engine.open("workspace-a").await.unwrap();
+    ns.submit(put("a", b"hello")).await.unwrap();
+
+    let ns_id = Namespace::new("workspace-a").unwrap();
+    let mut with_entries = vec![];
+    for key in list(&storage.inner, keys::log_prefix(&ns_id)).await {
+        if !decode_segment(&get(&storage.inner, &key).await)
+            .unwrap()
+            .entries
+            .is_empty()
+        {
+            with_entries.push(key);
+        }
+    }
+    assert_eq!(with_entries.len(), 1);
+    let log_key = &with_entries[0];
+    storage.corrupt(log_key);
+
+    match ns.read("a").await {
+        Err(ReadError::Corrupt(m)) => assert!(m.contains("CRC32C"), "{m}"),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+
+    storage.heal(log_key);
+    storage.clear_gets();
+    let (_, bytes) = ns.read("a").await.unwrap().unwrap();
+    assert_eq!(bytes, Bytes::from_static(b"hello"));
+    assert_eq!(storage.gets_containing("/log/"), 1);
 }

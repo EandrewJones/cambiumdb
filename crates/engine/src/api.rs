@@ -256,13 +256,28 @@ impl Fetcher {
                 entry.size
             )));
         }
-        if let Location::Blob { hash } = &entry.location {
-            if segment_hash(&bytes) != *hash {
-                return Err(ReadError::Corrupt(format!(
-                    "{} does not match its hash",
-                    ck.0.as_str()
-                )));
+        match &entry.location {
+            Location::Blob { hash } => {
+                if segment_hash(&bytes) != *hash {
+                    return Err(ReadError::Corrupt(format!(
+                        "{} does not match its hash",
+                        ck.0.as_str()
+                    )));
+                }
             }
+            Location::Inline {
+                segment,
+                range,
+                crc32c,
+            } => {
+                if crc32c::crc32c(&bytes) != *crc32c {
+                    return Err(ReadError::Corrupt(format!(
+                        "log segment {} inline range {range:?} fails its CRC32C",
+                        segment.0
+                    )));
+                }
+            }
+            Location::Tombstone => {}
         }
         self.cache.lock().unwrap().insert(ck, bytes.clone());
         Ok(Some(bytes))

@@ -13,6 +13,7 @@ futures = "0.3"
 bytes = "1"
 rand = "0.10"
 thiserror = "2"
+crc32c = "0.6.9"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "test-util", "net", "io-util"] }
