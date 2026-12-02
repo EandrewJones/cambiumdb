@@ -18,6 +18,6 @@ cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000 --faults check
 cargo run -p cambiumdb-sim -- replay --seed 42 --trace
 ```
 
-Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standard`) `--faults standard|checkpoint-damage` (default `standard`) and `--jobs N` (default 4). A failing seed is replayed exactly by `replay --seed S`.
+Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standard`), `--faults standard|checkpoint-damage` (default `standard`), and `--jobs N` (default 4). A failing seed is replayed exactly by `replay --seed S`.
 
 `tests/mutation_test.rs` enables core's `mutation-testing` feature and checks that deliberately introduced bugs are caught.

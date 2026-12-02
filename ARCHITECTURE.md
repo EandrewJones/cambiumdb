@@ -85,7 +85,7 @@ See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 
 ## Simulator
 
-`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. The `checkpoint-damage` fault profile (`--faults checkpoint-damage`) additionally corrupts or hides checkpoints to exercise recovery fallback. After every step it checks ten invariants against an independent oracle. Examples:
+`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. The `checkpoint-damage` fault profile (`--faults checkpoint-damage`) additionally corrupts stored checkpoints to exercise recovery fallback. After every step it checks ten invariants against an independent oracle. Examples:
 - every `Committed` ack is in the log exactly once, at its `Seq`;
 - the hash chain verifies;
 - replaying from scratch shows every committed op's requirements held;
