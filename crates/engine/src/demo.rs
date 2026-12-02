@@ -43,7 +43,21 @@ const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --back
 
 pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
-    let opts = Opts::parse(rest)?;
+    let accepts: &[&str] = match *cmd {
+        "walkthrough" => &["--backend"],
+        "bench" => &["--backend", "--rate", "--secs", "--window-ms"],
+        "cold-start" => &[
+            "--backend",
+            "--paths",
+            "--tail-segments",
+            "--tail-bytes",
+            "--repeats",
+            "--batch",
+            "--confirm-secs",
+        ],
+        other => return Err(format!("unknown command {other:?}\n{USAGE}")),
+    };
+    let opts = Opts::parse(rest, accepts)?;
     let storage = backend(opts.get("--backend").ok_or("missing --backend")?)?;
     match *cmd {
         "walkthrough" => walkthrough(storage, out).await,
@@ -68,17 +82,21 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
             };
             cold_start(storage, args, out).await
         }
-        other => Err(format!("unknown command {other:?}\n{USAGE}")),
+        _ => unreachable!("commands are matched above"),
     }
 }
 
 struct Opts<'a>(Vec<(&'a str, &'a str)>);
 
 impl<'a> Opts<'a> {
-    fn parse(args: &[&'a str]) -> Res<Self> {
+    /// `--key value` pairs; a key not in `accepts` is an error.
+    fn parse(args: &[&'a str], accepts: &[&str]) -> Res<Self> {
         let mut v = vec![];
         let mut it = args.iter();
         while let Some(k) = it.next() {
+            if !accepts.contains(k) {
+                return Err(format!("unknown option {k}\n{USAGE}"));
+            }
             let val = it.next().ok_or(format!("{k} needs a value"))?;
             v.push((*k, *val));
         }
@@ -545,14 +563,22 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
         let open = t.elapsed();
         let ckpt_gets = counting.ckpt_gets.load(Ordering::Relaxed);
         let log_reads = counting.log_reads.load(Ordering::Relaxed);
-        let timings = ns.recovery_timings().unwrap_or_default();
+        let timings = ns
+            .recovery_timings()
+            .ok_or(format!("repeat {}: no recovery timings", r + 1))?;
+        let required = |p: &str| {
+            timings
+                .get(p)
+                .ok_or(format!("repeat {}: no {p} timing", r + 1))
+        };
+        let load = required("load_checkpoint")?;
+        let probe = required("probe_tail")?;
         let wall = |p: &str| timings.get(p).map(|s| s.wall);
-        let load = timings.get("load_checkpoint");
         rows.push([
             wall("claim_epoch"),
-            load.map(|s| s.wall.saturating_sub(s.in_handle)),
-            load.map(|s| s.in_handle),
-            wall("probe_tail"),
+            Some(load.wall.saturating_sub(load.in_handle)),
+            Some(load.in_handle),
+            Some(probe.wall),
             wall("write_fence"),
             Some(open),
         ]);
@@ -583,7 +609,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     // 5. Report.
     writeln!(
         out,
-        "| run | claim_epoch (ms) | ckpt get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | open total (ms) |\n|---|---|---|---|---|---|---|"
+        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | open total (ms) |\n|---|---|---|---|---|---|---|"
     )
     .map_err(w)?;
     let line = |label: &str, row: &[Option<Duration>; 6]| {
@@ -598,7 +624,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     writeln!(out, "{}", line("median", &med)).map_err(w)?;
     writeln!(
         out,
-        "\nEach open writes an empty fence segment, so repeat n reads n - 1 more tail segments than the first.\n"
+        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build).\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
     )
     .map_err(w)?;
     for n in notes {
@@ -607,5 +633,21 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     match failure {
         Some(f) => Err(f),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_of_odd_and_even_counts() {
+        let ms = |v: &[u64]| v.iter().map(|&m| Duration::from_millis(m)).collect();
+        assert_eq!(median(ms(&[30, 10, 20])), Some(Duration::from_millis(20)));
+        assert_eq!(
+            median(ms(&[40, 10, 30, 20])),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(median(vec![]), None);
     }
 }

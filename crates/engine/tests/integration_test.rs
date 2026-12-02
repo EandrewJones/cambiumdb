@@ -225,12 +225,64 @@ async fn cold_start_reports_phase_split_and_median() {
     assert!(r.is_ok(), "{r:?}\n{text}");
     for want in [
         "median",
-        "ckpt get",
+        "ckpt list+get",
         "ckpt decode",
         "probe_tail",
         "checkpoint gets: 1",
         "tail segments read: ",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let median = text
+        .lines()
+        .find(|l| l.starts_with("| median |"))
+        .unwrap_or_else(|| panic!("no median row in:\n{text}"));
+    let cells: Vec<&str> = median
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .skip(1)
+        .collect();
+    assert_eq!(cells.len(), 6, "{median}");
+    for c in cells {
+        assert!(
+            c.parse::<f64>().is_ok(),
+            "non-numeric cell {c:?} in {median}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn demo_rejects_unknown_flags() {
+    let mut out = Vec::new();
+    let cases: [&[&str]; 3] = [
+        &[
+            "cold-start",
+            "--backend",
+            "memory",
+            "--paths",
+            "10",
+            "--ckpt-every",
+            "5",
+        ],
+        &["walkthrough", "--backend", "memory", "--paths", "10"],
+        &[
+            "bench",
+            "--backend",
+            "memory",
+            "--rate",
+            "1",
+            "--secs",
+            "1",
+            "--window-ms",
+            "0",
+            "--paths",
+            "1",
+        ],
+    ];
+    for args in cases {
+        let err = demo::run(args, &mut out).await.unwrap_err();
+        assert!(err.contains("unknown option"), "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
     }
 }
