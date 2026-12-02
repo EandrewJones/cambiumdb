@@ -85,15 +85,15 @@ async fn commit_and_recover(storage: Arc<dyn Storage>) {
     let Outcome::Committed { seq } = ns.submit(op).await.unwrap() else {
         panic!("expected commit")
     };
-    assert_eq!(ns.read("a.txt").await.unwrap().unwrap().1, "alpha");
+    assert_eq!(ns.read("a.txt").await.unwrap().unwrap().content, "alpha");
     drop(ns);
     drop(engine);
 
     let engine = Engine::new(storage, OwnerConfig::default());
     let ns = engine.open("e2e").await.unwrap();
-    let (entry, bytes) = ns.read("dir/b.txt").await.unwrap().unwrap();
-    assert_eq!(bytes, "beta");
-    assert_eq!(entry.version, seq);
+    let value = ns.read("dir/b.txt").await.unwrap().unwrap();
+    assert_eq!(value.content, "beta");
+    assert_eq!(value.version, seq);
     assert_eq!(
         ns.outcome(id).await.unwrap(),
         Some(Outcome::Committed { seq })
@@ -134,9 +134,9 @@ async fn threshold_round_trip(storage: Arc<dyn Storage>, label: &str) {
     let engine = Engine::new(storage, OwnerConfig::default());
     let ns = engine.open("thresh").await.unwrap();
     for n in sizes {
-        let (entry, bytes) = ns.read(&format!("f{n}")).await.unwrap().unwrap();
-        assert_eq!(entry.size, n as u64, "{label} {n}");
-        assert_eq!(bytes, vec![n as u8 ^ 0x5a; n], "{label} {n}");
+        let value = ns.read(&format!("f{n}")).await.unwrap().unwrap();
+        assert_eq!(value.content.len(), n, "{label} {n}");
+        assert_eq!(value.content, vec![n as u8 ^ 0x5a; n], "{label} {n}");
     }
 }
 

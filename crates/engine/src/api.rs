@@ -36,6 +36,35 @@ const READ_ATTEMPTS: u32 = 3;
 const OPEN_POLL_START: Duration = Duration::from_micros(100);
 const OPEN_POLL_MAX: Duration = Duration::from_millis(10);
 
+/// A live value: what `read` returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Value {
+    pub version: Seq,
+    pub metadata: Metadata,
+    pub content: Bytes,
+}
+
+/// What a snapshot knows about a path without fetching content. A deleted path has
+/// `deleted: true`, `size` 0 and empty metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValueInfo {
+    pub version: Seq,
+    pub metadata: Metadata,
+    pub size: u64,
+    pub deleted: bool,
+}
+
+impl From<&Entry> for ValueInfo {
+    fn from(e: &Entry) -> Self {
+        ValueInfo {
+            version: e.version,
+            metadata: e.metadata.clone(),
+            size: e.size,
+            deleted: matches!(e.location, Location::Tombstone),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
     #[error("invalid namespace name: {0}")]
@@ -283,15 +312,16 @@ impl Fetcher {
         Ok(Some(bytes))
     }
 
-    /// `(entry, bytes)` for a live entry; `None` for none or a tombstone.
-    async fn entry_content(
-        &self,
-        entry: Option<Entry>,
-    ) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    /// The `Value` for a live entry; `None` for none or a tombstone.
+    async fn value(&self, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        Ok(self.content(&entry).await?.map(|b| (entry, b)))
+        Ok(self.content(&entry).await?.map(|content| Value {
+            version: entry.version,
+            metadata: entry.metadata,
+            content,
+        }))
     }
 
     /// Log segment `s`, decoded, with its SHA-256.
@@ -664,11 +694,11 @@ impl NamespaceHandle {
             .map_err(query_closed)
     }
 
-    /// The live entry at `path` with its content; `None` if never written or deleted.
-    pub async fn read(&self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    /// The live value at `path`; `None` if never written or deleted.
+    pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
         let entry = self.entry(path).await?;
-        self.inner.fetch.entry_content(entry).await
+        self.inner.fetch.value(entry).await
     }
 
     /// The index entry at `path`, tombstones included.
@@ -753,11 +783,11 @@ impl Txn<'_> {
     /// Reads like `NamespaceHandle::read`, and once the read succeeds records the version seen:
     /// 0 when never written, the delete's seq when deleted. A path read twice keeps its first
     /// version.
-    pub async fn read(&mut self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    pub async fn read(&mut self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
         let entry = self.ns.entry(path.clone()).await?;
         let version = entry.as_ref().map_or(Seq(0), |e| e.version);
-        let got = self.ns.inner.fetch.entry_content(entry).await?;
+        let got = self.ns.inner.fetch.value(entry).await?;
         if CAPTURE_READS {
             self.op.reads.entry(path).or_insert(version);
         }
@@ -815,18 +845,16 @@ impl Snapshot {
         self.seq
     }
 
-    /// The index entry at `path` as of `seq`, tombstones included; `None` if never written
-    /// (or `path` is not a valid path).
-    pub fn get(&self, path: &str) -> Option<Entry> {
-        self.index.get(&Path::new(path).ok()?).cloned()
+    /// What the snapshot knows about `path` as of `seq`, tombstones included (`deleted: true`);
+    /// `None` if never written (or `path` is not a valid path).
+    pub fn get(&self, path: &str) -> Option<ValueInfo> {
+        self.index.get(&Path::new(path).ok()?).map(ValueInfo::from)
     }
 
-    /// The live entry at `path` as of `seq`, with its content.
-    pub async fn read(&self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    /// The live value at `path` as of `seq`.
+    pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        self.fetch
-            .entry_content(self.index.get(&path).cloned())
-            .await
+        self.fetch.value(self.index.get(&path).cloned()).await
     }
 }
 

@@ -5,7 +5,7 @@ use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use cambiumdb_engine::api::{
-    Engine, NamespaceHandle, OpBuilder, OpenError, ReadError, SubmitError,
+    Engine, NamespaceHandle, OpBuilder, OpenError, ReadError, SubmitError, Value, ValueInfo,
 };
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
@@ -154,13 +154,16 @@ async fn open_submit_read_round_trip() {
     let seq = seq_of(&out);
     assert_eq!(seq, Seq(1));
 
-    let (entry, bytes) = ns.read("a/b").await.unwrap().unwrap();
-    assert_eq!(entry.version, seq);
-    assert_eq!(entry.metadata, meta());
-    assert_eq!(bytes, Bytes::from_static(b"hello"));
+    let value = ns.read("a/b").await.unwrap().unwrap();
+    assert_eq!(value.version, seq);
+    assert_eq!(value.metadata, meta());
+    assert_eq!(value.content, Bytes::from_static(b"hello"));
     // Served again from the cache: same bytes, no storage Get.
     storage.clear_gets();
-    assert_eq!(ns.read("a/b").await.unwrap().unwrap().1, bytes);
+    assert_eq!(
+        ns.read("a/b").await.unwrap().unwrap().content,
+        value.content
+    );
     assert_eq!(storage.gets_containing("/log/"), 0);
 
     // Content over the inline threshold goes to a blob.
@@ -169,10 +172,9 @@ async fn open_submit_read_round_trip() {
         .submit(OpBuilder::new("alice").put("big", big.clone(), Metadata::new()))
         .await
         .unwrap();
-    let (entry, bytes) = ns.read("big").await.unwrap().unwrap();
-    assert_eq!(entry.version, seq_of(&out));
-    assert!(matches!(entry.location, Location::Blob { .. }));
-    assert_eq!(bytes, big);
+    let value = ns.read("big").await.unwrap().unwrap();
+    assert_eq!(value.version, seq_of(&out));
+    assert_eq!(value.content, big);
 
     // Never written, and deleted, both read as None.
     assert_eq!(ns.read("nope").await.unwrap(), None);
@@ -201,9 +203,9 @@ async fn txn_records_reads_into_op() {
     let a_seq = seq_of(&ns.submit(put("a", b"one")).await.unwrap());
 
     let mut tx = ns.txn();
-    let (entry, bytes) = tx.read("a").await.unwrap().unwrap();
-    assert_eq!(entry.version, a_seq);
-    assert_eq!(bytes, Bytes::from_static(b"one"));
+    let value = tx.read("a").await.unwrap().unwrap();
+    assert_eq!(value.version, a_seq);
+    assert_eq!(value.content, Bytes::from_static(b"one"));
     assert_eq!(tx.read("missing").await.unwrap(), None);
     tx.require("a", Requirement::VersionIs(a_seq)).unwrap();
     tx.put("b", Bytes::from_static(b"two"), Metadata::new())
@@ -310,27 +312,21 @@ async fn state_at_returns_past_value_after_overwrite() {
 
     for (seq, v) in seqs.iter().zip(values) {
         let snap = ns.state_at(*seq).await.unwrap();
-        assert_eq!(snap.get("a").unwrap().version, *seq);
-        assert_eq!(snap.read("a").await.unwrap().unwrap().1, Bytes::from(v));
+        let info = snap.get("a").unwrap();
+        assert_eq!((info.version, info.deleted), (*seq, false));
+        assert_eq!(
+            snap.read("a").await.unwrap().unwrap().content,
+            Bytes::from(v)
+        );
         assert_eq!(snap.get("b"), None);
     }
 
     let snap = ns.state_at(first).await.unwrap();
-    let (entry, bytes) = snap.read("b").await.unwrap().unwrap();
-    assert_eq!(entry.version, first);
-    assert_eq!(bytes, Bytes::from(first_val));
-    let (now, now_bytes) = ns.read("b").await.unwrap().unwrap();
-    assert_eq!(now_bytes, Bytes::from(second_val));
-    // Same segment: the snapshot really was truncated mid-segment.
-    assert_eq!(
-        std::mem::discriminant(&entry.location),
-        std::mem::discriminant(&now.location)
-    );
-    if let (Location::Inline { segment: s0, .. }, Location::Inline { segment: s1, .. }) =
-        (&entry.location, &now.location)
-    {
-        assert_eq!(s0, s1);
-    }
+    let value = snap.read("b").await.unwrap().unwrap();
+    assert_eq!(value.version, first);
+    assert_eq!(value.content, Bytes::from(first_val));
+    let now = ns.read("b").await.unwrap().unwrap();
+    assert_eq!(now.content, Bytes::from(second_val));
 
     let empty = ns.state_at(Seq(0)).await.unwrap();
     assert_eq!(empty.get("a"), None);
@@ -347,9 +343,9 @@ async fn reopen_after_drop_recovers_state() {
     drop(ns);
 
     let ns = engine.open("durable").await.unwrap();
-    let (entry, bytes) = ns.read("k").await.unwrap().unwrap();
-    assert_eq!(entry.version, seq_of(&out));
-    assert_eq!(bytes, Bytes::from_static(b"kept"));
+    let value = ns.read("k").await.unwrap().unwrap();
+    assert_eq!(value.version, seq_of(&out));
+    assert_eq!(value.content, Bytes::from_static(b"kept"));
     assert_eq!(ns.outcome(id).await.unwrap(), Some(out.clone()));
     // Exactly-once across owners: resubmitting returns the stored outcome.
     assert_eq!(ns.submit(put("k", b"again").op_id(id)).await.unwrap(), out);
@@ -392,7 +388,7 @@ async fn closed_namespace_rejects_submit() {
 
     // The second owner is unaffected.
     assert_eq!(
-        second.read("a").await.unwrap().unwrap().1,
+        second.read("a").await.unwrap().unwrap().content,
         Bytes::from_static(b"2")
     );
 
@@ -485,7 +481,7 @@ async fn reads_retry_transient_errors() {
     // Two failures, then success on the third attempt.
     storage.fail_gets.store(2, Ordering::SeqCst);
     assert_eq!(
-        ns.read("a").await.unwrap().unwrap().1,
+        ns.read("a").await.unwrap().unwrap().content,
         Bytes::from_static(b"1")
     );
     assert_eq!(storage.fail_gets.load(Ordering::SeqCst), 0);
@@ -501,7 +497,7 @@ async fn reads_retry_transient_errors() {
     storage.fail_gets.store(2, Ordering::SeqCst);
     let snap = ns.state_at(s2).await.unwrap();
     assert_eq!(
-        snap.read("b").await.unwrap().unwrap().1,
+        snap.read("b").await.unwrap().unwrap().content,
         Bytes::from_static(b"2")
     );
 }
@@ -517,7 +513,7 @@ async fn same_engine_double_open_shares_handle() {
     assert_eq!(h1.closed(), None);
     assert_eq!(h2.closed(), None);
     assert_eq!(
-        h2.read("a").await.unwrap().unwrap().1,
+        h2.read("a").await.unwrap().unwrap().content,
         Bytes::from_static(b"3")
     );
 }
@@ -568,7 +564,7 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
     storage.clear_gets();
     let snap = ns.state_at(target).await.unwrap();
     assert_eq!(
-        snap.read("a").await.unwrap().unwrap().1,
+        snap.read("a").await.unwrap().unwrap().content,
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
@@ -594,7 +590,7 @@ async fn state_at_falls_back_past_a_corrupt_checkpoint() {
     storage.clear_gets();
     let snap = ns.state_at(target).await.unwrap();
     assert_eq!(
-        snap.read("a").await.unwrap().unwrap().1,
+        snap.read("a").await.unwrap().unwrap().content,
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 2);
@@ -612,7 +608,7 @@ async fn state_at_with_every_checkpoint_bad_replays_from_log_1() {
     storage.clear_gets();
     let snap = ns.state_at(target).await.unwrap();
     assert_eq!(
-        snap.read("a").await.unwrap().unwrap().1,
+        snap.read("a").await.unwrap().unwrap().content,
         Bytes::from(vec![4u8])
     );
     assert!(
@@ -659,7 +655,43 @@ async fn inline_read_with_flipped_byte_is_corrupt_and_not_cached() {
 
     storage.heal(log_key);
     storage.clear_gets();
-    let (_, bytes) = ns.read("a").await.unwrap().unwrap();
-    assert_eq!(bytes, Bytes::from_static(b"hello"));
+    let value = ns.read("a").await.unwrap().unwrap();
+    assert_eq!(value.content, Bytes::from_static(b"hello"));
     assert_eq!(storage.gets_containing("/log/"), 1);
+}
+
+#[tokio::test]
+async fn read_returns_value_with_version_and_metadata() {
+    let (engine, _) = engine();
+    let ns = engine.open("value").await.unwrap();
+    let op = OpBuilder::new("t").put("a", Bytes::from_static(b"v"), meta());
+    let seq = seq_of(&ns.submit(op).await.unwrap());
+    assert_eq!(
+        ns.read("a").await.unwrap(),
+        Some(Value {
+            version: seq,
+            metadata: meta(),
+            content: Bytes::from_static(b"v"),
+        })
+    );
+}
+
+#[tokio::test]
+async fn snapshot_get_reports_tombstone_as_deleted() {
+    let (engine, _) = engine();
+    let ns = engine.open("tomb").await.unwrap();
+    let put_seq = seq_of(&ns.submit(put("a", b"v")).await.unwrap());
+    let del_seq = seq_of(&ns.submit(OpBuilder::new("t").delete("a")).await.unwrap());
+    assert_eq!(
+        ns.state_at(del_seq).await.unwrap().get("a"),
+        Some(ValueInfo {
+            version: del_seq,
+            metadata: Metadata::new(),
+            size: 0,
+            deleted: true,
+        })
+    );
+    let live = ns.state_at(put_seq).await.unwrap().get("a").unwrap();
+    assert!(!live.deleted);
+    assert_eq!(live.size, 1);
 }

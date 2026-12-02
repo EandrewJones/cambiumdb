@@ -151,7 +151,7 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
     };
     writeln!(out, "committed 3 paths atomically at seq {}", v1.0).map_err(w)?;
     for p in ["notes/a.txt", "notes/b.txt", "notes/c.txt"] {
-        let (e, b) = ns
+        let v = ns
             .read(p)
             .await
             .map_err(|e| e.to_string())?
@@ -159,8 +159,8 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
         writeln!(
             out,
             "  {p}  version {}  {:?}",
-            e.version.0,
-            String::from_utf8_lossy(&b)
+            v.version.0,
+            String::from_utf8_lossy(&v.content)
         )
         .map_err(w)?;
     }
@@ -222,7 +222,7 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
     writeln!(
         out,
         "now:           notes/a.txt = {:?}",
-        String::from_utf8_lossy(&now.1)
+        String::from_utf8_lossy(&now.content)
     )
     .map_err(w)?;
     let snap = ns.state_at(v1).await.map_err(|e| e.to_string())?;
@@ -231,20 +231,20 @@ async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> 
         .await
         .map_err(|e| e.to_string())?
         .ok_or("missing")?;
-    if old.1 != "a, first draft" || old.1 == now.1 {
+    if old.content != "a, first draft" || old.content == now.content {
         return Err(format!(
             "state_at({}) did not show the earlier value: got {:?}, now {:?}",
             v1.0,
-            String::from_utf8_lossy(&old.1),
-            String::from_utf8_lossy(&now.1)
+            String::from_utf8_lossy(&old.content),
+            String::from_utf8_lossy(&now.content)
         ));
     }
     writeln!(
         out,
         "state_at({}):  notes/a.txt = {:?}  (version {})",
         v1.0,
-        String::from_utf8_lossy(&old.1),
-        old.0.version.0
+        String::from_utf8_lossy(&old.content),
+        old.version.0
     )
     .map_err(w)?;
     Ok(())
