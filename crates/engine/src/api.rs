@@ -5,7 +5,7 @@
 //! engine gives out for it. Reads take the entry from the owner's index and fetch its bytes from
 //! storage through the engine's shared content cache. Every object the cache holds is written
 //! once (put-if-absent), so cached bytes never go stale.
-use crate::driver::{Clock, Driver, DriverHandle, QueryError, RecoveryTimings, SystemClock};
+use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::{fetch_for, Index};
@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-pub use crate::driver::{Closed, ClosedBy};
+pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
 
 /// `Txn::read` records each read's version into the op's `reads` (spec section 5.3). Capture is
 /// not configurable in this slice; this is the one switch a config option would replace.
@@ -370,27 +370,27 @@ impl Fetcher {
                 Some((m, last)) if m == n => last,
                 _ => self.segment(SegNo(n)).await?.0.header.last_seq,
             };
-            let Some(bytes) = self.get(keys::ckpt(&self.ns, SegNo(n)), None).await? else {
+            let key = keys::ckpt(&self.ns, SegNo(n));
+            let skip = |detail: &str| {
                 tracing::warn!(
-                    checkpoint = n,
-                    reason = "missing",
-                    "snapshot skipped a bad checkpoint"
-                );
+                    segment = n,
+                    reason = %format!("{}: {detail}", key.as_str()),
+                    "skipped a bad checkpoint"
+                )
+            };
+            let Some(bytes) = self.get(key.clone(), None).await? else {
+                skip("listed but missing");
                 continue;
             };
             let ck = match decode_checkpoint(&bytes) {
                 Ok(ck) => ck,
                 Err(e) => {
-                    tracing::warn!(checkpoint = n, reason = %e, "snapshot skipped a bad checkpoint");
+                    skip(&e.reason);
                     continue;
                 }
             };
             if ck.namespace != self.ns || ck.segment != SegNo(n) {
-                tracing::warn!(
-                    checkpoint = n,
-                    reason = "names another namespace or segment",
-                    "snapshot skipped a bad checkpoint"
-                );
+                skip("names another namespace or segment");
                 continue;
             }
             if ck.last_seq != expected {

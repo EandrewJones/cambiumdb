@@ -100,6 +100,8 @@ run is doing. The instance also shuts down when the run finishes (`res/DONE` mar
 aws s3 cp s3://<STD_BUCKET>/results/ results/ --recursive
 ```
 
+`res/DONE` means the grid completed, not that every command passed; read each `res/*.txt`'s trailing `exit N` (124 = timed out).
+
 Results are for `docs/design/measurements/<date>-engine-aws-us-west-2.md`. Before committing
 anything derived from them, scrub bucket names, account IDs and ARNs from every file in
 `results/`: `bench.log` holds the `set -x` trace, and `res/*.txt` can echo names through

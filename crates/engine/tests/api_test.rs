@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use cambiumdb_core::encoding::decode_segment;
+use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, encode_checkpoint};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
@@ -23,6 +23,7 @@ struct TestStorage {
     fail_gets: AtomicUsize,
     slow_log_puts: AtomicBool,
     corrupt_keys: Mutex<BTreeSet<String>>,
+    replaced: Mutex<BTreeMap<String, Bytes>>,
 }
 
 impl TestStorage {
@@ -41,6 +42,10 @@ impl TestStorage {
     /// byte XOR 0x01.
     fn corrupt(&self, key: &str) {
         self.corrupt_keys.lock().unwrap().insert(key.to_string());
+    }
+    /// Every Get of `key` returns `bytes`, whatever is stored.
+    fn replace(&self, key: &str, bytes: Bytes) {
+        self.replaced.lock().unwrap().insert(key.to_string(), bytes);
     }
     fn heal(&self, key: &str) {
         self.corrupt_keys.lock().unwrap().remove(key);
@@ -67,6 +72,11 @@ impl Storage for TestStorage {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             _ => {}
+        }
+        if let StorageRequest::Get { key, .. } = &req {
+            if let Some(b) = self.replaced.lock().unwrap().get(key.as_str()) {
+                return StorageResponse::Get(Ok(Some(b.clone())));
+            }
         }
         let corrupt_key = matches!(&req, StorageRequest::Get { key, .. }
             if self.corrupt_keys.lock().unwrap().contains(key.as_str()));
@@ -634,6 +644,31 @@ async fn state_at_with_every_checkpoint_bad_replays_from_log_1() {
         storage.gets_containing(keys::log(&name, SegNo(1)).as_str()) >= 1,
         "log/…01 should have been fetched"
     );
+}
+
+/// Deliberate asymmetry: a checkpoint that decodes and matches its key but disagrees with its
+/// log segment about `last_seq` is not damage to skip past, so `state_at` reports `Corrupt`.
+#[tokio::test]
+async fn state_at_with_mismatched_last_seq_is_corrupt_without_fallback() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let target = seqs[4];
+    let chosen = ckpts
+        .iter()
+        .filter(|(_, l)| *l <= target)
+        .map(|(n, _)| *n)
+        .max()
+        .expect("a qualifying checkpoint");
+    let name = Namespace::new("ckpts").unwrap();
+    let key = keys::ckpt(&name, SegNo(chosen));
+    let mut ck = decode_checkpoint(&get(&storage.inner, key.as_str()).await).unwrap();
+    ck.last_seq = Seq(ck.last_seq.0 + 1);
+    storage.replace(key.as_str(), encode_checkpoint(&ck));
+
+    match ns.state_at(target).await {
+        Err(ReadError::Corrupt(_)) => {}
+        Err(other) => panic!("expected Corrupt, got {other:?}"),
+        Ok(_) => panic!("expected Corrupt, got a snapshot"),
+    }
 }
 
 #[tokio::test]

@@ -218,6 +218,19 @@ fn replay(seed: u64, args: &Args) -> ExitCode {
                 at.0, tag.0
             );
         }
+        for key in run.sim.storage().corrupted() {
+            println!("corrupted {}", key.as_str());
+        }
+        for (owner, n) in &run.report.notices {
+            match n {
+                Notice::CheckpointSkipped { segment, reason } => {
+                    println!(
+                        "notice owner {owner}: skipped checkpoint segment {}: {reason}",
+                        segment.0
+                    );
+                }
+            }
+        }
     }
     let r = &run.report;
     println!(

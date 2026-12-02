@@ -49,7 +49,7 @@ Backends are deliberately dumb. They make one attempt per request and never reso
 | `ns/<n>/blob/<sha256>` | before the segment that references it | content too large to inline (over 16 KiB by default) |
 | `ns/<n>/ckpt/<segment no>` | periodically | the full index and op-id set as of that segment |
 
-Each segment header carries the writer's epoch, a writer token, its `Seq` range, the SHA-256 of the previous segment (a hash chain) and a CRC32C of the body. The log is dense, segment 1, 2, 3 and so on, so the tail can be found without ordered listing.
+Each segment header carries the writer's epoch, a writer token, its `Seq` range, the SHA-256 of the previous segment (a hash chain) and a CRC32C of the body. Inline content also carries its own CRC32C, checked on every read (format v2). The log is dense, segment 1, 2, 3 and so on, so the tail can be found without ordered listing.
 
 ## The owner
 
@@ -57,7 +57,7 @@ The `Owner` is a pure state machine. The driver feeds it `Submit`, `Tick` and st
 
 **Recovery:**
 1. Claim the next epoch with `PutIfAbsent`.
-2. Load the newest checkpoint, then read the log tail with a window of parallel Gets, replaying in order and verifying every CRC and the hash chain.
+2. Load the newest intact checkpoint, falling back to older ones or a full replay from `log/1` and logging each skip, then read the log tail with a window of parallel Gets, replaying in order and verifying every CRC and the hash chain.
 3. If the log holds a higher epoch, close as fenced.
 4. Write an empty **fence segment** at the next slot. A previous owner can no longer commit after it.
 
@@ -85,7 +85,7 @@ See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 
 ## Simulator
 
-`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. After every step it checks ten invariants against an independent oracle. Examples:
+`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. The `checkpoint-damage` fault profile (`--faults checkpoint-damage`) additionally corrupts or hides checkpoints to exercise recovery fallback. After every step it checks ten invariants against an independent oracle. Examples:
 - every `Committed` ack is in the log exactly once, at its `Seq`;
 - the hash chain verifies;
 - replaying from scratch shows every committed op's requirements held;
@@ -97,11 +97,10 @@ Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`
 ## Known limitations
 
 1. **One owner per namespace, and no automatic failover yet.** A new owner fences out the old one, but nothing detects a dead owner or hands over a namespace. Two live owners can repeatedly fence each other. Leases come in the failover slice.
-2. **A corrupt newest checkpoint makes the namespace unopenable,** even though the log is intact. Falling back to an older checkpoint or a full replay is tracked in [#1](https://github.com/EandrewJones/cambiumdb/issues/1).
-3. **Checkpoints are encoded on the commit path,** causing a latency spike every 1,000 segments. A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
-4. **Storage only grows.** There is no compaction, retention or garbage collection yet, and the op-id set is unbounded ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
-5. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
-6. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
+2. **Checkpoints are encoded on the commit path,** causing a latency spike every 1,000 segments. A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
+3. **Storage only grows.** There is no compaction, retention or garbage collection yet, and the op-id set is unbounded ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
+4. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
+5. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
 
 ## Testing
 

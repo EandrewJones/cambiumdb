@@ -8,7 +8,7 @@ Backends:
 - `LocalFsStorage`: `O_CREAT|O_EXCL` plus fsync of the file and its directory.
 - `s3::S3Storage`: built on `object_store` with create-only puts. Works with AWS S3 (Standard and Express One Zone) and SeaweedFS 4.55 or later.
 
-`conformance` holds the suite every backend must pass. The S3 tests in `tests/s3_test.rs` need docker (SeaweedFS).
+`conformance` holds the suite every backend must pass. The S3 tests in `tests/s3_test.rs` need docker (SeaweedFS). Opt-in tests in `tests/s3_aws_test.rs` run against real AWS buckets listed in `CAMBIUMDB_AWS_TEST_BUCKETS` (comma-separated); bucket names come only from the environment and are never committed.
 
 ## Example
 

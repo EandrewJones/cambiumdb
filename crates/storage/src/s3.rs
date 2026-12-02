@@ -45,7 +45,9 @@ impl S3Config {
     /// Region: `CAMBIUMDB_S3_REGION`, then `AWS_REGION`, else `us-east-1`. Endpoint:
     /// `CAMBIUMDB_S3_ENDPOINT`. `allow_http`: `CAMBIUMDB_S3_ALLOW_HTTP=1` or an `http://`
     /// endpoint. Keys: `CAMBIUMDB_S3_ACCESS_KEY` / `AWS_ACCESS_KEY_ID`,
-    /// `CAMBIUMDB_S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`.
+    /// `CAMBIUMDB_S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`. The session token follows the
+    /// access key's source: `CAMBIUMDB_S3_SESSION_TOKEN` (optional) with `CAMBIUMDB_S3_ACCESS_KEY`,
+    /// `AWS_SESSION_TOKEN` with `AWS_ACCESS_KEY_ID`, and none when there is no access key.
     /// `express` follows the bucket name.
     pub fn from_env(bucket: &str) -> S3Config {
         let env = |k: &str| std::env::var(k).ok();
@@ -54,6 +56,13 @@ impl S3Config {
             || endpoint
                 .as_deref()
                 .is_some_and(|e| e.starts_with("http://"));
+        let (access_key, session_token) = match env("CAMBIUMDB_S3_ACCESS_KEY") {
+            Some(k) => (Some(k), env("CAMBIUMDB_S3_SESSION_TOKEN")),
+            None => match env("AWS_ACCESS_KEY_ID") {
+                Some(k) => (Some(k), env("AWS_SESSION_TOKEN")),
+                None => (None, None),
+            },
+        };
         S3Config {
             bucket: bucket.into(),
             region: env("CAMBIUMDB_S3_REGION")
@@ -61,9 +70,9 @@ impl S3Config {
                 .unwrap_or_else(|| "us-east-1".into()),
             endpoint,
             allow_http,
-            access_key: env("CAMBIUMDB_S3_ACCESS_KEY").or_else(|| env("AWS_ACCESS_KEY_ID")),
+            access_key,
             secret_key: env("CAMBIUMDB_S3_SECRET_KEY").or_else(|| env("AWS_SECRET_ACCESS_KEY")),
-            session_token: env("AWS_SESSION_TOKEN"),
+            session_token,
             express: is_directory_bucket(bucket),
             request_timeout: Duration::from_secs(10),
         }

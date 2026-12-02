@@ -73,9 +73,11 @@ impl Owner {
                         .collect();
                     found.sort_unstable();
                     found.dedup();
-                    if let Phase::LoadCheckpoint(l) = &mut self.phase {
-                        l.remaining = found;
-                    }
+                    let Phase::LoadCheckpoint(l) = &mut self.phase else {
+                        debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
+                        return;
+                    };
+                    l.remaining = found;
                     self.try_next_checkpoint();
                 }
             }
@@ -181,6 +183,7 @@ impl Owner {
     /// Gets the newest checkpoint not yet tried; with none left, replays from `log/1`.
     fn try_next_checkpoint(&mut self) {
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
+            debug_assert!(false, "try_next_checkpoint outside LoadCheckpoint");
             return;
         };
         match l.remaining.pop() {

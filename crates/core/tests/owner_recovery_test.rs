@@ -8,7 +8,6 @@ use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner};
 use cambiumdb_core::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use std::collections::BTreeMap as Map;
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 
@@ -796,7 +795,7 @@ fn all_checkpoints_bad_replays_from_log_1() {
     assert_recovered(&owner, &s, &log);
 
     assert_eq!(skipped_segments(&s), vec![SegNo(3), SegNo(1)]);
-    assert!(log_gets(&s, 1) >= 1, "replayed from log/1");
+    assert_eq!(log_gets(&s, 1), 1, "replayed from log/1");
 }
 
 #[test]
@@ -886,15 +885,15 @@ fn put_op(n: u32) -> Op {
     Op {
         op_id: OpId(id),
         origin: "test".into(),
-        requirements: Map::new(),
-        updates: Map::from([(
+        requirements: BTreeMap::new(),
+        updates: BTreeMap::from([(
             path("e"),
             Update::Put {
                 content: Bytes::from_static(b"e1"),
                 metadata: Metadata::new(),
             },
         )]),
-        reads: Map::new(),
+        reads: BTreeMap::new(),
     }
 }
 
