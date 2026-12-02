@@ -71,7 +71,7 @@ STD_BUCKET=<STD_BUCKET> EXP_BUCKET=<EXP_BUCKET> \
   bash bench/aws/render-userdata.sh bench/aws/run.rendered.sh
 ```
 
-Optional: `REGION` (default `us-west-2`), `WATCHDOG_SECS` (default `5400`). `*.rendered.sh` is
+Optional: `REGION` (default `us-west-2`), `WATCHDOG_SECS` (default `8400`). `*.rendered.sh` is
 gitignored; it contains the real bucket names, so keep it local.
 
 ## Launch
@@ -86,8 +86,13 @@ windows 0, 10, 50 and 100 ms (20 s each), then `cold-start` at 10k, 100k and 1M 
 100 x 64 KiB tail and 3 repeats. Each command writes `res/<std|exp>-<n>-<name>.txt` and the
 whole `res/` directory is uploaded to `s3://<STD_BUCKET>/results/` after every step.
 
+Timeout budget, if every command hits its limit: per bucket, walkthrough 300 s + two tests
+2 x 300 s = 900 s; 12 benches x 90 s = 1080 s; 3 cold-starts x 600 s = 1800 s; 3780 s in all.
+Two buckets give 7560 s, plus about 300 s for the artifact download and setup, which fits under
+the 8400 s default. If you change a limit in `userdata.sh`, redo this sum.
+
 A watchdog uploads what exists and powers the instance off after `WATCHDOG_SECS`, whatever the
-run is doing. The instance also shuts down when the run finishes (`res/DONE` marks a full run).
+run is doing. The instance also shuts down when the run finishes (`res/DONE` marks a full run; `res/FAILED` marks a setup failure such as a missing artifact).
 
 ## Fetch
 
@@ -96,9 +101,11 @@ aws s3 cp s3://<STD_BUCKET>/results/ results/ --recursive
 ```
 
 Results are for `docs/design/measurements/<date>-engine-aws-us-west-2.md`. Before committing
-anything derived from them, scrub bucket names, account IDs and ARNs (the userdata's `set -x`
-trace in `bench.log` contains the bucket names, so do not commit that file), then run
-`bash bench/aws/check-public.sh`.
+anything derived from them, scrub bucket names, account IDs and ARNs from every file in
+`results/`: `bench.log` holds the `set -x` trace, and `res/*.txt` can echo names through
+demo error messages. Do not commit raw result files. Then run
+`STD_BUCKET=<STD_BUCKET> EXP_BUCKET=<EXP_BUCKET> bash bench/aws/check-public.sh`, which also
+fails if either real name appears in any tracked or untracked file, `docs/` included.
 
 ## Teardown
 

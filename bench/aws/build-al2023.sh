@@ -6,7 +6,7 @@ set -euo pipefail
 
 RUST_TOOLCHAIN=${RUST_TOOLCHAIN:-1.94.0}
 
-dnf install -y gcc gcc-c++ make cmake perl git protobuf-compiler protobuf-devel >/dev/null
+dnf install -y gcc gcc-c++ make cmake perl git >/dev/null
 curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" >/dev/null
 . "$HOME/.cargo/env"
 

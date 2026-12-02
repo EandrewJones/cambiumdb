@@ -45,23 +45,22 @@ for pair in "std:$STD" "exp:$EXP"; do
     up
   }
 
-  run walkthrough 900 ./bin/cambiumdb-demo walkthrough --backend "s3:$b"
-  run test-storage 900 env CAMBIUMDB_AWS_TEST_BUCKETS="$b" ./bin/s3_aws_test_storage --nocapture
-  run test-engine 900 env CAMBIUMDB_AWS_TEST_BUCKETS="$b" ./bin/s3_aws_test_engine --nocapture
+  run walkthrough 300 ./bin/cambiumdb-demo walkthrough --backend "s3:$b"
+  run test-storage 300 env CAMBIUMDB_AWS_TEST_BUCKETS="$b" ./bin/s3_aws_test_storage --nocapture
+  run test-engine 300 env CAMBIUMDB_AWS_TEST_BUCKETS="$b" ./bin/s3_aws_test_engine --nocapture
 
   for rate in 100 1000 5000; do
     for win in 0 10 50 100; do
-      run "bench-r$rate-w$win" 300 ./bin/cambiumdb-demo bench --backend "s3:$b" \
+      run "bench-r$rate-w$win" 90 ./bin/cambiumdb-demo bench --backend "s3:$b" \
         --rate "$rate" --secs 20 --window-ms "$win"
     done
   done
 
   for paths in 10000 100000 1000000; do
-    run "cold-start-$paths" 3000 ./bin/cambiumdb-demo cold-start --backend "s3:$b" \
+    run "cold-start-$paths" 600 ./bin/cambiumdb-demo cold-start --backend "s3:$b" \
       --paths "$paths" --tail-segments 100 --tail-bytes 65536 --repeats 3
   done
 done
-)
-echo done > res/DONE
+) && echo done > res/DONE || echo failed > res/FAILED
 up
 shutdown -h now
