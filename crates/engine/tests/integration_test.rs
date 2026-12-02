@@ -176,14 +176,8 @@ async fn demo_walkthrough_runs_on_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn demo_cold_start_and_bench_run_on_memory() {
+async fn demo_bench_runs_on_memory() {
     let mut out = Vec::new();
-    demo::run(
-        &["cold-start", "--backend", "memory", "--paths", "250"],
-        &mut out,
-    )
-    .await
-    .unwrap();
     demo::run(
         &[
             "bench",
@@ -201,7 +195,42 @@ async fn demo_cold_start_and_bench_run_on_memory() {
     .await
     .unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("open time"), "{text}");
     assert!(text.contains("ack p99"), "{text}");
     assert!(text.contains("max schedule slip"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_start_reports_phase_split_and_median() {
+    let mut out = Vec::new();
+    let r = demo::run(
+        &[
+            "cold-start",
+            "--backend",
+            "memory",
+            "--paths",
+            "3000",
+            "--tail-segments",
+            "5",
+            "--tail-bytes",
+            "65536",
+            "--repeats",
+            "2",
+            "--batch",
+            "500",
+        ],
+        &mut out,
+    )
+    .await;
+    let text = String::from_utf8(out).unwrap();
+    assert!(r.is_ok(), "{r:?}\n{text}");
+    for want in [
+        "median",
+        "ckpt get",
+        "ckpt decode",
+        "probe_tail",
+        "checkpoint gets: 1",
+        "tail segments read: ",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
 }

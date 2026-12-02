@@ -3,8 +3,14 @@
 //! ```text
 //! cambiumdb-demo walkthrough --backend <B>
 //! cambiumdb-demo bench       --backend <B> --rate <ops/s> --secs <n> --window-ms <w>
-//! cambiumdb-demo cold-start  --backend <B> --paths <n> [--ckpt-every <segments>]
+//! cambiumdb-demo cold-start  --backend <B> --paths <n> [--tail-segments 100] [--tail-bytes 65536]
+//!                             [--repeats 3] [--batch 1000] [--confirm-secs 120]
 //! ```
+//!
+//! `cold-start` reproduces the storage spike's M4: it seeds `--paths` paths, waits until a
+//! checkpoint covering them is confirmed in storage, writes a tail of `--tail-segments`
+//! segments of about `--tail-bytes` each, then opens the namespace `--repeats` times with a
+//! fresh engine and reports the open time split by recovery phase, with the median.
 //!
 //! `<B>` is `memory`, `localfs:<dir>` or `s3:<bucket>`. The S3 backend reads its settings from
 //! the environment:
@@ -27,12 +33,13 @@ use cambiumdb_core::types::*;
 use cambiumdb_storage::s3::{S3Config, S3Storage};
 use cambiumdb_storage::{LocalFsStorage, MemoryStorage, Storage};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
-const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w>\n  cold-start: --paths <n> [--ckpt-every <segments>]";
+const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w>\n  cold-start: --paths <n> [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
 
 pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
@@ -51,8 +58,15 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
             .await
         }
         "cold-start" => {
-            let ckpt = opts.opt_num("--ckpt-every")?;
-            cold_start(storage, opts.num("--paths")?, ckpt, out).await
+            let args = ColdStart {
+                paths: opts.num("--paths")?,
+                tail_segments: opts.opt_num("--tail-segments")?.unwrap_or(100),
+                tail_bytes: opts.opt_num("--tail-bytes")?.unwrap_or(65536),
+                repeats: opts.opt_num("--repeats")?.unwrap_or(3),
+                batch: opts.opt_num("--batch")?.unwrap_or(1000),
+                confirm_secs: opts.opt_num("--confirm-secs")?.unwrap_or(120),
+            };
+            cold_start(storage, args, out).await
         }
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
@@ -334,27 +348,101 @@ async fn bench(
     Ok(())
 }
 
-/// Writes `paths` entries (100 per op, so 100 paths per segment), drops the engine, then times
-/// `open` on a new engine over the same storage.
-async fn cold_start(
-    storage: Arc<dyn Storage>,
+/// `cold-start` options; see the module docs.
+struct ColdStart {
     paths: u64,
-    ckpt_every: Option<u64>,
-    out: &mut dyn Write,
-) -> Res<()> {
-    const PER_OP: u64 = 100;
-    let mut config = OwnerConfig::default();
-    if let Some(n) = ckpt_every {
-        config.checkpoint_every_segments = n;
+    tail_segments: u64,
+    tail_bytes: u64,
+    repeats: u64,
+    batch: u64,
+    confirm_secs: u64,
+}
+
+/// Counts the checkpoint Gets and the log segments read (Gets that found the object).
+struct CountingStorage {
+    inner: Arc<dyn Storage>,
+    ckpt_prefix: String,
+    log_prefix: String,
+    ckpt_gets: AtomicU64,
+    log_reads: AtomicU64,
+}
+
+#[async_trait::async_trait]
+impl Storage for CountingStorage {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        let key = match &req {
+            StorageRequest::Get { key, .. } => Some(key.as_str().to_string()),
+            _ => None,
+        };
+        let resp = self.inner.execute(req).await;
+        if let Some(key) = key {
+            if key.starts_with(&self.ckpt_prefix) {
+                self.ckpt_gets.fetch_add(1, Ordering::Relaxed);
+            } else if key.starts_with(&self.log_prefix)
+                && matches!(resp, StorageResponse::Get(Ok(Some(_))))
+            {
+                self.log_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        resp
+    }
+}
+
+/// The highest numbered key under `prefix`, or `None` when there is none.
+async fn highest(storage: &dyn Storage, prefix: cambiumdb_core::storage::Key) -> Res<Option<u64>> {
+    match storage.execute(StorageRequest::List { prefix }).await {
+        StorageResponse::List(Ok(k)) => Ok(k.iter().filter_map(keys::parse_number).max()),
+        other => Err(format!("list failed: {other:?}")),
+    }
+}
+
+async fn commit(ns: &crate::api::NamespaceHandle, op: OpBuilder) -> Res<()> {
+    match ns.submit(op).await.map_err(|e| e.to_string())? {
+        Outcome::Committed { .. } => Ok(()),
+        other => Err(format!("write failed: {other:?}")),
+    }
+}
+
+fn no_checkpoints() -> OwnerConfig {
+    OwnerConfig {
+        checkpoint_every_segments: u64::MAX,
+        checkpoint_every_bytes: u64::MAX,
+        ..OwnerConfig::default()
+    }
+}
+
+fn ms(d: Option<Duration>) -> String {
+    d.map_or("-".into(), |d| format!("{:.1}", d.as_secs_f64() * 1e3))
+}
+
+/// The median of the values present; the mean of the middle two for an even count.
+fn median(mut v: Vec<Duration>) -> Option<Duration> {
+    v.sort();
+    let n = v.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(v[n / 2]),
+        _ => Some((v[n / 2 - 1] + v[n / 2]) / 2),
+    }
+}
+
+/// The spike's M4: seed `paths` paths, confirm a checkpoint covering them, write a tail, then
+/// time `repeats` cold opens, each split by recovery phase.
+async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write) -> Res<()> {
+    const INLINE_MAX: u64 = 16 << 10;
+    if a.batch == 0 || a.repeats == 0 {
+        return Err("--batch and --repeats must be positive".into());
     }
     let name = fresh_ns("coldstart");
     let ns_key = Namespace::new(&name).map_err(|e| e.to_string())?;
-    let engine = Engine::new(storage.clone(), config.clone());
-    let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
+
+    // 1. Seed, checkpoints off.
     let t = Instant::now();
+    let engine = Engine::new(storage.clone(), no_checkpoints());
+    let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     let mut written = 0;
-    while written < paths {
-        let n = PER_OP.min(paths - written);
+    while written < a.paths {
+        let n = a.batch.min(a.paths - written);
         let mut op = OpBuilder::new("cold");
         for i in written..written + n {
             op = op.put(
@@ -363,56 +451,161 @@ async fn cold_start(
                 Metadata::new(),
             );
         }
-        match ns.submit(op).await.map_err(|e| e.to_string())? {
-            Outcome::Committed { .. } => {}
-            other => return Err(format!("write failed: {other:?}")),
-        }
+        commit(&ns, op).await?;
         written += n;
     }
-    let write_secs = t.elapsed().as_secs_f64();
-    // Checkpoints are written off the commit path; give the last one a moment to land.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     drop(ns);
     drop(engine);
-    let segments = count_keys(&*storage, keys::log_prefix(&ns_key)).await?;
-    let ckpts = count_keys(&*storage, keys::ckpt_prefix(&ns_key)).await?;
+    let seed_secs = t.elapsed().as_secs_f64();
 
-    let engine = Engine::new(storage, config);
+    // 2. A new owner whose tail spans every seed segment checkpoints after one commit.
     let t = Instant::now();
-    let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
-    let open = t.elapsed();
-    let probe = format!("p/{:09}", paths.saturating_sub(1));
-    let ok = paths == 0 || ns.read(&probe).await.map_err(|e| e.to_string())?.is_some();
-    writeln!(
-        out,
-        "cold-start: {paths} paths in {segments} segments ({write_secs:.1} s to write)"
-    )
-    .map_err(w)?;
-    writeln!(
-        out,
-        "checkpoint used: {} ({ckpts} checkpoint objects)",
-        if ckpts > 0 { "yes" } else { "no" }
-    )
-    .map_err(w)?;
-    let mode = if ckpt_every.is_some() {
-        "checkpoints (--ckpt-every)"
-    } else {
-        "default checkpoint cadence"
+    let config = OwnerConfig {
+        checkpoint_every_segments: 1,
+        ..OwnerConfig::default()
     };
+    let engine = Engine::new(storage.clone(), config);
+    let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
+    commit(&ns, put("cold", "marker", "m")).await?;
+    let marker = highest(&*storage, keys::log_prefix(&ns_key))
+        .await?
+        .ok_or("no log segments after the marker commit")?;
+    let deadline = Instant::now() + Duration::from_secs(a.confirm_secs);
+    while highest(&*storage, keys::ckpt_prefix(&ns_key)).await? != Some(marker) {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "checkpoint covering the seed was not confirmed in {} s",
+                a.confirm_secs
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(ns);
+    drop(engine);
+    let ckpt_secs = t.elapsed().as_secs_f64();
+    let ckpt_size = match storage
+        .execute(StorageRequest::Get {
+            key: keys::ckpt(&ns_key, SegNo(marker)),
+            range: None,
+        })
+        .await
+    {
+        StorageResponse::Get(Ok(Some(b))) => b.len(),
+        other => return Err(format!("checkpoint get failed: {other:?}")),
+    };
+
+    // 3. The tail: one op per segment, each of inline puts adding up to `tail_bytes`.
+    let puts = a.tail_bytes.div_ceil(INLINE_MAX).max(1);
+    let engine = Engine::new(storage.clone(), no_checkpoints());
+    let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
+    for k in 0..a.tail_segments {
+        let mut op = OpBuilder::new("cold");
+        let mut left = a.tail_bytes;
+        for j in 0..puts {
+            let len = left.min(INLINE_MAX);
+            left -= len;
+            op = op.put(
+                &format!("t/{k}/{j}"),
+                Bytes::from(vec![b't'; len as usize]),
+                Metadata::new(),
+            );
+        }
+        commit(&ns, op).await?;
+    }
+    drop(ns);
+    drop(engine);
+
     writeln!(
         out,
-        "mode: {mode}; recovery used {}",
-        if ckpts > 0 {
-            "a checkpoint plus log tail"
-        } else {
-            "full log replay"
-        }
+        "cold-start: {} paths, checkpoint {ckpt_size} B, tail {} segments of {} B",
+        a.paths, a.tail_segments, a.tail_bytes
     )
     .map_err(w)?;
-    writeln!(out, "open time: {:.1} ms", open.as_secs_f64() * 1e3).map_err(w)?;
-    writeln!(out, "last path readable after open: {ok}").map_err(w)?;
-    if !ok {
-        return Err("data missing after reopen".into());
+    writeln!(
+        out,
+        "seeding: {seed_secs:.1} s to write, {ckpt_secs:.1} s to confirm the checkpoint\n"
+    )
+    .map_err(w)?;
+
+    // 4. Timed cold opens.
+    let mut rows: Vec<[Option<Duration>; 6]> = vec![];
+    let mut notes = vec![];
+    let mut failure = None;
+    for r in 0..a.repeats {
+        let counting = Arc::new(CountingStorage {
+            inner: storage.clone(),
+            ckpt_prefix: keys::ckpt_prefix(&ns_key).as_str().to_string(),
+            log_prefix: keys::log_prefix(&ns_key).as_str().to_string(),
+            ckpt_gets: AtomicU64::new(0),
+            log_reads: AtomicU64::new(0),
+        });
+        let engine = Engine::new(counting.clone(), no_checkpoints());
+        let t = Instant::now();
+        let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
+        let open = t.elapsed();
+        let ckpt_gets = counting.ckpt_gets.load(Ordering::Relaxed);
+        let log_reads = counting.log_reads.load(Ordering::Relaxed);
+        let timings = ns.recovery_timings().unwrap_or_default();
+        let wall = |p: &str| timings.get(p).map(|s| s.wall);
+        let load = timings.get("load_checkpoint");
+        rows.push([
+            wall("claim_epoch"),
+            load.map(|s| s.wall.saturating_sub(s.in_handle)),
+            load.map(|s| s.in_handle),
+            wall("probe_tail"),
+            wall("write_fence"),
+            Some(open),
+        ]);
+        notes.push(format!(
+            "repeat {}: checkpoint gets: {ckpt_gets}, tail segments read: {log_reads}",
+            r + 1
+        ));
+        if ckpt_gets != 1 && failure.is_none() {
+            failure = Some(format!(
+                "repeat {}: expected 1 checkpoint get, saw {ckpt_gets}",
+                r + 1
+            ));
+        }
+        let mut probes = vec![];
+        if a.paths > 0 {
+            probes.push(format!("p/{:09}", a.paths - 1));
+        }
+        if a.tail_segments > 0 {
+            probes.push(format!("t/{}/{}", a.tail_segments - 1, puts - 1));
+        }
+        for p in probes {
+            if ns.read(&p).await.map_err(|e| e.to_string())?.is_none() && failure.is_none() {
+                failure = Some(format!("repeat {}: {p} missing after open", r + 1));
+            }
+        }
     }
-    Ok(())
+
+    // 5. Report.
+    writeln!(
+        out,
+        "| run | claim_epoch (ms) | ckpt get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | open total (ms) |\n|---|---|---|---|---|---|---|"
+    )
+    .map_err(w)?;
+    let line = |label: &str, row: &[Option<Duration>; 6]| {
+        let cells: Vec<String> = row.iter().map(|d| ms(*d)).collect();
+        format!("| {label} | {} |", cells.join(" | "))
+    };
+    for (r, row) in rows.iter().enumerate() {
+        writeln!(out, "{}", line(&(r + 1).to_string(), row)).map_err(w)?;
+    }
+    let med: [Option<Duration>; 6] =
+        std::array::from_fn(|c| median(rows.iter().filter_map(|row| row[c]).collect()));
+    writeln!(out, "{}", line("median", &med)).map_err(w)?;
+    writeln!(
+        out,
+        "\nEach open writes an empty fence segment, so repeat n reads n - 1 more tail segments than the first.\n"
+    )
+    .map_err(w)?;
+    for n in notes {
+        writeln!(out, "{n}").map_err(w)?;
+    }
+    match failure {
+        Some(f) => Err(f),
+        None => Ok(()),
+    }
 }
