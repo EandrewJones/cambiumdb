@@ -2,9 +2,9 @@
 //! invariant checker in most seeds where it can bite. Thresholds are set below what was
 //! measured; see the Task 14 report.
 use cambiumdb_core::mutation::{self, Mutation};
-use cambiumdb_core::owner::CloseReason;
+use cambiumdb_core::owner::{CloseReason, Notice};
 use cambiumdb_core::types::Outcome;
-use cambiumdb_sim::real;
+use cambiumdb_sim::real::{self, FaultProfile};
 use cambiumdb_sim::LatencyProfile;
 
 /// The outcome of running some seeds with a mutation on.
@@ -17,14 +17,15 @@ struct Caught {
     ids: Vec<u8>,
 }
 
-/// Runs each seed clean (for `eligible`) and with `m` on.
+/// Runs each seed under `profile` clean (for `eligible`) and with `m` on.
 fn run_mutated(
     m: Mutation,
     seeds: std::ops::Range<u64>,
     zombie: bool,
+    profile: FaultProfile,
     eligible: impl Fn(&real::RealRun) -> bool,
 ) -> Caught {
-    let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie);
+    let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie, profile);
     let mut c = Caught {
         eligible: 0,
         caught: 0,
@@ -32,11 +33,11 @@ fn run_mutated(
     };
     for seed in seeds {
         mutation::set(None);
-        let clean = real::simulate(cfg(seed));
+        let clean = real::simulate(cfg(seed), profile.owner_config());
         clean.check().expect("the clean run passes");
         let can_bite = eligible(&clean);
         mutation::set(Some(m));
-        let result = real::simulate(cfg(seed)).check();
+        let result = real::simulate(cfg(seed), profile.owner_config()).check();
         mutation::set(None);
         if let Err(v) = result {
             if !c.ids.contains(&v.id) {
@@ -52,7 +53,7 @@ fn run_mutated(
     }
     c.ids.sort();
     eprintln!(
-        "{m:?} zombie={zombie}: caught {}/{} eligible, invariants {:?}",
+        "{m:?} zombie={zombie} {profile:?}: caught {}/{} eligible, invariants {:?}",
         c.caught, c.eligible, c.ids
     );
     c
@@ -84,6 +85,7 @@ fn ack_before_durable_is_caught() {
         Mutation::AckBeforeDurable,
         0..100,
         false,
+        FaultProfile::Standard,
         committed_something,
     );
     assert!(c.eligible >= 95, "eligible {}", c.eligible);
@@ -94,9 +96,13 @@ fn ack_before_durable_is_caught() {
 #[test]
 fn checkpoint_without_outcomes_is_caught() {
     // Measured: 82/82 seeds that write a checkpoint.
-    let c = run_mutated(Mutation::CheckpointOmitsOutcomes, 0..100, false, |r| {
-        has(r, "/ckpt/")
-    });
+    let c = run_mutated(
+        Mutation::CheckpointOmitsOutcomes,
+        0..100,
+        false,
+        FaultProfile::Standard,
+        |r| has(r, "/ckpt/"),
+    );
     assert!(c.eligible >= 60, "eligible {}", c.eligible);
     assert!(
         c.caught * 100 >= c.eligible * 95,
@@ -110,9 +116,13 @@ fn checkpoint_without_outcomes_is_caught() {
 #[test]
 fn segment_before_blobs_is_caught() {
     // Measured: 74/78 seeds that write a blob (the rest reuse a stored blob or diverge).
-    let c = run_mutated(Mutation::SegmentBeforeBlobs, 0..100, false, |r| {
-        has(r, "/blob/")
-    });
+    let c = run_mutated(
+        Mutation::SegmentBeforeBlobs,
+        0..100,
+        false,
+        FaultProfile::Standard,
+        |r| has(r, "/blob/"),
+    );
     assert!(c.eligible >= 60, "eligible {}", c.eligible);
     assert!(
         c.caught * 100 >= c.eligible * 85,
@@ -127,7 +137,13 @@ fn segment_before_blobs_is_caught() {
 fn higher_epoch_absorbed_is_caught() {
     // Measured: 32/38 zombie seeds where an owner is fenced (the mutated run can diverge
     // before the fencing write).
-    let c = run_mutated(Mutation::HigherEpochAbsorbable, 0..100, true, fenced);
+    let c = run_mutated(
+        Mutation::HigherEpochAbsorbable,
+        0..100,
+        true,
+        FaultProfile::Standard,
+        fenced,
+    );
     assert!(c.eligible >= 30, "eligible {}", c.eligible);
     assert!(
         c.caught * 100 >= c.eligible * 75,
@@ -137,10 +153,43 @@ fn higher_epoch_absorbed_is_caught() {
     );
     assert!(c.ids.contains(&8));
 }
+
+#[test]
+fn close_on_bad_checkpoint_is_caught() {
+    // Eligible: some owner skipped a bad checkpoint in the clean run, so the mutated owner
+    // closes Corrupt there instead. Measured: 54/54 seeds that skip a bad checkpoint.
+    let c = run_mutated(
+        Mutation::CloseOnBadCheckpoint,
+        0..100,
+        false,
+        FaultProfile::CheckpointDamage,
+        |r| {
+            r.report
+                .notices
+                .iter()
+                .any(|(_, n)| matches!(n, Notice::CheckpointSkipped { .. }))
+        },
+    );
+    assert!(c.eligible >= 10, "eligible {}", c.eligible);
+    assert!(
+        c.caught * 10 >= c.eligible * 9,
+        "caught {}/{}",
+        c.caught,
+        c.eligible
+    );
+    assert!(c.ids.contains(&2));
+}
+
 #[test]
 fn no_mutation_passes() {
     mutation::set(None);
     for seed in 0..20 {
-        real::run_seed(seed, LatencyProfile::s3_standard(), true).expect("clean");
+        real::run_seed(
+            seed,
+            LatencyProfile::s3_standard(),
+            true,
+            FaultProfile::Standard,
+        )
+        .expect("clean");
     }
 }

@@ -1,13 +1,16 @@
-//! `cambiumdb-sim run --seeds A..B [--profile P] [--zombie] [--jobs N]` (`--jobs` defaults to 4)
-//! `cambiumdb-sim replay --seed S [--trace] [--profile P] [--zombie]`
+//! `cambiumdb-sim run --seeds A..B [--profile P] [--faults F] [--zombie] [--jobs N]` (`--jobs`
+//! defaults to 4)
+//! `cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]`
 //!
 //! `run` checks every seed in `A..B` (end exclusive) against the invariants, in parallel, and
 //! exits 1 if any fails. `replay` re-runs one seed deterministically, optionally printing its
 //! storage trace and acks. Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`.
+//! Fault profiles: `standard` (default), `checkpoint-damage`.
+use cambiumdb_core::owner::Notice;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::Outcome;
 use cambiumdb_sim::invariants::InvariantViolation;
-use cambiumdb_sim::real::{run_seed, sim_config, simulate};
+use cambiumdb_sim::real::{run_seed, sim_config, simulate, FaultProfile};
 use cambiumdb_sim::{LatencyProfile, SimReport};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +18,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  cambiumdb-sim run --seeds A..B [--profile s3-standard|s3-express|seaweedfs-local] [--zombie] [--jobs N]
+  cambiumdb-sim run --seeds A..B [--profile s3-standard|s3-express|seaweedfs-local]
+      [--faults standard|checkpoint-damage] [--zombie] [--jobs N]
       --jobs N   worker threads (default 4, fixed; the sweep never sizes itself to the machine)
-  cambiumdb-sim replay --seed S [--trace] [--profile P] [--zombie]";
+  cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]";
 
 /// Worker threads for `run`. A fixed constant, so a sweep never takes over the whole machine.
 const DEFAULT_JOBS: usize = 4;
@@ -27,6 +31,7 @@ struct Args {
     seeds: Option<(u64, u64)>,
     seed: Option<u64>,
     profile: LatencyProfile,
+    faults: FaultProfile,
     zombie: bool,
     trace: bool,
     jobs: usize,
@@ -40,6 +45,7 @@ fn parse() -> Result<Args, String> {
         seeds: None,
         seed: None,
         profile: LatencyProfile::s3_standard(),
+        faults: FaultProfile::Standard,
         zombie: false,
         trace: false,
         jobs: DEFAULT_JOBS,
@@ -61,6 +67,10 @@ fn parse() -> Result<Args, String> {
                     "seaweedfs-local" => LatencyProfile::seaweedfs_local(),
                     p => return Err(format!("unknown profile {p}")),
                 }
+            }
+            "--faults" => {
+                let v = value()?;
+                a.faults = FaultProfile::parse(&v).ok_or(format!("unknown fault profile {v}"))?;
             }
             "--jobs" => a.jobs = value()?.parse().map_err(|e| format!("--jobs: {e}"))?,
             "--zombie" => a.zombie = true,
@@ -101,6 +111,8 @@ struct Totals {
     unknown: u64,
     not_committed: u64,
     fenced: u64,
+    corrupted_checkpoints: u64,
+    skipped_checkpoints: u64,
     failures: Vec<(u64, InvariantViolation)>,
 }
 
@@ -112,6 +124,12 @@ impl Totals {
         self.pauses += u64::from(r.pauses);
         self.resubmits += u64::from(r.resubmits);
         self.fenced += r.closed.len() as u64;
+        self.corrupted_checkpoints += r.fault_counts.corrupt_checkpoint;
+        self.skipped_checkpoints += r
+            .notices
+            .iter()
+            .filter(|(_, n)| matches!(n, Notice::CheckpointSkipped { .. }))
+            .count() as u64;
         for (_, o, _) in &r.acks {
             match o {
                 Outcome::Committed { .. } => self.committed += 1,
@@ -134,7 +152,7 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
                 if seed >= hi {
                     break;
                 }
-                let result = run_seed(seed, args.profile, args.zombie);
+                let result = run_seed(seed, args.profile, args.zombie, args.faults);
                 let mut t = totals.lock().expect("no panics while holding the lock");
                 match result {
                     Ok(r) => t.add(&r),
@@ -149,15 +167,16 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
     t.failures.sort_by_key(|(seed, _)| *seed);
     let secs = started.elapsed().as_secs_f64();
     println!(
-        "seeds {lo}..{hi}{}: {} passed, {} failed in {secs:.1}s wall ({} jobs)",
+        "seeds {lo}..{hi}{}{}: {} passed, {} failed in {secs:.1}s wall ({} jobs)",
         if args.zombie { " (zombie)" } else { "" },
+        faults_label(args.faults),
         t.passed,
         t.failures.len(),
         args.jobs
     );
     println!(
         "  steps {}, crashes {}, pauses {}, resubmits {}, closes {}; acks: committed {}, \
-         conflict {}, unknown {}, not-committed {}",
+         conflict {}, unknown {}, not-committed {}; checkpoints: corrupted {}, skipped {}",
         t.steps,
         t.crashes,
         t.pauses,
@@ -166,7 +185,9 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
         t.committed,
         t.conflicts,
         t.unknown,
-        t.not_committed
+        t.not_committed,
+        t.corrupted_checkpoints,
+        t.skipped_checkpoints
     );
     for (seed, v) in &t.failures {
         println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
@@ -179,7 +200,8 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
 }
 
 fn replay(seed: u64, args: &Args) -> ExitCode {
-    let run = simulate(sim_config(seed, args.profile, args.zombie));
+    let cfg = sim_config(seed, args.profile, args.zombie, args.faults);
+    let run = simulate(cfg, args.faults.owner_config());
     if args.trace {
         for (i, e) in run.sim.trace().iter().enumerate() {
             println!(
@@ -196,12 +218,26 @@ fn replay(seed: u64, args: &Args) -> ExitCode {
                 at.0, tag.0
             );
         }
+        for key in run.sim.storage().corrupted() {
+            println!("corrupted {}", key.as_str());
+        }
+        for (owner, n) in &run.report.notices {
+            match n {
+                Notice::CheckpointSkipped { segment, reason } => {
+                    println!(
+                        "notice owner {owner}: skipped checkpoint segment {}: {reason}",
+                        segment.0
+                    );
+                }
+            }
+        }
     }
     let r = &run.report;
     println!(
-        "seed {seed}{}: steps {}, trace {}, acks {}, crashes {}, pauses {}, resubmits {}, \
+        "seed {seed}{}{}: steps {}, trace {}, acks {}, crashes {}, pauses {}, resubmits {}, \
          lost {}, owners {}, closed {:?}",
         if args.zombie { " (zombie)" } else { "" },
+        faults_label(args.faults),
         r.steps,
         r.trace_len,
         r.acks.len(),
@@ -221,6 +257,14 @@ fn replay(seed: u64, args: &Args) -> ExitCode {
             println!("invariant {} violated: {}", v.id, v.detail);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The suffix naming a non-default fault profile in a summary line.
+fn faults_label(f: FaultProfile) -> &'static str {
+    match f {
+        FaultProfile::Standard => "",
+        FaultProfile::CheckpointDamage => " (checkpoint-damage)",
     }
 }
 

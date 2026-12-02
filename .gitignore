@@ -4,3 +4,4 @@
 .superpowers/
 .claude/worktrees/
 .protoc
+bench/aws/*.rendered.sh

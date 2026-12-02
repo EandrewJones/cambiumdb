@@ -12,7 +12,7 @@
 use bytes::Bytes;
 use cambiumdb_core::encoding::{encode_segment_filled, segment_hash};
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Input, Output, Owner, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +53,8 @@ pub struct ScriptedStorage {
     pub answered: Vec<(StorageRequest, StorageResponse)>,
     pub acks: Vec<(ClientTag, Outcome)>,
     pub closed: Option<CloseReason>,
+    /// Every `Notice` the owner emitted, in order.
+    pub notices: Vec<Notice>,
     /// Every `WakeAt` the owner emitted.
     pub wakes: Vec<Instant>,
     pub max_outstanding: usize,
@@ -79,6 +81,7 @@ impl ScriptedStorage {
             answered: Vec::new(),
             acks: Vec::new(),
             closed: None,
+            notices: Vec::new(),
             wakes: Vec::new(),
             max_outstanding: 0,
             max_outstanding_log_gets: 0,
@@ -167,6 +170,7 @@ impl ScriptedStorage {
                 assert!(self.closed.is_none(), "owner closed twice");
                 self.closed = Some(reason);
             }
+            Output::Notice(n) => self.notices.push(n),
             Output::WakeAt(t) => {
                 self.wakes.push(t);
                 self.wake = Some(t);
@@ -404,6 +408,7 @@ pub fn build_next(
                         content: Content::Inline {
                             bytes: c.clone(),
                             range: 0..0,
+                            crc32c: 0,
                         },
                         metadata: Metadata::new(),
                     },

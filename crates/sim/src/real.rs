@@ -1,11 +1,13 @@
 //! The simulator driving the real owner: fresh instance ids from the sim RNG, client retries,
 //! crashes and zombies, then a final recovery on the finished log and the invariant check.
 use crate::faults::FaultRates;
-use crate::invariants::{check_invariants, FinalOwner, InvariantViolation, LogChecker, RunContext};
+use crate::invariants::{
+    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, LogChecker, RunContext,
+};
 use crate::scheduler::{Sim, SimConfig, SimReport};
 use crate::storage_model::LatencyProfile;
-use cambiumdb_core::owner::Owner;
-use cambiumdb_core::types::{ClientTag, InstanceId, Namespace, Op, OwnerConfig};
+use cambiumdb_core::owner::{Notice, Owner};
+use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
 use rand_chacha::rand_core::RngCore;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,24 +28,76 @@ pub fn owner_config() -> OwnerConfig {
 
 /// The fault mix of a standard run: 2% each of a landed-but-ambiguous put, an ambiguous put
 /// that did not land, and a transient error on any request, plus 0.2% of requests stalling
-/// for 31 s, past the op deadline, so that deadline `Unknown`s occur.
+/// for 31 s, past the op deadline, so that deadline `Unknown`s occur. No checkpoint damage.
 pub fn standard_faults() -> FaultRates {
     FaultRates {
         put_lands_but_ambiguous: 0.02,
         put_ambiguous_not_landed: 0.02,
         transient: 0.02,
         stall: 0.002,
+        corrupt_checkpoint: 0.0,
     }
 }
 
-/// A standard run: 4 clients, 200 ops over 16 paths, standard faults, a crash every 500
+/// [`standard_faults`] plus 40% of checkpoint puts stored with one byte flipped, so recovery
+/// must fall back past bad checkpoints.
+pub fn checkpoint_damage_faults() -> FaultRates {
+    FaultRates {
+        corrupt_checkpoint: 0.4,
+        ..standard_faults()
+    }
+}
+
+/// A named fault mix and the owner config that goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultProfile {
+    /// [`standard_faults`] with [`owner_config`].
+    Standard,
+    /// [`checkpoint_damage_faults`], with a checkpoint every 2 segments so many are written.
+    CheckpointDamage,
+}
+
+impl FaultProfile {
+    /// `"standard"` or `"checkpoint-damage"`.
+    pub fn parse(s: &str) -> Option<FaultProfile> {
+        match s {
+            "standard" => Some(FaultProfile::Standard),
+            "checkpoint-damage" => Some(FaultProfile::CheckpointDamage),
+            _ => None,
+        }
+    }
+
+    pub fn faults(self) -> FaultRates {
+        match self {
+            FaultProfile::Standard => standard_faults(),
+            FaultProfile::CheckpointDamage => checkpoint_damage_faults(),
+        }
+    }
+
+    pub fn owner_config(self) -> OwnerConfig {
+        match self {
+            FaultProfile::Standard => owner_config(),
+            FaultProfile::CheckpointDamage => OwnerConfig {
+                checkpoint_every_segments: 2,
+                ..owner_config()
+            },
+        }
+    }
+}
+
+/// A standard run: 4 clients, 200 ops over 16 paths, the profile's faults, a crash every 500
 /// steps and a pause attempt every 200 steps on average, and clients that retry until they get a definitive
 /// answer.
-pub fn sim_config(seed: u64, latency: LatencyProfile, zombie: bool) -> SimConfig {
+pub fn sim_config(
+    seed: u64,
+    latency: LatencyProfile,
+    zombie: bool,
+    profile: FaultProfile,
+) -> SimConfig {
     SimConfig {
         seed,
         latency,
-        faults: standard_faults(),
+        faults: profile.faults(),
         clients: 4,
         ops: 200,
         paths: 16,
@@ -63,6 +117,8 @@ pub struct RealRun {
     pub instances: Vec<InstanceId>,
     /// The slot of the owner started on the finished log.
     pub final_owner: usize,
+    /// When that owner started, with the run quiescent.
+    pub final_start: Instant,
 }
 
 impl RealRun {
@@ -90,6 +146,9 @@ impl RealRun {
             hit_step_cap: self.report.hit_step_cap,
             slot_outcome: &slot_outcome,
             per_step: self.report.violation.as_ref(),
+            notices: &self.report.notices,
+            final_slot: self.final_owner,
+            final_start: self.final_start,
         };
         check_invariants(
             sim.storage(),
@@ -98,6 +157,27 @@ impl RealRun {
             sim.trace(),
             &ctx,
         )
+    }
+
+    /// How many checkpoints the final owner skipped, and how many existed when it started.
+    /// Equal and nonzero means every checkpoint was bad and it replayed from `log/1`.
+    pub fn final_skips(&self) -> (usize, usize) {
+        let skipped = self
+            .report
+            .notices
+            .iter()
+            .filter(|(slot, n)| {
+                *slot == self.final_owner && matches!(n, Notice::CheckpointSkipped { .. })
+            })
+            .count();
+        let existed = checkpoints_at_start(
+            self.sim.storage(),
+            self.sim.trace(),
+            &namespace(),
+            self.final_start,
+        )
+        .len();
+        (skipped, existed)
     }
 
     /// The op submitted under `tag`.
@@ -109,7 +189,7 @@ impl RealRun {
 /// Runs the configured simulation to quiescence under the per-step [`LogChecker`], then,
 /// with crashes and pauses off, starts one more
 /// owner on the finished log and runs until it has recovered and gone idle.
-pub fn simulate(cfg: SimConfig) -> RealRun {
+pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
     let instances = Rc::new(RefCell::new(Vec::new()));
     let ids = Rc::clone(&instances);
     let monitor = Box::new(LogChecker::new(namespace()));
@@ -119,15 +199,15 @@ pub fn simulate(cfg: SimConfig) -> RealRun {
             let mut id = [0u8; 16];
             rng.fill_bytes(&mut id);
             ids.borrow_mut().push(InstanceId(id));
-            Owner::new(owner_config(), namespace(), InstanceId(id), now)
+            Owner::new(owner.clone(), namespace(), InstanceId(id), now)
         },
         Some(monitor),
     );
     sim.run();
     sim.set_crash_rate(0.0);
     sim.set_pause_rate(0.0);
-    let now = sim.now();
-    let final_owner = sim.start_owner(now);
+    let final_start = sim.now();
+    let final_owner = sim.start_owner(final_start);
     let report = sim.run();
     let instances = instances.borrow().clone();
     RealRun {
@@ -135,16 +215,21 @@ pub fn simulate(cfg: SimConfig) -> RealRun {
         report,
         instances,
         final_owner,
+        final_start,
     }
 }
 
-/// One standard run of `seed`, checked.
+/// One run of `seed` under `profile`, checked.
 pub fn run_seed(
     seed: u64,
     latency: LatencyProfile,
     zombie: bool,
+    profile: FaultProfile,
 ) -> Result<SimReport, InvariantViolation> {
-    let run = simulate(sim_config(seed, latency, zombie));
+    let run = simulate(
+        sim_config(seed, latency, zombie, profile),
+        profile.owner_config(),
+    );
     run.check()?;
     Ok(run.report)
 }

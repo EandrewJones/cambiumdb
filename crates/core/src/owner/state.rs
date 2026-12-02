@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum Phase {
     /// S1: list `epoch/` and claim `max + 1`.
     ClaimEpoch,
-    /// S2: list `ckpt/` and load the highest checkpoint.
-    LoadCheckpoint,
+    /// S2: list `ckpt/` and load the highest checkpoint that is not bad, falling back to older
+    /// ones and finally to an empty index.
+    LoadCheckpoint(LoadState),
     /// S3: windowed parallel Gets of the log tail, replayed in slot order.
     ProbeTail(ProbeState),
     /// S4: put our empty fence segment at the next slot.
@@ -26,13 +27,20 @@ impl Phase {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Phase::ClaimEpoch => "claim_epoch",
-            Phase::LoadCheckpoint => "load_checkpoint",
+            Phase::LoadCheckpoint(_) => "load_checkpoint",
             Phase::ProbeTail(_) => "probe_tail",
             Phase::WriteFence(_) => "write_fence",
             Phase::Serving(_) => "serving",
             Phase::Closed => "closed",
         }
     }
+}
+
+/// S2 bookkeeping: the listed checkpoints not yet tried.
+#[derive(Default)]
+pub(crate) struct LoadState {
+    /// Ascending, so `pop` yields the newest.
+    pub(crate) remaining: Vec<SegNo>,
 }
 
 /// What an outstanding storage request is for.

@@ -60,6 +60,7 @@ async fn start_seaweed() -> Seaweed {
         allow_http: true,
         access_key: Some("test".into()),
         secret_key: Some("test".into()),
+        session_token: None,
         express: false,
         request_timeout: Duration::from_secs(10),
     })
@@ -85,15 +86,15 @@ async fn commit_and_recover(storage: Arc<dyn Storage>) {
     let Outcome::Committed { seq } = ns.submit(op).await.unwrap() else {
         panic!("expected commit")
     };
-    assert_eq!(ns.read("a.txt").await.unwrap().unwrap().1, "alpha");
+    assert_eq!(ns.read("a.txt").await.unwrap().unwrap().content, "alpha");
     drop(ns);
     drop(engine);
 
     let engine = Engine::new(storage, OwnerConfig::default());
     let ns = engine.open("e2e").await.unwrap();
-    let (entry, bytes) = ns.read("dir/b.txt").await.unwrap().unwrap();
-    assert_eq!(bytes, "beta");
-    assert_eq!(entry.version, seq);
+    let value = ns.read("dir/b.txt").await.unwrap().unwrap();
+    assert_eq!(value.content, "beta");
+    assert_eq!(value.version, seq);
     assert_eq!(
         ns.outcome(id).await.unwrap(),
         Some(Outcome::Committed { seq })
@@ -134,9 +135,9 @@ async fn threshold_round_trip(storage: Arc<dyn Storage>, label: &str) {
     let engine = Engine::new(storage, OwnerConfig::default());
     let ns = engine.open("thresh").await.unwrap();
     for n in sizes {
-        let (entry, bytes) = ns.read(&format!("f{n}")).await.unwrap().unwrap();
-        assert_eq!(entry.size, n as u64, "{label} {n}");
-        assert_eq!(bytes, vec![n as u8 ^ 0x5a; n], "{label} {n}");
+        let value = ns.read(&format!("f{n}")).await.unwrap().unwrap();
+        assert_eq!(value.content.len(), n, "{label} {n}");
+        assert_eq!(value.content, vec![n as u8 ^ 0x5a; n], "{label} {n}");
     }
 }
 
@@ -175,14 +176,8 @@ async fn demo_walkthrough_runs_on_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn demo_cold_start_and_bench_run_on_memory() {
+async fn demo_bench_runs_on_memory() {
     let mut out = Vec::new();
-    demo::run(
-        &["cold-start", "--backend", "memory", "--paths", "250"],
-        &mut out,
-    )
-    .await
-    .unwrap();
     demo::run(
         &[
             "bench",
@@ -200,7 +195,94 @@ async fn demo_cold_start_and_bench_run_on_memory() {
     .await
     .unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("open time"), "{text}");
     assert!(text.contains("ack p99"), "{text}");
     assert!(text.contains("max schedule slip"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_start_reports_phase_split_and_median() {
+    let mut out = Vec::new();
+    let r = demo::run(
+        &[
+            "cold-start",
+            "--backend",
+            "memory",
+            "--paths",
+            "3000",
+            "--tail-segments",
+            "5",
+            "--tail-bytes",
+            "65536",
+            "--repeats",
+            "2",
+            "--batch",
+            "500",
+        ],
+        &mut out,
+    )
+    .await;
+    let text = String::from_utf8(out).unwrap();
+    assert!(r.is_ok(), "{r:?}\n{text}");
+    for want in [
+        "median",
+        "ckpt list+get",
+        "ckpt decode",
+        "probe_tail",
+        "checkpoint gets: 1",
+        "tail segments read: ",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let median = text
+        .lines()
+        .find(|l| l.starts_with("| median |"))
+        .unwrap_or_else(|| panic!("no median row in:\n{text}"));
+    let cells: Vec<&str> = median
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .skip(1)
+        .collect();
+    assert_eq!(cells.len(), 6, "{median}");
+    for c in cells {
+        assert!(
+            c.parse::<f64>().is_ok(),
+            "non-numeric cell {c:?} in {median}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn demo_rejects_unknown_flags() {
+    let mut out = Vec::new();
+    let cases: [&[&str]; 3] = [
+        &[
+            "cold-start",
+            "--backend",
+            "memory",
+            "--paths",
+            "10",
+            "--ckpt-every",
+            "5",
+        ],
+        &["walkthrough", "--backend", "memory", "--paths", "10"],
+        &[
+            "bench",
+            "--backend",
+            "memory",
+            "--rate",
+            "1",
+            "--secs",
+            "1",
+            "--window-ms",
+            "0",
+            "--paths",
+            "1",
+        ],
+    ];
+    for args in cases {
+        let err = demo::run(args, &mut out).await.unwrap_err();
+        assert!(err.contains("unknown option"), "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+    }
 }

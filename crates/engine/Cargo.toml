@@ -10,13 +10,16 @@ cambiumdb-core = { path = "../core" }
 cambiumdb-storage = { path = "../storage" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 futures = "0.3"
+async-trait = "0.1"
 bytes = "1"
 rand = "0.10"
 thiserror = "2"
+crc32c = "0.6.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "test-util", "net", "io-util"] }
-async-trait = "0.1"
 bytes = "1"
 tempfile = "3"
 testcontainers = "0.27"

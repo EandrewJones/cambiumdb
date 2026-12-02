@@ -6,7 +6,7 @@ use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, Sto
 use cambiumdb_core::types::Instant;
 use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha8Rng;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// z-score of the 99th percentile of a standard normal.
 const Z99: f64 = 2.326_347_874;
@@ -83,6 +83,7 @@ pub struct FaultCounts {
     pub put_ambiguous_not_landed: u64,
     pub transient: u64,
     pub stall: u64,
+    pub corrupt_checkpoint: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +93,8 @@ pub struct StorageModel {
     latency: LatencyProfile,
     faults: FaultRates,
     counts: FaultCounts,
+    /// Keys whose stored bytes the `CorruptCheckpoint` fault damaged.
+    corrupted: BTreeSet<Key>,
 }
 
 impl StorageModel {
@@ -102,6 +105,7 @@ impl StorageModel {
             latency,
             faults,
             counts: FaultCounts::default(),
+            corrupted: BTreeSet::new(),
         }
     }
 
@@ -123,18 +127,35 @@ impl StorageModel {
         self.counts
     }
 
+    /// Keys the `CorruptCheckpoint` fault stored damaged. Their trace events record the
+    /// request as issued, so the conformance check must skip them.
+    pub fn corrupted(&self) -> &BTreeSet<Key> {
+        &self.corrupted
+    }
+
     pub fn trace(&self) -> &[TraceEvent] {
         &self.trace
     }
 
     /// Draws the fault and latency for a request: three random draws, plus one for the stall
-    /// duration when the request stalls.
+    /// duration when the request stalls or for the damaged byte when it corrupts a checkpoint.
     pub fn issue(&self, rng: &mut ChaCha8Rng, request: &StorageRequest) -> Issued {
-        let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
-        let fault = roll(&self.faults, rng, is_put);
+        let (is_put, is_ckpt_put) = match request {
+            StorageRequest::PutIfAbsent { key, .. } => (true, key.as_str().contains("/ckpt/")),
+            _ => (false, false),
+        };
+        let mut fault = roll(&self.faults, rng, is_put, is_ckpt_put);
         let mut latency_us = self.latency.sample_us(rng, is_put);
-        if fault == Fault::Stall {
-            latency_us += STALL_MIN_US + rng.next_u64() % (STALL_MAX_US - STALL_MIN_US + 1);
+        match fault {
+            Fault::Stall => {
+                latency_us += STALL_MIN_US + rng.next_u64() % (STALL_MAX_US - STALL_MIN_US + 1);
+            }
+            Fault::CorruptCheckpoint { .. } => {
+                fault = Fault::CorruptCheckpoint {
+                    pick: rng.next_u64(),
+                };
+            }
+            _ => {}
         }
         Issued { latency_us, fault }
     }
@@ -165,6 +186,19 @@ impl StorageModel {
             (StorageRequest::PutIfAbsent { .. }, Fault::PutLandsButAmbiguous) => {
                 self.apply(&request);
                 StorageResponse::Put(Err(StorageError::Ambiguous))
+            }
+            (StorageRequest::PutIfAbsent { key, bytes }, Fault::CorruptCheckpoint { pick })
+                if !bytes.is_empty() && !self.objects.contains_key(key) =>
+            {
+                let mut damaged = bytes.to_vec();
+                let at = (pick % damaged.len() as u64) as usize;
+                damaged[at] ^= 0xFF;
+                self.objects.insert(key.clone(), Bytes::from(damaged));
+                self.corrupted.insert(key.clone());
+                // Counted here, not with the other faults above, because it only happens when
+                // the put creates the object.
+                self.counts.corrupt_checkpoint += 1;
+                StorageResponse::Put(Ok(PutOutcome::Created))
             }
             _ => self.apply(&request),
         };

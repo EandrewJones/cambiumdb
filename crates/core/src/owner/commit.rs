@@ -310,6 +310,7 @@ impl Owner {
                                             Content::Inline {
                                                 bytes: content.clone(),
                                                 range: 0..0,
+                                                crc32c: 0,
                                             }
                                         };
                                         LoggedUpdate::Put {

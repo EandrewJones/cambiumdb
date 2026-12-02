@@ -1,7 +1,7 @@
 //! Mechanical tokio driver: pumps a `StateMachine`, executes its storage
 //! requests, delivers its wake-ups and resolves client calls. It makes no
 //! decisions: no retries, no backoff, no interpretation of responses.
-use cambiumdb_core::owner::{CloseReason, Input, Output, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::StorageResponse;
 use cambiumdb_core::types::{ClientTag, Instant, Op, Outcome, ReqId};
 use cambiumdb_storage::Storage;
@@ -15,6 +15,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+// Wall-clock time for timings; `Instant` here is the state machine's own clock type.
+use std::time::Instant as WallInstant;
 use tokio::sync::{mpsc, oneshot};
 
 /// Source of monotonic time for the state machine.
@@ -101,8 +103,84 @@ enum Command<M> {
     Query(QueryFn<M>),
 }
 
+/// Time spent in one recovery phase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseSpan {
+    pub phase: &'static str,
+    /// Wall time from entering the phase to leaving it.
+    pub wall: Duration,
+    /// The part of `wall` spent inside `StateMachine::handle` (decoding, indexing); the
+    /// rest is mostly waiting on storage.
+    pub in_handle: Duration,
+}
+
+/// Per-phase timings of recovery, in the order the phases ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryTimings {
+    pub phases: Vec<PhaseSpan>,
+}
+
+impl RecoveryTimings {
+    pub fn total(&self) -> Duration {
+        self.phases.iter().map(|p| p.wall).sum()
+    }
+
+    pub fn get(&self, phase: &str) -> Option<&PhaseSpan> {
+        self.phases.iter().find(|p| p.phase == phase)
+    }
+}
+
+/// Watches `phase_of` after every feed and records a span per recovery phase.
+struct PhaseTracker<M> {
+    phase_of: fn(&M) -> &'static str,
+    current: &'static str,
+    entered: WallInstant,
+    in_handle: Duration,
+    spans: Vec<PhaseSpan>,
+}
+
+impl<M> PhaseTracker<M> {
+    fn new(phase_of: fn(&M) -> &'static str, machine: &M) -> Self {
+        PhaseTracker {
+            phase_of,
+            current: phase_of(machine),
+            entered: WallInstant::now(),
+            in_handle: Duration::ZERO,
+            spans: Vec::new(),
+        }
+    }
+
+    fn is_final(phase: &str) -> bool {
+        phase == "serving" || phase == "closed"
+    }
+
+    /// Closes the current span if the phase changed; `Some` once recovery is over.
+    fn observe(&mut self, machine: &M) -> Option<RecoveryTimings> {
+        let next = (self.phase_of)(machine);
+        if next == self.current {
+            return None;
+        }
+        let now = WallInstant::now();
+        self.spans.push(PhaseSpan {
+            phase: self.current,
+            wall: now - self.entered,
+            in_handle: self.in_handle,
+        });
+        self.current = next;
+        self.entered = now;
+        self.in_handle = Duration::ZERO;
+        if Self::is_final(next) {
+            return Some(RecoveryTimings {
+                phases: std::mem::take(&mut self.spans),
+            });
+        }
+        None
+    }
+}
+
 struct Shared {
     closed: Mutex<Option<ClosedBy>>,
+    timings: Mutex<Option<RecoveryTimings>>,
     next_tag: AtomicU64,
 }
 
@@ -147,6 +225,12 @@ pub struct DriverHandle<M> {
 impl<M> DriverHandle<M> {
     pub fn closed(&self) -> Option<ClosedBy> {
         self.shared.closed.lock().unwrap().clone()
+    }
+
+    /// Per-phase recovery timings; `None` until recovery finishes, or if the driver was
+    /// spawned without `spawn_with_phases`.
+    pub fn recovery_timings(&self) -> Option<RecoveryTimings> {
+        self.shared.timings.lock().unwrap().clone()
     }
 
     pub fn submit(&self, op: Op) -> impl Future<Output = Result<Outcome, Closed>> + 'static {
@@ -199,12 +283,37 @@ impl Driver {
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
     ) -> DriverHandle<M> {
+        Self::spawn_inner(machine, initial, storage, clock, None)
+    }
+
+    /// Like `spawn`, and also records wall and in-`handle` time per phase, as named by
+    /// `phase_of`, until it first returns `"serving"` or `"closed"`.
+    pub fn spawn_with_phases<M: StateMachine + Send + 'static>(
+        machine: M,
+        initial: Vec<Output>,
+        storage: Arc<dyn Storage>,
+        clock: Arc<dyn Clock>,
+        phase_of: fn(&M) -> &'static str,
+    ) -> DriverHandle<M> {
+        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of))
+    }
+
+    fn spawn_inner<M: StateMachine + Send + 'static>(
+        machine: M,
+        initial: Vec<Output>,
+        storage: Arc<dyn Storage>,
+        clock: Arc<dyn Clock>,
+        phase_of: Option<fn(&M) -> &'static str>,
+    ) -> DriverHandle<M> {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             closed: Mutex::new(None),
+            timings: Mutex::new(None),
             next_tag: AtomicU64::new(1),
         });
+        let tracker = phase_of.map(|f| PhaseTracker::new(f, &machine));
         let task = Task {
+            tracker,
             machine,
             storage,
             clock,
@@ -239,6 +348,7 @@ impl Drop for CloseGuard {
 }
 
 struct Task<M> {
+    tracker: Option<PhaseTracker<M>>,
     machine: M,
     storage: Arc<dyn Storage>,
     clock: Arc<dyn Clock>,
@@ -269,6 +379,9 @@ impl<M: StateMachine + Send + 'static> Task<M> {
             }
             Output::WakeAt(t) => self.wake = Some(t),
             Output::Closed { reason } => return Some(ClosedBy::Owner(reason)),
+            Output::Notice(Notice::CheckpointSkipped { segment, reason }) => {
+                tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
+            }
         }
         None
     }
@@ -288,10 +401,28 @@ impl<M: StateMachine + Send + 'static> Task<M> {
 
     fn feed(&mut self, input: Input) -> Option<ClosedBy> {
         let now = self.clock.now();
-        if let Err(p) = catch_unwind(AssertUnwindSafe(|| self.machine.handle(input, now))) {
+        let started = WallInstant::now();
+        let handled = catch_unwind(AssertUnwindSafe(|| self.machine.handle(input, now)));
+        if let Some(t) = &mut self.tracker {
+            t.in_handle += started.elapsed();
+        }
+        if let Err(p) = handled {
             return Some(ClosedBy::Driver(format!("panic: {}", panic_message(p))));
         }
-        self.drain()
+        let stop = self.drain();
+        self.observe_phase();
+        stop
+    }
+
+    /// Publishes the timings the moment recovery ends, before any later command runs.
+    fn observe_phase(&mut self) {
+        if let Some(t) = &mut self.tracker {
+            if let Some(timings) = t.observe(&self.machine) {
+                *self.shared.timings.lock().unwrap() = Some(timings);
+                // Recovery is over: later feeds are not timed.
+                self.tracker = None;
+            }
+        }
     }
 
     /// Publishes the reason, fails every pending call, stops accepting
@@ -319,6 +450,7 @@ impl<M: StateMachine + Send + 'static> Task<M> {
         if stop.is_none() {
             stop = self.drain();
         }
+        self.observe_phase();
         while stop.is_none() {
             let sleep = self.wake.map(|t| {
                 let micros = t.0.saturating_sub(self.clock.now().0);

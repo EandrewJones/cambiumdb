@@ -1,13 +1,15 @@
 use bytes::Bytes;
-use cambiumdb_core::encoding::decode_segment;
+use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, encode_checkpoint};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use cambiumdb_engine::api::{Engine, OpBuilder, OpenError, ReadError, SubmitError};
+use cambiumdb_engine::api::{
+    Engine, NamespaceHandle, OpBuilder, OpenError, ReadError, SubmitError, Value, ValueInfo,
+};
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +22,8 @@ struct TestStorage {
     gets: Mutex<Vec<String>>,
     fail_gets: AtomicUsize,
     slow_log_puts: AtomicBool,
+    corrupt_keys: Mutex<BTreeSet<String>>,
+    replaced: Mutex<BTreeMap<String, Bytes>>,
 }
 
 impl TestStorage {
@@ -33,6 +37,18 @@ impl TestStorage {
     }
     fn clear_gets(&self) {
         self.gets.lock().unwrap().clear();
+    }
+    /// While `key` is corrupt, every Get of it that finds bytes returns them with the last
+    /// byte XOR 0x01.
+    fn corrupt(&self, key: &str) {
+        self.corrupt_keys.lock().unwrap().insert(key.to_string());
+    }
+    /// Every Get of `key` returns `bytes`, whatever is stored.
+    fn replace(&self, key: &str, bytes: Bytes) {
+        self.replaced.lock().unwrap().insert(key.to_string(), bytes);
+    }
+    fn heal(&self, key: &str) {
+        self.corrupt_keys.lock().unwrap().remove(key);
     }
 }
 
@@ -57,7 +73,22 @@ impl Storage for TestStorage {
             }
             _ => {}
         }
-        self.inner.execute(req).await
+        if let StorageRequest::Get { key, .. } = &req {
+            if let Some(b) = self.replaced.lock().unwrap().get(key.as_str()) {
+                return StorageResponse::Get(Ok(Some(b.clone())));
+            }
+        }
+        let corrupt_key = matches!(&req, StorageRequest::Get { key, .. }
+            if self.corrupt_keys.lock().unwrap().contains(key.as_str()));
+        let resp = self.inner.execute(req).await;
+        match resp {
+            StorageResponse::Get(Ok(Some(b))) if corrupt_key && !b.is_empty() => {
+                let mut v = b.to_vec();
+                *v.last_mut().unwrap() ^= 0x01;
+                StorageResponse::Get(Ok(Some(Bytes::from(v))))
+            }
+            other => other,
+        }
     }
 }
 
@@ -133,13 +164,16 @@ async fn open_submit_read_round_trip() {
     let seq = seq_of(&out);
     assert_eq!(seq, Seq(1));
 
-    let (entry, bytes) = ns.read("a/b").await.unwrap().unwrap();
-    assert_eq!(entry.version, seq);
-    assert_eq!(entry.metadata, meta());
-    assert_eq!(bytes, Bytes::from_static(b"hello"));
+    let value = ns.read("a/b").await.unwrap().unwrap();
+    assert_eq!(value.version, seq);
+    assert_eq!(value.metadata, meta());
+    assert_eq!(value.content, Bytes::from_static(b"hello"));
     // Served again from the cache: same bytes, no storage Get.
     storage.clear_gets();
-    assert_eq!(ns.read("a/b").await.unwrap().unwrap().1, bytes);
+    assert_eq!(
+        ns.read("a/b").await.unwrap().unwrap().content,
+        value.content
+    );
     assert_eq!(storage.gets_containing("/log/"), 0);
 
     // Content over the inline threshold goes to a blob.
@@ -148,10 +182,11 @@ async fn open_submit_read_round_trip() {
         .submit(OpBuilder::new("alice").put("big", big.clone(), Metadata::new()))
         .await
         .unwrap();
-    let (entry, bytes) = ns.read("big").await.unwrap().unwrap();
-    assert_eq!(entry.version, seq_of(&out));
-    assert!(matches!(entry.location, Location::Blob { .. }));
-    assert_eq!(bytes, big);
+    storage.clear_gets();
+    let value = ns.read("big").await.unwrap().unwrap();
+    assert_eq!(storage.gets_containing("/blob/"), 1);
+    assert_eq!(value.version, seq_of(&out));
+    assert_eq!(value.content, big);
 
     // Never written, and deleted, both read as None.
     assert_eq!(ns.read("nope").await.unwrap(), None);
@@ -180,9 +215,9 @@ async fn txn_records_reads_into_op() {
     let a_seq = seq_of(&ns.submit(put("a", b"one")).await.unwrap());
 
     let mut tx = ns.txn();
-    let (entry, bytes) = tx.read("a").await.unwrap().unwrap();
-    assert_eq!(entry.version, a_seq);
-    assert_eq!(bytes, Bytes::from_static(b"one"));
+    let value = tx.read("a").await.unwrap().unwrap();
+    assert_eq!(value.version, a_seq);
+    assert_eq!(value.content, Bytes::from_static(b"one"));
     assert_eq!(tx.read("missing").await.unwrap(), None);
     tx.require("a", Requirement::VersionIs(a_seq)).unwrap();
     tx.put("b", Bytes::from_static(b"two"), Metadata::new())
@@ -277,6 +312,23 @@ async fn state_at_returns_past_value_after_overwrite() {
         (s2, b"x2", b"x1")
     };
 
+    // x1 and x2 landed in one segment (two entries touching "b"), so the snapshot at `first`
+    // really is cut mid-segment.
+    let name = Namespace::new("history").unwrap();
+    let mut b_segments = vec![];
+    for key in list(&storage.inner, keys::log_prefix(&name)).await {
+        let seg = decode_segment(&get(&storage.inner, &key).await).unwrap();
+        let n = seg
+            .entries
+            .iter()
+            .filter(|e| e.updates.keys().any(|p| p.as_str() == "b"))
+            .count();
+        if n > 0 {
+            b_segments.push(n);
+        }
+    }
+    assert_eq!(b_segments, vec![2], "x1 and x2 must share one segment");
+
     // Wait for the periodic checkpoint so state_at starts from one.
     let ckpt_prefix = keys::ckpt_prefix(&Namespace::new("history").unwrap());
     for _ in 0..200 {
@@ -289,27 +341,21 @@ async fn state_at_returns_past_value_after_overwrite() {
 
     for (seq, v) in seqs.iter().zip(values) {
         let snap = ns.state_at(*seq).await.unwrap();
-        assert_eq!(snap.get("a").unwrap().version, *seq);
-        assert_eq!(snap.read("a").await.unwrap().unwrap().1, Bytes::from(v));
+        let info = snap.get("a").unwrap();
+        assert_eq!((info.version, info.deleted), (*seq, false));
+        assert_eq!(
+            snap.read("a").await.unwrap().unwrap().content,
+            Bytes::from(v)
+        );
         assert_eq!(snap.get("b"), None);
     }
 
     let snap = ns.state_at(first).await.unwrap();
-    let (entry, bytes) = snap.read("b").await.unwrap().unwrap();
-    assert_eq!(entry.version, first);
-    assert_eq!(bytes, Bytes::from(first_val));
-    let (now, now_bytes) = ns.read("b").await.unwrap().unwrap();
-    assert_eq!(now_bytes, Bytes::from(second_val));
-    // Same segment: the snapshot really was truncated mid-segment.
-    assert_eq!(
-        std::mem::discriminant(&entry.location),
-        std::mem::discriminant(&now.location)
-    );
-    if let (Location::Inline { segment: s0, .. }, Location::Inline { segment: s1, .. }) =
-        (&entry.location, &now.location)
-    {
-        assert_eq!(s0, s1);
-    }
+    let value = snap.read("b").await.unwrap().unwrap();
+    assert_eq!(value.version, first);
+    assert_eq!(value.content, Bytes::from(first_val));
+    let now = ns.read("b").await.unwrap().unwrap();
+    assert_eq!(now.content, Bytes::from(second_val));
 
     let empty = ns.state_at(Seq(0)).await.unwrap();
     assert_eq!(empty.get("a"), None);
@@ -326,9 +372,9 @@ async fn reopen_after_drop_recovers_state() {
     drop(ns);
 
     let ns = engine.open("durable").await.unwrap();
-    let (entry, bytes) = ns.read("k").await.unwrap().unwrap();
-    assert_eq!(entry.version, seq_of(&out));
-    assert_eq!(bytes, Bytes::from_static(b"kept"));
+    let value = ns.read("k").await.unwrap().unwrap();
+    assert_eq!(value.version, seq_of(&out));
+    assert_eq!(value.content, Bytes::from_static(b"kept"));
     assert_eq!(ns.outcome(id).await.unwrap(), Some(out.clone()));
     // Exactly-once across owners: resubmitting returns the stored outcome.
     assert_eq!(ns.submit(put("k", b"again").op_id(id)).await.unwrap(), out);
@@ -371,7 +417,7 @@ async fn closed_namespace_rejects_submit() {
 
     // The second owner is unaffected.
     assert_eq!(
-        second.read("a").await.unwrap().unwrap().1,
+        second.read("a").await.unwrap().unwrap().content,
         Bytes::from_static(b"2")
     );
 
@@ -464,7 +510,7 @@ async fn reads_retry_transient_errors() {
     // Two failures, then success on the third attempt.
     storage.fail_gets.store(2, Ordering::SeqCst);
     assert_eq!(
-        ns.read("a").await.unwrap().unwrap().1,
+        ns.read("a").await.unwrap().unwrap().content,
         Bytes::from_static(b"1")
     );
     assert_eq!(storage.fail_gets.load(Ordering::SeqCst), 0);
@@ -480,7 +526,7 @@ async fn reads_retry_transient_errors() {
     storage.fail_gets.store(2, Ordering::SeqCst);
     let snap = ns.state_at(s2).await.unwrap();
     assert_eq!(
-        snap.read("b").await.unwrap().unwrap().1,
+        snap.read("b").await.unwrap().unwrap().content,
         Bytes::from_static(b"2")
     );
 }
@@ -496,13 +542,20 @@ async fn same_engine_double_open_shares_handle() {
     assert_eq!(h1.closed(), None);
     assert_eq!(h2.closed(), None);
     assert_eq!(
-        h2.read("a").await.unwrap().unwrap().1,
+        h2.read("a").await.unwrap().unwrap().content,
         Bytes::from_static(b"3")
     );
 }
 
-#[tokio::test]
-async fn state_at_fetches_only_the_chosen_checkpoint() {
+/// Eight single-segment commits, each given a checkpoint. Returns the engine, storage, handle,
+/// the commit seqs, and every checkpoint's number with its `last_seq`.
+async fn ckpt_fixture() -> (
+    Engine,
+    Arc<TestStorage>,
+    NamespaceHandle,
+    Vec<Seq>,
+    Vec<(u64, Seq)>,
+) {
     let config = OwnerConfig {
         checkpoint_every_segments: 1,
         ..OwnerConfig::default()
@@ -517,27 +570,105 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let name = Namespace::new("ckpts").unwrap();
-    let mut ckpt_last = vec![];
+    let mut ckpts = vec![];
     for key in list(&storage.inner, keys::ckpt_prefix(&name)).await {
         let n = keys::parse_number(&cambiumdb_core::storage::Key::new(key).unwrap()).unwrap();
         let seg = decode_segment(&get(&storage.inner, keys::log(&name, SegNo(n)).as_str()).await)
             .unwrap();
-        ckpt_last.push(seg.header.last_seq);
+        ckpts.push((n, seg.header.last_seq));
     }
+    (engine, storage, ns, seqs, ckpts)
+}
+
+#[tokio::test]
+async fn state_at_fetches_only_the_chosen_checkpoint() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
     let target = seqs[4];
     assert!(
-        ckpt_last.iter().any(|l| *l <= target)
-            && ckpt_last.iter().filter(|l| **l > target).count() >= 2,
-        "need checkpoints on both sides of the target: {ckpt_last:?}"
+        ckpts.iter().any(|(_, l)| *l <= target)
+            && ckpts.iter().filter(|(_, l)| *l > target).count() >= 2,
+        "need checkpoints on both sides of the target: {ckpts:?}"
     );
 
     storage.clear_gets();
     let snap = ns.state_at(target).await.unwrap();
     assert_eq!(
-        snap.read("a").await.unwrap().unwrap().1,
+        snap.read("a").await.unwrap().unwrap().content,
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
+}
+
+#[tokio::test]
+async fn state_at_falls_back_past_a_corrupt_checkpoint() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let target = seqs[4];
+    let qualifying: Vec<u64> = ckpts
+        .iter()
+        .filter(|(_, l)| *l <= target)
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        qualifying.len() >= 2,
+        "need a checkpoint below the chosen one: {ckpts:?}"
+    );
+    let chosen = *qualifying.iter().max().unwrap();
+    let name = Namespace::new("ckpts").unwrap();
+    storage.corrupt(keys::ckpt(&name, SegNo(chosen)).as_str());
+
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().content,
+        Bytes::from(vec![4u8])
+    );
+    assert_eq!(storage.gets_containing("/ckpt/"), 2);
+}
+
+#[tokio::test]
+async fn state_at_with_every_checkpoint_bad_replays_from_log_1() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let name = Namespace::new("ckpts").unwrap();
+    for (n, _) in &ckpts {
+        storage.corrupt(keys::ckpt(&name, SegNo(*n)).as_str());
+    }
+    let target = seqs[4];
+
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().content,
+        Bytes::from(vec![4u8])
+    );
+    assert!(
+        storage.gets_containing(keys::log(&name, SegNo(1)).as_str()) >= 1,
+        "log/…01 should have been fetched"
+    );
+}
+
+/// Deliberate asymmetry: a checkpoint that decodes and matches its key but disagrees with its
+/// log segment about `last_seq` is not damage to skip past, so `state_at` reports `Corrupt`.
+#[tokio::test]
+async fn state_at_with_mismatched_last_seq_is_corrupt_without_fallback() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let target = seqs[4];
+    let chosen = ckpts
+        .iter()
+        .filter(|(_, l)| *l <= target)
+        .map(|(n, _)| *n)
+        .max()
+        .expect("a qualifying checkpoint");
+    let name = Namespace::new("ckpts").unwrap();
+    let key = keys::ckpt(&name, SegNo(chosen));
+    let mut ck = decode_checkpoint(&get(&storage.inner, key.as_str()).await).unwrap();
+    ck.last_seq = Seq(ck.last_seq.0 + 1);
+    storage.replace(key.as_str(), encode_checkpoint(&ck));
+
+    match ns.state_at(target).await {
+        Err(ReadError::Corrupt(_)) => {}
+        Err(other) => panic!("expected Corrupt, got {other:?}"),
+        Ok(_) => panic!("expected Corrupt, got a snapshot"),
+    }
 }
 
 #[tokio::test]
@@ -548,4 +679,141 @@ async fn txn_commit_without_updates_is_invalid_like_submit() {
     let from_submit = ns.submit(OpBuilder::new("t")).await.unwrap_err();
     assert!(matches!(from_txn, SubmitError::Invalid(_)));
     assert_eq!(from_txn, from_submit);
+}
+
+#[tokio::test]
+async fn inline_read_with_flipped_byte_is_corrupt_and_not_cached() {
+    let (engine, storage) = engine();
+    let ns = engine.open("workspace-a").await.unwrap();
+    ns.submit(put("a", b"hello")).await.unwrap();
+
+    let ns_id = Namespace::new("workspace-a").unwrap();
+    let mut with_entries = vec![];
+    for key in list(&storage.inner, keys::log_prefix(&ns_id)).await {
+        if !decode_segment(&get(&storage.inner, &key).await)
+            .unwrap()
+            .entries
+            .is_empty()
+        {
+            with_entries.push(key);
+        }
+    }
+    assert_eq!(with_entries.len(), 1);
+    let log_key = &with_entries[0];
+    storage.corrupt(log_key);
+
+    match ns.read("a").await {
+        Err(ReadError::Corrupt(m)) => assert!(m.contains("CRC32C"), "{m}"),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+
+    storage.heal(log_key);
+    storage.clear_gets();
+    let value = ns.read("a").await.unwrap().unwrap();
+    assert_eq!(value.content, Bytes::from_static(b"hello"));
+    assert_eq!(storage.gets_containing("/log/"), 1);
+}
+
+#[tokio::test]
+async fn read_returns_value_with_version_and_metadata() {
+    let (engine, _) = engine();
+    let ns = engine.open("value").await.unwrap();
+    let op = OpBuilder::new("t").put("a", Bytes::from_static(b"v"), meta());
+    let seq = seq_of(&ns.submit(op).await.unwrap());
+    assert_eq!(
+        ns.read("a").await.unwrap(),
+        Some(Value {
+            version: seq,
+            metadata: meta(),
+            content: Bytes::from_static(b"v"),
+        })
+    );
+}
+
+#[tokio::test]
+async fn snapshot_get_reports_tombstone_as_deleted() {
+    let (engine, _) = engine();
+    let ns = engine.open("tomb").await.unwrap();
+    let put_seq = seq_of(&ns.submit(put("a", b"v")).await.unwrap());
+    let del_seq = seq_of(&ns.submit(OpBuilder::new("t").delete("a")).await.unwrap());
+    assert_eq!(
+        ns.state_at(del_seq).await.unwrap().get("a"),
+        Some(ValueInfo {
+            version: del_seq,
+            metadata: Metadata::new(),
+            size: 0,
+            deleted: true,
+        })
+    );
+    let live = ns.state_at(put_seq).await.unwrap().get("a").unwrap();
+    assert!(!live.deleted);
+    assert_eq!(live.size, 1);
+}
+
+#[tokio::test]
+async fn recovery_timings_cover_each_recovery_phase() {
+    let (engine, _storage) = engine();
+    let ns = engine.open("workspace-a").await.unwrap();
+
+    let timings = ns.recovery_timings().unwrap();
+    let names: Vec<&str> = timings.phases.iter().map(|p| p.phase).collect();
+    assert_eq!(
+        names,
+        [
+            "claim_epoch",
+            "load_checkpoint",
+            "probe_tail",
+            "write_fence"
+        ]
+    );
+    for span in &timings.phases {
+        assert!(span.in_handle <= span.wall, "{span:?}");
+    }
+    let sum: Duration = timings.phases.iter().map(|p| p.wall).sum();
+    assert_eq!(timings.total(), sum);
+}
+
+#[tokio::test]
+async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
+    let config = OwnerConfig {
+        checkpoint_every_segments: 1,
+        ..OwnerConfig::default()
+    };
+    let (engine, storage) = engine_with(config.clone());
+    let ns = engine.open("cold").await.unwrap();
+    for v in [&b"v1"[..], b"v2", b"v3"] {
+        ns.submit(put("a", v)).await.unwrap();
+    }
+    let ckpt_prefix = keys::ckpt_prefix(&Namespace::new("cold").unwrap());
+    for _ in 0..200 {
+        if !list(&storage.inner, ckpt_prefix.clone()).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!list(&storage.inner, ckpt_prefix).await.is_empty());
+    drop(ns);
+    drop(engine);
+
+    let engine = Engine::new(storage.clone(), config);
+    let ns = engine.open("cold").await.unwrap();
+    let timings = ns.recovery_timings().unwrap();
+    let names: Vec<&str> = timings.phases.iter().map(|p| p.phase).collect();
+    assert_eq!(
+        names,
+        [
+            "claim_epoch",
+            "load_checkpoint",
+            "probe_tail",
+            "write_fence"
+        ]
+    );
+    assert_eq!(
+        timings
+            .phases
+            .iter()
+            .filter(|p| p.phase == "load_checkpoint")
+            .count(),
+        1
+    );
 }

@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 cambiumdb-core = { path = "../core" }
 bytes = "1"
+crc32c = "0.6.9"
 rand_chacha = "0.9"
 
 [dev-dependencies]

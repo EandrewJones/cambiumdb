@@ -17,6 +17,7 @@ fn put(range: std::ops::Range<u32>) -> LoggedUpdate {
         content: Content::Inline {
             bytes: Bytes::from(vec![0u8; range.end as usize]),
             range,
+            crc32c: 0,
         },
         metadata: Metadata::new(),
     }
@@ -335,4 +336,28 @@ fn epoch_decrease_is_corrupt() {
     assert!(i.apply_segment(&s2).is_err());
     s2.header.epoch = Epoch(5);
     assert!(i.apply_segment(&s2).is_ok());
+}
+
+#[test]
+fn apply_copies_inline_crc_into_location() {
+    let mut put = put(0..3);
+    if let LoggedUpdate::Put {
+        content: Content::Inline { crc32c, .. },
+        ..
+    } = &mut put
+    {
+        *crc32c = 0xdead_beef;
+    }
+    let i = replay(
+        None,
+        vec![(
+            seg(1, 1, 1, [0; 32], vec![committed(1, 1, vec![("a", put)])]),
+            h(11),
+        )],
+    )
+    .unwrap();
+    match &i.get(&p("a")).unwrap().location {
+        Location::Inline { crc32c, .. } => assert_eq!(*crc32c, 0xdead_beef),
+        other => panic!("expected inline location, got {other:?}"),
+    }
 }

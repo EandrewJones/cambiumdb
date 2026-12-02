@@ -2,7 +2,7 @@
 use crate::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use crate::types::Instant;
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// One observed storage call with its start and end time.
@@ -53,6 +53,31 @@ struct PutAttempt<'a> {
 /// the other's `end`. Calls that failed with an error carry no information, except that an
 /// `Ambiguous` put may or may not have taken effect (property 6).
 pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
+    check_events(trace)
+}
+
+/// [`check`], except that bytes read from the `exempt` keys are ignored: the simulator's fault
+/// model damaged those objects on purpose, so their content is expected not to match. Only
+/// Gets of an exempt key that return bytes are dropped; its puts, its Gets that return `None`
+/// and Lists are still checked, so properties 1, 3 and 6 and Get-`None` visibility still hold.
+pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), Violation> {
+    if exempt.is_empty() {
+        return check_events(trace);
+    }
+    let kept: Vec<TraceEvent> = trace
+        .iter()
+        .filter(|e| match (&e.req, &e.resp) {
+            (StorageRequest::Get { key, .. }, StorageResponse::Get(Ok(Some(_)))) => {
+                !exempt.contains(key)
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    check_events(&kept)
+}
+
+fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
     let mut puts: BTreeMap<&Key, Vec<PutAttempt>> = BTreeMap::new();
     for (idx, e) in trace.iter().enumerate() {
         if let (StorageRequest::PutIfAbsent { key, bytes }, StorageResponse::Put(outcome)) =

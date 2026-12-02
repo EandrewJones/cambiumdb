@@ -1,14 +1,23 @@
 //! The simulator driving the real owner, checked against spec section 5.7's invariants.
 use cambiumdb_core::encoding::{encode_segment, segment_hash};
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::CloseReason;
+use cambiumdb_core::owner::{CloseReason, Notice};
 use cambiumdb_core::types::{LogStatus, Outcome, Seq};
 use cambiumdb_sim::invariants::read_log;
-use cambiumdb_sim::real::{self, namespace};
-use cambiumdb_sim::LatencyProfile;
+use cambiumdb_sim::real::{self, namespace, FaultProfile};
+use cambiumdb_sim::{LatencyProfile, SimConfig};
 
 fn profile() -> LatencyProfile {
     LatencyProfile::s3_standard()
+}
+
+/// A standard-faults run of `seed`.
+fn standard(seed: u64, zombie: bool) -> SimConfig {
+    real::sim_config(seed, profile(), zombie, FaultProfile::Standard)
+}
+
+fn simulate(cfg: SimConfig) -> real::RealRun {
+    real::simulate(cfg, FaultProfile::Standard.owner_config())
 }
 
 #[test]
@@ -17,7 +26,7 @@ fn seeds_0_to_200_pass_all_invariants() {
     let (mut lost, mut not_landed, mut stalls, mut crashes, mut pauses, mut blobs) =
         (0, 0, 0, 0, 0, 0);
     for seed in 0..200 {
-        let run = real::simulate(real::sim_config(seed, profile(), false));
+        let run = simulate(standard(seed, false));
         if let Err(v) = run.check() {
             panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
         }
@@ -66,9 +75,9 @@ fn two_owner_seeds_0_to_100_pass_invariant_8() {
     let mut fenced = 0;
     let mut logs_with_two_writing_epochs = 0;
     for seed in 0..100 {
-        let mut cfg = real::sim_config(seed, profile(), true);
+        let mut cfg = standard(seed, true);
         cfg.crash_rate = 0.0;
-        let run = real::simulate(cfg);
+        let run = simulate(cfg);
         if let Err(v) = run.check() {
             panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
         }
@@ -102,9 +111,9 @@ fn crash_heavy_seeds_pass_invariant_5() {
     let mut crashes = 0;
     let mut crashed_with_state = 0;
     for seed in 0..50 {
-        let mut cfg = real::sim_config(seed, profile(), false);
+        let mut cfg = standard(seed, false);
         cfg.crash_rate = 0.01;
-        let run = real::simulate(cfg);
+        let run = simulate(cfg);
         if let Err(v) = run.check() {
             panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
         }
@@ -125,8 +134,35 @@ fn crash_heavy_seeds_pass_invariant_5() {
 }
 
 #[test]
+fn undecodable_uncorrupted_checkpoint_is_still_invariant_5() {
+    let damage = FaultProfile::CheckpointDamage;
+    let mut run = real::simulate(
+        real::sim_config(0, profile(), false, damage),
+        damage.owner_config(),
+    );
+    run.check().expect("the unmodified run passes");
+    // Stands in for an encoder bug: a checkpoint the fault model did not touch fails to decode.
+    let ns = namespace();
+    let storage = run.sim.storage();
+    let key = storage
+        .objects()
+        .keys()
+        .find(|k| {
+            k.as_str().starts_with(keys::ckpt_prefix(&ns).as_str())
+                && !storage.corrupted().contains(*k)
+        })
+        .expect("some checkpoint escaped the fault")
+        .clone();
+    run.sim
+        .storage_mut()
+        .overwrite(key, bytes::Bytes::from_static(b"garbage"));
+    let v = run.check().expect_err("the bad checkpoint is caught");
+    assert_eq!(v.id, 5, "{}", v.detail);
+}
+
+#[test]
 fn injected_bug_is_caught() {
-    let mut run = real::simulate(real::sim_config(1, profile(), false));
+    let mut run = simulate(standard(1, false));
     run.check().expect("the unmodified run passes");
     // The bug: an op acked Committed silently vanishes from the log. Drop its entry, renumber
     // the seqs after it and re-chain every later segment, so the log is still well-formed.
@@ -177,12 +213,46 @@ fn injected_bug_is_caught() {
 #[test]
 fn replay_reproduces_identical_trace() {
     for zombie in [false, true] {
-        let a = real::simulate(real::sim_config(7, profile(), zombie));
-        let b = real::simulate(real::sim_config(7, profile(), zombie));
+        let a = simulate(standard(7, zombie));
+        let b = simulate(standard(7, zombie));
         assert!(!a.sim.trace().is_empty());
         assert_eq!(a.sim.trace(), b.sim.trace());
         assert_eq!(a.report, b.report);
-        let c = real::simulate(real::sim_config(8, profile(), zombie));
+        let c = simulate(standard(8, zombie));
         assert_ne!(a.sim.trace(), c.sim.trace());
     }
+}
+
+#[test]
+fn checkpoint_damage_runs_pass_and_corrupt_checkpoints() {
+    let damage = FaultProfile::CheckpointDamage;
+    let (mut corrupted, mut skipped) = (0, 0);
+    for seed in 0..50 {
+        let cfg = real::sim_config(seed, profile(), false, damage);
+        let run = real::simulate(cfg, damage.owner_config());
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        corrupted += run.report.fault_counts.corrupt_checkpoint;
+        skipped += run
+            .report
+            .notices
+            .iter()
+            .filter(|(_, n)| matches!(n, Notice::CheckpointSkipped { .. }))
+            .count();
+    }
+    assert!(corrupted > 0, "corrupted checkpoints {corrupted}");
+    assert!(skipped > 0, "skipped checkpoints {skipped}");
+}
+
+#[test]
+fn checkpoint_damage_reaches_full_replay() {
+    // Some run's final owner finds every checkpoint bad and replays from `log/1`.
+    let damage = FaultProfile::CheckpointDamage;
+    let full_replay = (0..300).find(|&seed| {
+        let cfg = real::sim_config(seed, profile(), false, damage);
+        let (skipped, existed) = real::simulate(cfg, damage.owner_config()).final_skips();
+        existed >= 1 && skipped == existed
+    });
+    assert!(full_replay.is_some(), "no all-bad final recovery in 0..300");
 }

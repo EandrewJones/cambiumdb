@@ -142,6 +142,7 @@ async fn ack_resolves_the_matching_submit() {
         }
     });
     let h = Driver::spawn(MockMachine::new(script), vec![], storage(), clock());
+    assert_eq!(h.recovery_timings(), None);
     let a = h.submit(op(1));
     let b = h.submit(op(2));
     let (a, b) = tokio::join!(a, b);

@@ -26,10 +26,57 @@ pub struct S3Config {
     pub allow_http: bool,
     pub access_key: Option<String>,
     pub secret_key: Option<String>,
+    /// Session token for temporary credentials (SSO or assumed-role keys).
+    pub session_token: Option<String>,
     /// Use S3 Express One Zone session authentication.
     pub express: bool,
     /// Per-request timeout; a put that hits it is `Ambiguous`.
     pub request_timeout: Duration,
+}
+
+/// A directory bucket (S3 Express One Zone) is named `<base>--<zone>--x-s3`.
+pub fn is_directory_bucket(bucket: &str) -> bool {
+    bucket.ends_with("--x-s3")
+}
+
+impl S3Config {
+    /// Settings for `bucket` from the environment.
+    ///
+    /// Region: `CAMBIUMDB_S3_REGION`, then `AWS_REGION`, else `us-east-1`. Endpoint:
+    /// `CAMBIUMDB_S3_ENDPOINT`. `allow_http`: `CAMBIUMDB_S3_ALLOW_HTTP=1` or an `http://`
+    /// endpoint. Keys: `CAMBIUMDB_S3_ACCESS_KEY` / `AWS_ACCESS_KEY_ID`,
+    /// `CAMBIUMDB_S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`. The session token follows the
+    /// access key's source: `CAMBIUMDB_S3_SESSION_TOKEN` (optional) with `CAMBIUMDB_S3_ACCESS_KEY`,
+    /// `AWS_SESSION_TOKEN` with `AWS_ACCESS_KEY_ID`, and none when there is no access key.
+    /// `express` follows the bucket name.
+    pub fn from_env(bucket: &str) -> S3Config {
+        let env = |k: &str| std::env::var(k).ok();
+        let endpoint = env("CAMBIUMDB_S3_ENDPOINT");
+        let allow_http = env("CAMBIUMDB_S3_ALLOW_HTTP").as_deref() == Some("1")
+            || endpoint
+                .as_deref()
+                .is_some_and(|e| e.starts_with("http://"));
+        let (access_key, session_token) = match env("CAMBIUMDB_S3_ACCESS_KEY") {
+            Some(k) => (Some(k), env("CAMBIUMDB_S3_SESSION_TOKEN")),
+            None => match env("AWS_ACCESS_KEY_ID") {
+                Some(k) => (Some(k), env("AWS_SESSION_TOKEN")),
+                None => (None, None),
+            },
+        };
+        S3Config {
+            bucket: bucket.into(),
+            region: env("CAMBIUMDB_S3_REGION")
+                .or_else(|| env("AWS_REGION"))
+                .unwrap_or_else(|| "us-east-1".into()),
+            endpoint,
+            allow_http,
+            access_key,
+            secret_key: env("CAMBIUMDB_S3_SECRET_KEY").or_else(|| env("AWS_SECRET_ACCESS_KEY")),
+            session_token,
+            express: is_directory_bucket(bucket),
+            request_timeout: Duration::from_secs(10),
+        }
+    }
 }
 
 pub struct S3Storage {
@@ -38,10 +85,11 @@ pub struct S3Storage {
 
 impl S3Storage {
     pub fn new(cfg: S3Config) -> Result<Self, StorageError> {
+        let express = cfg.express || is_directory_bucket(&cfg.bucket);
         let mut b = AmazonS3Builder::new()
             .with_bucket_name(cfg.bucket)
             .with_region(cfg.region)
-            .with_s3_express(cfg.express)
+            .with_s3_express(express)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(RetryConfig {
                 max_retries: 0,
@@ -62,6 +110,9 @@ impl S3Storage {
         }
         if let Some(s) = cfg.secret_key {
             b = b.with_secret_access_key(s);
+        }
+        if let Some(t) = cfg.session_token {
+            b = b.with_token(t);
         }
         let store = b
             .build()
@@ -244,6 +295,14 @@ mod tests {
         format!("http://{addr}")
     }
 
+    #[test]
+    fn directory_bucket_names() {
+        assert!(is_directory_bucket("b--usw2-az1--x-s3"));
+        for b in ["b", "x-s3", "b--x-s3-old"] {
+            assert!(!is_directory_bucket(b), "{b}");
+        }
+    }
+
     /// Guards the text-parsing of statuses against an upstream object_store rewording: real
     /// errors from a real client must still yield their status.
     #[tokio::test]
@@ -262,6 +321,7 @@ mod tests {
                 allow_http: true,
                 access_key: Some("a".into()),
                 secret_key: Some("b".into()),
+                session_token: None,
                 express: false,
                 request_timeout: Duration::from_secs(5),
             })

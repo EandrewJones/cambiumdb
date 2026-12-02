@@ -28,6 +28,7 @@ fn some_faults() -> FaultRates {
         put_ambiguous_not_landed: 0.1,
         transient: 0.1,
         stall: 0.0,
+        corrupt_checkpoint: 0.0,
     }
 }
 
@@ -241,4 +242,36 @@ fn model_trace_passes_conformance_check() {
     let sim = run(42, 500, some_faults());
     assert_eq!(sim.trace().len(), 500);
     cambiumdb_core::conformance::check(sim.trace()).expect("model trace conforms");
+}
+
+#[test]
+fn corrupt_checkpoint_never_fires_under_standard_faults() {
+    use cambiumdb_sim::real::{self, FaultProfile};
+    for seed in 0..20 {
+        let cfg = real::sim_config(
+            seed,
+            LatencyProfile::s3_standard(),
+            false,
+            FaultProfile::Standard,
+        );
+        let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
+        assert_eq!(run.report.fault_counts.corrupt_checkpoint, 0, "seed {seed}");
+        assert!(run.sim.storage().corrupted().is_empty(), "seed {seed}");
+    }
+}
+
+#[test]
+fn standard_trace_is_unchanged_by_the_new_fault() {
+    use cambiumdb_sim::real::{self, FaultProfile};
+    let cfg = real::sim_config(
+        7,
+        LatencyProfile::s3_standard(),
+        false,
+        FaultProfile::Standard,
+    );
+    let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
+    // Pinned from the parent commit ae24ba0, before the fault existed:
+    // `cargo run -p cambiumdb-sim -- replay --seed 7` printed "steps 247, trace 30".
+    assert_eq!(run.report.steps, 247);
+    assert_eq!(run.report.trace_len, 30);
 }

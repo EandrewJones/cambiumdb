@@ -32,6 +32,7 @@ fn entry(id: u8, path: &str, payload: &[u8]) -> LogEntry {
             content: Content::Inline {
                 bytes: Bytes::copy_from_slice(payload),
                 range: 0..0,
+                crc32c: 0,
             },
             metadata: BTreeMap::from([("k".to_string(), "v".to_string())]),
         },
@@ -76,7 +77,10 @@ fn segment_round_trips_with_inline_ranges() {
                     ..
                 },
                 LoggedUpdate::Put {
-                    content: Content::Inline { bytes: b2, range },
+                    content:
+                        Content::Inline {
+                            bytes: b2, range, ..
+                        },
                     ..
                 },
             ) = (u_in, u_out)
@@ -128,7 +132,7 @@ fn wrong_magic_or_version_is_corrupt() {
     m[0] = b'X';
     assert!(decode_segment(&m).is_err());
     let mut v = enc.clone();
-    v[4] = 2;
+    v[4] = 3;
     assert!(decode_segment(&v).is_err());
     assert!(decode_segment(&enc[..3]).is_err());
     assert!(decode_segment(&[]).is_err());
@@ -144,6 +148,7 @@ fn checkpoint_round_trips_including_outcomes() {
             location: Location::Inline {
                 segment: SegNo(2),
                 range: 10..20,
+                crc32c: 0,
             },
             metadata: BTreeMap::new(),
             size: 10,
@@ -236,6 +241,7 @@ fn encode_filled_ranges_match_buffer() {
                     Content::Inline {
                         bytes: payload,
                         range,
+                        ..
                     },
                 ..
             } = u
@@ -269,6 +275,7 @@ fn golden_inline_segment() -> Segment {
             content: Content::Inline {
                 bytes: Bytes::from_static(b"hi"),
                 range: 0..0,
+                crc32c: 0,
             },
             metadata: BTreeMap::from([("k".to_string(), "v".to_string())]),
         },
@@ -316,6 +323,7 @@ fn golden_checkpoint() -> Checkpoint {
                 location: Location::Inline {
                     segment: SegNo(2),
                     range: 10..12,
+                    crc32c: crc32c::crc32c(b"hi"),
                 },
                 metadata: BTreeMap::new(),
                 size: 2,
@@ -327,9 +335,9 @@ fn golden_checkpoint() -> Checkpoint {
 
 // Pinned on-disk bytes. If these fail, the stored format changed (field/variant order of a
 // serde type, postcard, or the framing): that breaks every existing segment and checkpoint.
-const GOLDEN_FENCE: &str = "4344424c018c7b01223a000000036e73310703090909090909090909090909090909092a0504050505050505050505050505050505050505050505050505050505050505050500";
-const GOLDEN_INLINE: &str = "4344424c01ffcaf3bf7e000000036e73310703090909090909090909090909090909092a010105050505050505050505050505050505050505050505050505050505050505050201010101010101010101010101010101016f0001010161000000000201016b01760002020202020202020202020202020202016f010101610005010101016201010161016869";
-const GOLDEN_CKPT: &str = "434442430127587200036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0c000201010101010101010101010101010101010003";
+const GOLDEN_FENCE: &str = "4344424c028c7b01223a000000036e73310703090909090909090909090909090909092a0504050505050505050505050505050505050505050505050505050505050505050500";
+const GOLDEN_INLINE: &str = "4344424c02fe12064183000000036e73310703090909090909090909090909090909092a010105050505050505050505050505050505050505050505050505050505050505050201010101010101010101010101010101016f00010101610000000002c2b3f7ac0f01016b01760002020202020202020202020202020202016f010101610005010101016201010161016869";
+const GOLDEN_CKPT: &str = "43444243023d4e9c9d036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0cc2b3f7ac0f000201010101010101010101010101010101010003";
 
 #[test]
 fn golden_fence_segment_bytes() {
@@ -354,4 +362,83 @@ fn golden_checkpoint_bytes() {
     let ck = golden_checkpoint();
     assert_eq!(hex(&encode_checkpoint(&ck)), GOLDEN_CKPT);
     assert_eq!(decode_checkpoint(&unhex(GOLDEN_CKPT)).unwrap(), ck);
+}
+
+fn refresh_frame_crc(buf: &mut [u8]) {
+    let crc = crc32c::crc32c(&buf[9..]);
+    buf[5..9].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn encode_fills_inline_crc32c() {
+    let seg = Segment {
+        header: header(1, 1),
+        entries: vec![entry(1, "a", b"hello")],
+    };
+    let (bytes, filled) = encode_segment_filled(&seg);
+    let want = crc32c::crc32c(b"hello");
+    let crc_of = |s: &Segment| match &s.entries[0].updates[&p("a")] {
+        LoggedUpdate::Put {
+            content: Content::Inline { crc32c, .. },
+            ..
+        } => *crc32c,
+        other => panic!("expected inline put, got {other:?}"),
+    };
+    assert_eq!(crc_of(&filled), want);
+    assert_eq!(crc_of(&decode_segment(&bytes).unwrap()), want);
+}
+
+#[test]
+fn empty_inline_payload_round_trips_with_crc() {
+    let seg = Segment {
+        header: header(1, 1),
+        entries: vec![entry(1, "a", b"")],
+    };
+    let dec = decode_segment(&encode_segment(&seg)).unwrap();
+    match &dec.entries[0].updates[&p("a")] {
+        LoggedUpdate::Put {
+            content: Content::Inline { range, crc32c, .. },
+            ..
+        } => {
+            assert_eq!(*crc32c, 0);
+            assert_eq!(range.start, range.end);
+        }
+        other => panic!("expected inline put, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_rejects_inline_payload_changed_with_frame_crc_recomputed() {
+    let seg = Segment {
+        header: header(1, 1),
+        entries: vec![entry(1, "a", b"hello")],
+    };
+    let mut buf = encode_segment(&seg).to_vec();
+    *buf.last_mut().unwrap() ^= 0xff;
+    refresh_frame_crc(&mut buf);
+    let err = decode_segment(&buf).unwrap_err();
+    assert!(err.reason.contains("inline crc"), "{}", err.reason);
+}
+
+#[test]
+fn version_1_is_rejected() {
+    let seg = Segment {
+        header: header(1, 1),
+        entries: vec![entry(1, "a", b"hello")],
+    };
+    let mut buf = encode_segment(&seg).to_vec();
+    buf[4] = 1;
+    refresh_frame_crc(&mut buf);
+    assert_eq!(
+        decode_segment(&buf).unwrap_err().reason,
+        "unsupported version"
+    );
+
+    let mut buf = encode_checkpoint(&golden_checkpoint()).to_vec();
+    buf[4] = 1;
+    refresh_frame_crc(&mut buf);
+    assert_eq!(
+        decode_checkpoint(&buf).unwrap_err().reason,
+        "unsupported version"
+    );
 }

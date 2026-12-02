@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-pub use crate::driver::{Closed, ClosedBy};
+pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
 
 /// `Txn::read` records each read's version into the op's `reads` (spec section 5.3). Capture is
 /// not configurable in this slice; this is the one switch a config option would replace.
@@ -35,6 +35,33 @@ const READ_ATTEMPTS: u32 = 3;
 /// How often `open` re-checks the owner's phase while it recovers: starts here, doubles, caps.
 const OPEN_POLL_START: Duration = Duration::from_micros(100);
 const OPEN_POLL_MAX: Duration = Duration::from_millis(10);
+
+/// A live value: what `read` returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Value {
+    pub version: Seq,
+    pub metadata: Metadata,
+    pub content: Bytes,
+}
+
+/// What a snapshot knows about a path without fetching content. A deleted path has
+/// `deleted: true`, `size` 0 and empty metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValueInfo {
+    pub version: Seq,
+    pub metadata: Metadata,
+    pub size: u64,
+    pub deleted: bool,
+}
+
+fn value_info(e: &Entry) -> ValueInfo {
+    ValueInfo {
+        version: e.version,
+        metadata: e.metadata.clone(),
+        size: e.size,
+        deleted: matches!(e.location, Location::Tombstone),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
@@ -256,27 +283,43 @@ impl Fetcher {
                 entry.size
             )));
         }
-        if let Location::Blob { hash } = &entry.location {
-            if segment_hash(&bytes) != *hash {
-                return Err(ReadError::Corrupt(format!(
-                    "{} does not match its hash",
-                    ck.0.as_str()
-                )));
+        match &entry.location {
+            Location::Blob { hash } => {
+                if segment_hash(&bytes) != *hash {
+                    return Err(ReadError::Corrupt(format!(
+                        "{} does not match its hash",
+                        ck.0.as_str()
+                    )));
+                }
             }
+            Location::Inline {
+                segment,
+                range,
+                crc32c,
+            } => {
+                if crc32c::crc32c(&bytes) != *crc32c {
+                    return Err(ReadError::Corrupt(format!(
+                        "log segment {} inline range {range:?} fails its CRC32C",
+                        segment.0
+                    )));
+                }
+            }
+            Location::Tombstone => {}
         }
         self.cache.lock().unwrap().insert(ck, bytes.clone());
         Ok(Some(bytes))
     }
 
-    /// `(entry, bytes)` for a live entry; `None` for none or a tombstone.
-    async fn entry_content(
-        &self,
-        entry: Option<Entry>,
-    ) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    /// The `Value` for a live entry; `None` for none or a tombstone.
+    async fn value(&self, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        Ok(self.content(&entry).await?.map(|b| (entry, b)))
+        Ok(self.content(&entry).await?.map(|content| Value {
+            version: entry.version,
+            metadata: entry.metadata,
+            content,
+        }))
     }
 
     /// Log segment `s`, decoded, with its SHA-256.
@@ -320,24 +363,44 @@ impl Fetcher {
                 hi = mid;
             }
         }
-        if lo == 0 {
-            return Ok(None);
+        // Walk down from the search's pick to the newest checkpoint that is intact.
+        for i in (0..lo).rev() {
+            let n = numbers[i];
+            let expected = match chosen_last {
+                Some((m, last)) if m == n => last,
+                _ => self.segment(SegNo(n)).await?.0.header.last_seq,
+            };
+            let key = keys::ckpt(&self.ns, SegNo(n));
+            let skip = |detail: &str| {
+                tracing::warn!(
+                    segment = n,
+                    reason = %format!("{}: {detail}", key.as_str()),
+                    "skipped a bad checkpoint"
+                )
+            };
+            let Some(bytes) = self.get(key.clone(), None).await? else {
+                skip("listed but missing");
+                continue;
+            };
+            let ck = match decode_checkpoint(&bytes) {
+                Ok(ck) => ck,
+                Err(e) => {
+                    skip(&e.reason);
+                    continue;
+                }
+            };
+            if ck.namespace != self.ns || ck.segment != SegNo(n) {
+                skip("names another namespace or segment");
+                continue;
+            }
+            if ck.last_seq != expected {
+                return Err(ReadError::Corrupt(format!(
+                    "checkpoint {n} does not match log segment {n}"
+                )));
+            }
+            return Ok(Some(ck));
         }
-        let n = numbers[lo - 1];
-        let expected = match chosen_last {
-            Some((m, last)) if m == n => last,
-            _ => self.segment(SegNo(n)).await?.0.header.last_seq,
-        };
-        let bytes = self
-            .get_present(keys::ckpt(&self.ns, SegNo(n)), None)
-            .await?;
-        let ck = decode_checkpoint(&bytes)?;
-        if ck.namespace != self.ns || ck.segment != SegNo(n) || ck.last_seq != expected {
-            return Err(ReadError::Corrupt(format!(
-                "checkpoint {n} does not match log segment {n}"
-            )));
-        }
-        Ok(Some(ck))
+        Ok(None)
     }
 
     /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
@@ -442,7 +505,13 @@ impl Engine {
         let clock = Arc::new(SystemClock::new());
         let instance = InstanceId(rand::random());
         let (owner, initial) = Owner::new(self.config.clone(), ns.clone(), instance, clock.now());
-        let driver = Driver::spawn(owner, initial, self.storage.clone(), clock);
+        let driver = Driver::spawn_with_phases(
+            owner,
+            initial,
+            self.storage.clone(),
+            clock,
+            Owner::phase_name,
+        );
         let mut delay = OPEN_POLL_START;
         loop {
             match driver.query(|o| o.phase_name()).await {
@@ -609,6 +678,11 @@ impl NamespaceHandle {
         self.inner.driver.closed()
     }
 
+    /// Per-phase timings of this handle's recovery; `Some` once `Engine::open` has returned.
+    pub fn recovery_timings(&self) -> Option<RecoveryTimings> {
+        self.inner.driver.recovery_timings()
+    }
+
     /// Validates and submits `op` under its op id (`OpBuilder::id`).
     pub async fn submit(&self, op: OpBuilder) -> Result<Outcome, SubmitError> {
         let op = op.build().map_err(SubmitError::Invalid)?;
@@ -629,11 +703,11 @@ impl NamespaceHandle {
             .map_err(query_closed)
     }
 
-    /// The live entry at `path` with its content; `None` if never written or deleted.
-    pub async fn read(&self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    /// The live value at `path`; `None` if never written or deleted.
+    pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
         let entry = self.entry(path).await?;
-        self.inner.fetch.entry_content(entry).await
+        self.inner.fetch.value(entry).await
     }
 
     /// The index entry at `path`, tombstones included.
@@ -718,11 +792,11 @@ impl Txn<'_> {
     /// Reads like `NamespaceHandle::read`, and once the read succeeds records the version seen:
     /// 0 when never written, the delete's seq when deleted. A path read twice keeps its first
     /// version.
-    pub async fn read(&mut self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    pub async fn read(&mut self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
         let entry = self.ns.entry(path.clone()).await?;
         let version = entry.as_ref().map_or(Seq(0), |e| e.version);
-        let got = self.ns.inner.fetch.entry_content(entry).await?;
+        let got = self.ns.inner.fetch.value(entry).await?;
         if CAPTURE_READS {
             self.op.reads.entry(path).or_insert(version);
         }
@@ -780,18 +854,16 @@ impl Snapshot {
         self.seq
     }
 
-    /// The index entry at `path` as of `seq`, tombstones included; `None` if never written
-    /// (or `path` is not a valid path).
-    pub fn get(&self, path: &str) -> Option<Entry> {
-        self.index.get(&Path::new(path).ok()?).cloned()
+    /// What the snapshot knows about `path` as of `seq`, tombstones included (`deleted: true`);
+    /// `None` if never written (or `path` is not a valid path).
+    pub fn get(&self, path: &str) -> Option<ValueInfo> {
+        self.index.get(&Path::new(path).ok()?).map(value_info)
     }
 
-    /// The live entry at `path` as of `seq`, with its content.
-    pub async fn read(&self, path: &str) -> Result<Option<(Entry, Bytes)>, ReadError> {
+    /// The live value at `path` as of `seq`.
+    pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        self.fetch
-            .entry_content(self.index.get(&path).cloned())
-            .await
+        self.fetch.value(self.index.get(&path).cloned()).await
     }
 }
 

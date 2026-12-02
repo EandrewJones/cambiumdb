@@ -2,8 +2,8 @@
 use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha8Rng;
 
-/// Probabilities per storage request. `put_*` apply to puts only; `transient` and `stall`
-/// apply to all.
+/// Probabilities per storage request. `put_*` apply to puts only, `corrupt_checkpoint` to
+/// checkpoint puts only; `transient` and `stall` apply to all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaultRates {
     /// The object is stored, but the response is `Err(Ambiguous)`.
@@ -16,6 +16,9 @@ pub struct FaultRates {
     /// uniformly from `STALL_MIN_US..=STALL_MAX_US`, so it may end before the owner's default
     /// 30 s op deadline, race it, or land far past it.
     pub stall: f64,
+    /// A checkpoint put that creates its object stores it with one byte flipped, and the
+    /// response is `Ok(Created)`. Every later Get of that key sees the damaged bytes.
+    pub corrupt_checkpoint: f64,
 }
 
 /// Bounds of the extra latency of a stalled request.
@@ -29,6 +32,7 @@ impl FaultRates {
             put_ambiguous_not_landed: 0.0,
             transient: 0.0,
             stall: 0.0,
+            corrupt_checkpoint: 0.0,
         }
     }
 }
@@ -40,6 +44,10 @@ pub enum Fault {
     PutAmbiguousNotLanded,
     Transient,
     Stall,
+    /// Flip the byte at `pick % len` of the stored object.
+    CorruptCheckpoint {
+        pick: u64,
+    },
 }
 
 /// Uniform in [0, 1).
@@ -48,9 +56,17 @@ pub fn unit(rng: &mut ChaCha8Rng) -> f64 {
 }
 
 /// Always consumes exactly one draw, so the random stream does not depend on the request kind.
-pub fn roll(rates: &FaultRates, rng: &mut ChaCha8Rng, is_put: bool) -> Fault {
+/// A `CorruptCheckpoint` comes back with `pick: 0`; the caller draws the real pick.
+pub fn roll(rates: &FaultRates, rng: &mut ChaCha8Rng, is_put: bool, is_ckpt_put: bool) -> Fault {
     let u = unit(rng);
     let mut edge = 0.0;
+    if is_ckpt_put {
+        // Tested first, so with the rate at 0.0 every other fault keeps its old bounds.
+        edge += rates.corrupt_checkpoint;
+        if u < edge {
+            return Fault::CorruptCheckpoint { pick: 0 };
+        }
+    }
     if is_put {
         edge += rates.put_lands_but_ambiguous;
         if u < edge {
