@@ -60,6 +60,7 @@ async fn start_seaweed() -> Seaweed {
         allow_http: true,
         access_key: Some("test".into()),
         secret_key: Some("test".into()),
+        session_token: None,
         express: false,
         request_timeout: Duration::from_secs(10),
     })

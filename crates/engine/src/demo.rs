@@ -13,7 +13,10 @@
 //! - `CAMBIUMDB_S3_REGION`, falling back to `AWS_REGION`, then `us-east-1`.
 //! - `CAMBIUMDB_S3_ACCESS_KEY` / `CAMBIUMDB_S3_SECRET_KEY`, falling back to `AWS_ACCESS_KEY_ID` /
 //!   `AWS_SECRET_ACCESS_KEY`; unset means the default AWS credential chain.
+//! - `AWS_SESSION_TOKEN`: session token for temporary credentials.
 //! - `CAMBIUMDB_S3_ALLOW_HTTP`: `1` allows plain http (implied by an `http://` endpoint).
+//!
+//! A bucket named `*--x-s3` is an S3 Express One Zone directory bucket and uses session auth.
 //!
 //! Each run uses a fresh namespace, so a backend can be reused between runs.
 use crate::api::{Engine, OpBuilder};
@@ -29,7 +32,7 @@ use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
-const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  bench:      --rate <ops/s> --secs <n> --window-ms <w>\n  cold-start: --paths <n> [--ckpt-every <segments>]";
+const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w>\n  cold-start: --paths <n> [--ckpt-every <segments>]";
 
 pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
@@ -89,25 +92,7 @@ fn backend(spec: &str) -> Res<Arc<dyn Storage>> {
         return Ok(Arc::new(s));
     }
     if let Some(bucket) = spec.strip_prefix("s3:") {
-        let env = |k: &str| std::env::var(k).ok();
-        let endpoint = env("CAMBIUMDB_S3_ENDPOINT");
-        let allow_http = env("CAMBIUMDB_S3_ALLOW_HTTP").as_deref() == Some("1")
-            || endpoint
-                .as_deref()
-                .is_some_and(|e| e.starts_with("http://"));
-        let s = S3Storage::new(S3Config {
-            bucket: bucket.into(),
-            region: env("CAMBIUMDB_S3_REGION")
-                .or_else(|| env("AWS_REGION"))
-                .unwrap_or_else(|| "us-east-1".into()),
-            endpoint,
-            allow_http,
-            access_key: env("CAMBIUMDB_S3_ACCESS_KEY").or_else(|| env("AWS_ACCESS_KEY_ID")),
-            secret_key: env("CAMBIUMDB_S3_SECRET_KEY").or_else(|| env("AWS_SECRET_ACCESS_KEY")),
-            express: false,
-            request_timeout: Duration::from_secs(10),
-        })
-        .map_err(|e| format!("s3: {e:?}"))?;
+        let s = S3Storage::new(S3Config::from_env(bucket)).map_err(|e| format!("s3: {e:?}"))?;
         return Ok(Arc::new(s));
     }
     Err(format!(
