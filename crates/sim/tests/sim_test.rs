@@ -244,3 +244,15 @@ fn checkpoint_damage_runs_pass_and_corrupt_checkpoints() {
     assert!(corrupted > 0, "corrupted checkpoints {corrupted}");
     assert!(skipped > 0, "skipped checkpoints {skipped}");
 }
+
+#[test]
+fn checkpoint_damage_reaches_full_replay() {
+    // Some run's final owner finds every checkpoint bad and replays from `log/1`.
+    let damage = FaultProfile::CheckpointDamage;
+    let full_replay = (0..300).find(|&seed| {
+        let cfg = real::sim_config(seed, profile(), false, damage);
+        let (skipped, existed) = real::simulate(cfg, damage.owner_config()).final_skips();
+        existed >= 1 && skipped == existed
+    });
+    assert!(full_replay.is_some(), "no all-bad final recovery in 0..300");
+}

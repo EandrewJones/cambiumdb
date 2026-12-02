@@ -16,6 +16,8 @@ pub enum Mutation {
     SegmentBeforeBlobs,
     /// While serving, absorbs a higher epoch found at a batch slot instead of closing Fenced.
     HigherEpochAbsorbable,
+    /// Closes Corrupt on a bad checkpoint instead of falling back.
+    CloseOnBadCheckpoint,
 }
 
 thread_local! {

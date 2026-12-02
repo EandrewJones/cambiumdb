@@ -83,6 +83,14 @@ impl Owner {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     match self.load_checkpoint(s, got) {
                         Ok(index) => self.start_probe(index),
+                        #[cfg(feature = "mutation-testing")]
+                        Err(CkptError::Bad(reason))
+                            if crate::mutation::on(
+                                crate::mutation::Mutation::CloseOnBadCheckpoint,
+                            ) =>
+                        {
+                            self.close(corrupt(reason))
+                        }
                         Err(CkptError::Bad(reason)) => {
                             self.outbox
                                 .push_back(Output::Notice(Notice::CheckpointSkipped {

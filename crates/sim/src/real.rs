@@ -1,11 +1,13 @@
 //! The simulator driving the real owner: fresh instance ids from the sim RNG, client retries,
 //! crashes and zombies, then a final recovery on the finished log and the invariant check.
 use crate::faults::FaultRates;
-use crate::invariants::{check_invariants, FinalOwner, InvariantViolation, LogChecker, RunContext};
+use crate::invariants::{
+    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, LogChecker, RunContext,
+};
 use crate::scheduler::{Sim, SimConfig, SimReport};
 use crate::storage_model::LatencyProfile;
-use cambiumdb_core::owner::Owner;
-use cambiumdb_core::types::{ClientTag, InstanceId, Namespace, Op, OwnerConfig};
+use cambiumdb_core::owner::{Notice, Owner};
+use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
 use rand_chacha::rand_core::RngCore;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,11 +39,11 @@ pub fn standard_faults() -> FaultRates {
     }
 }
 
-/// [`standard_faults`] plus 30% of checkpoint puts stored with one byte flipped, so recovery
+/// [`standard_faults`] plus 40% of checkpoint puts stored with one byte flipped, so recovery
 /// must fall back past bad checkpoints.
 pub fn checkpoint_damage_faults() -> FaultRates {
     FaultRates {
-        corrupt_checkpoint: 0.3,
+        corrupt_checkpoint: 0.4,
         ..standard_faults()
     }
 }
@@ -115,6 +117,8 @@ pub struct RealRun {
     pub instances: Vec<InstanceId>,
     /// The slot of the owner started on the finished log.
     pub final_owner: usize,
+    /// When that owner started, with the run quiescent.
+    pub final_start: Instant,
 }
 
 impl RealRun {
@@ -142,6 +146,9 @@ impl RealRun {
             hit_step_cap: self.report.hit_step_cap,
             slot_outcome: &slot_outcome,
             per_step: self.report.violation.as_ref(),
+            notices: &self.report.notices,
+            final_slot: self.final_owner,
+            final_start: self.final_start,
         };
         check_invariants(
             sim.storage(),
@@ -150,6 +157,27 @@ impl RealRun {
             sim.trace(),
             &ctx,
         )
+    }
+
+    /// How many checkpoints the final owner skipped, and how many existed when it started.
+    /// Equal and nonzero means every checkpoint was bad and it replayed from `log/1`.
+    pub fn final_skips(&self) -> (usize, usize) {
+        let skipped = self
+            .report
+            .notices
+            .iter()
+            .filter(|(slot, n)| {
+                *slot == self.final_owner && matches!(n, Notice::CheckpointSkipped { .. })
+            })
+            .count();
+        let existed = checkpoints_at_start(
+            self.sim.storage(),
+            self.sim.trace(),
+            &namespace(),
+            self.final_start,
+        )
+        .len();
+        (skipped, existed)
     }
 
     /// The op submitted under `tag`.
@@ -178,8 +206,8 @@ pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
     sim.run();
     sim.set_crash_rate(0.0);
     sim.set_pause_rate(0.0);
-    let now = sim.now();
-    let final_owner = sim.start_owner(now);
+    let final_start = sim.now();
+    let final_owner = sim.start_owner(final_start);
     let report = sim.run();
     let instances = instances.borrow().clone();
     RealRun {
@@ -187,6 +215,7 @@ pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
         report,
         instances,
         final_owner,
+        final_start,
     }
 }
 

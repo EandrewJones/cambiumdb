@@ -11,8 +11,9 @@
 //! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
 //!   under the most specific invariant: the per-step result, 10 (the storage trace), owner
 //!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
-//!   resolves) and 5 (every owner's index and every checkpoint equal the model at their
-//!   segment).
+//!   resolves) and 5 (every owner's checkpoint skip is of a damaged checkpoint, the final
+//!   owner skips exactly the damaged ones newest first, and every owner's index and every
+//!   checkpoint equal the model at their segment).
 use crate::scheduler::Monitor;
 use crate::storage_model::StorageModel;
 use bytes::Bytes;
@@ -20,8 +21,8 @@ use cambiumdb_core::conformance::{self, TraceEvent};
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::CloseReason;
-use cambiumdb_core::storage::Key;
+use cambiumdb_core::owner::{CloseReason, Notice};
+use cambiumdb_core::storage::{Key, StorageRequest};
 use cambiumdb_core::types::{
     Checkpoint, ClientTag, Content, Entry, Epoch, FailedRequirement, InstanceId, Instant, Location,
     LogStatus, LoggedUpdate, Metadata, Namespace, Op, OpId, Outcome, Path, Requirement, SegNo,
@@ -64,6 +65,13 @@ pub struct RunContext<'a> {
     pub hit_step_cap: bool,
     /// What the per-step monitor found, if anything.
     pub per_step: Option<&'a InvariantViolation>,
+    /// Every notice, with the owner slot that emitted it, in order.
+    pub notices: &'a [(usize, Notice)],
+    /// The slot of the owner started on the finished log.
+    pub final_slot: usize,
+    /// When that owner started. The run was quiescent then, so every trace event starting at
+    /// or after it is the final owner's.
+    pub final_start: Instant,
 }
 
 pub struct FinalOwner<'a> {
@@ -733,10 +741,77 @@ pub fn check_invariants(
         return Err(v);
     }
     check_resolution(acks, ctx, &checker)?;
+    check_skip_notices(storage, trace, ctx)?;
     match recovery {
         Some(v) => Err(v),
         None => Ok(()),
     }
+}
+
+/// The `ckpt/` segments stored when the final owner started, newest first: every stored
+/// checkpoint except those put at or after `final_start`, which are the final owner's own.
+pub fn checkpoints_at_start(
+    storage: &StorageModel,
+    trace: &[TraceEvent],
+    ns: &Namespace,
+    final_start: Instant,
+) -> Vec<SegNo> {
+    let prefix = keys::ckpt_prefix(ns);
+    let later: BTreeSet<&Key> = trace
+        .iter()
+        .filter(|e| e.start >= final_start)
+        .filter_map(|e| match &e.req {
+            StorageRequest::PutIfAbsent { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let mut found: Vec<SegNo> = storage
+        .objects()
+        .keys()
+        .filter(|k| k.as_str().starts_with(prefix.as_str()) && !later.contains(k))
+        .filter_map(keys::parse_number)
+        .map(SegNo)
+        .collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    found
+}
+
+/// 5: an owner skips only checkpoints the fault model damaged, and the final owner skips
+/// exactly the damaged ones it finds newest first, stopping at the first good one.
+fn check_skip_notices(
+    storage: &StorageModel,
+    trace: &[TraceEvent],
+    ctx: &RunContext,
+) -> Result<(), InvariantViolation> {
+    let damaged = |s: SegNo| storage.corrupted().contains(&keys::ckpt(ctx.ns, s));
+    let mut final_skips = Vec::new();
+    for (slot, notice) in ctx.notices {
+        let Notice::CheckpointSkipped { segment, reason } = notice;
+        if !damaged(*segment) {
+            return fail(
+                5,
+                format!("owner slot {slot} skipped a healthy checkpoint: {reason}"),
+            );
+        }
+        if *slot == ctx.final_slot {
+            final_skips.push(*segment);
+        }
+    }
+    let expected: Vec<SegNo> = checkpoints_at_start(storage, trace, ctx.ns, ctx.final_start)
+        .into_iter()
+        .take_while(|s| damaged(*s))
+        .collect();
+    if final_skips != expected {
+        return fail(
+            5,
+            format!(
+                "the final owner skipped checkpoints {:?}, expected {:?}",
+                final_skips.iter().map(|s| s.0).collect::<Vec<_>>(),
+                expected.iter().map(|s| s.0).collect::<Vec<_>>()
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// Everything invariant 5 compares with the model, keyed by the segment it claims to be at:
@@ -942,4 +1017,42 @@ fn blob_prefix(ns: &Namespace) -> String {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::real::{namespace, standard_faults};
+    use crate::storage_model::LatencyProfile;
+
+    #[test]
+    fn a_skip_of_a_healthy_checkpoint_is_invariant_5() {
+        let ns = namespace();
+        let storage = StorageModel::new(LatencyProfile::s3_standard(), standard_faults());
+        let notices = [(
+            0,
+            Notice::CheckpointSkipped {
+                segment: SegNo(4),
+                reason: format!("{}: bad", keys::ckpt(&ns, SegNo(4)).as_str()),
+            },
+        )];
+        let slot_outcome = |_: usize, _: &OpId| None;
+        let ctx = RunContext {
+            ns: &ns,
+            submissions: &BTreeMap::new(),
+            ack_owners: &[],
+            instances: &[],
+            lost: &[],
+            owner_indexes: Vec::new(),
+            slot_outcome: &slot_outcome,
+            final_owner: None,
+            hit_step_cap: false,
+            per_step: None,
+            notices: &notices,
+            final_slot: 0,
+            final_start: Instant(0),
+        };
+        let v = check_skip_notices(&storage, &[], &ctx).expect_err("the skip is caught");
+        assert_eq!(v.id, 5, "{}", v.detail);
+    }
 }
