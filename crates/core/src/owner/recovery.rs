@@ -1,7 +1,7 @@
 //! Recovery, S1-S4 (spec section 5.5): claim an epoch, load the latest checkpoint, probe and
 //! replay the log tail, then write a fence segment.
-use super::state::{FenceState, Phase, ProbeState, Purpose, ServingState};
-use super::{corrupt, mismatched, CloseReason, Owner};
+use super::state::{FenceState, LoadState, Phase, ProbeState, Purpose, ServingState};
+use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner};
 use crate::encoding::{decode_checkpoint, decode_segment, encode_segment, segment_hash};
 use crate::index::Index;
 use crate::keys;
@@ -19,6 +19,14 @@ fn epoch_record(instance: InstanceId) -> Bytes {
     b.push(EPOCH_VERSION);
     b.extend_from_slice(&instance.0);
     Bytes::from(b)
+}
+
+/// Why a listed checkpoint was not loaded.
+enum CkptError {
+    /// Damaged or misplaced: skip it and try an older one.
+    Bad(String),
+    /// Loading must stop: the owner closes with this reason.
+    Close(CloseReason),
 }
 
 impl Owner {
@@ -58,26 +66,32 @@ impl Owner {
             }
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
-                    match keys.iter().filter_map(keys::parse_number).max() {
-                        None => self.start_probe(Index::empty()),
-                        Some(n) => {
-                            let s = SegNo(n);
-                            self.send(
-                                Purpose::GetCheckpoint(s),
-                                StorageRequest::Get {
-                                    key: keys::ckpt(&self.ns, s),
-                                    range: None,
-                                },
-                            );
-                        }
+                    let mut found: Vec<SegNo> = keys
+                        .iter()
+                        .filter_map(keys::parse_number)
+                        .map(SegNo)
+                        .collect();
+                    found.sort_unstable();
+                    found.dedup();
+                    if let Phase::LoadCheckpoint(l) = &mut self.phase {
+                        l.remaining = found;
                     }
+                    self.try_next_checkpoint();
                 }
             }
             (Purpose::GetCheckpoint(s), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     match self.load_checkpoint(s, got) {
                         Ok(index) => self.start_probe(index),
-                        Err(reason) => self.close(reason),
+                        Err(CkptError::Bad(reason)) => {
+                            self.outbox
+                                .push_back(Output::Notice(Notice::CheckpointSkipped {
+                                    segment: s,
+                                    reason,
+                                }));
+                            self.try_next_checkpoint();
+                        }
+                        Err(CkptError::Close(reason)) => self.close(reason),
                     }
                 }
             }
@@ -145,7 +159,7 @@ impl Owner {
 
     fn claimed(&mut self, e: Epoch) {
         self.epoch = e;
-        self.enter(Phase::LoadCheckpoint);
+        self.enter(Phase::LoadCheckpoint(LoadState::default()));
         self.send(
             Purpose::ListCheckpoints,
             StorageRequest::List {
@@ -156,19 +170,39 @@ impl Owner {
 
     // ---- S2: load the latest checkpoint ---------------------------------------------------
 
-    fn load_checkpoint(&self, s: SegNo, got: Option<Bytes>) -> Result<Index, CloseReason> {
-        // Objects are never deleted, so a listed checkpoint that is gone breaks the contract.
-        let bytes = got.ok_or_else(|| corrupt(format!("listed checkpoint {} missing", s.0)))?;
-        let ck = decode_checkpoint(&bytes).map_err(|e| corrupt(e.reason))?;
+    /// Gets the newest checkpoint not yet tried; with none left, replays from `log/1`.
+    fn try_next_checkpoint(&mut self) {
+        let Phase::LoadCheckpoint(l) = &mut self.phase else {
+            return;
+        };
+        match l.remaining.pop() {
+            None => self.start_probe(Index::empty()),
+            Some(s) => self.send(
+                Purpose::GetCheckpoint(s),
+                StorageRequest::Get {
+                    key: keys::ckpt(&self.ns, s),
+                    range: None,
+                },
+            ),
+        }
+    }
+
+    /// A checkpoint that is missing, does not decode, or does not match its key is `Bad`:
+    /// recovery skips it. One that decodes and matches but whose epoch cannot be in history
+    /// closes the owner, since that is a newer owner or a bug, not damage.
+    fn load_checkpoint(&self, s: SegNo, got: Option<Bytes>) -> Result<Index, CkptError> {
+        let key = keys::ckpt(&self.ns, s);
+        let bad = |detail: String| CkptError::Bad(format!("{}: {detail}", key.as_str()));
+        let bytes = got.ok_or_else(|| bad("listed but missing".into()))?;
+        let ck = decode_checkpoint(&bytes).map_err(|e| bad(e.reason))?;
         if ck.namespace != self.ns || ck.segment != s {
-            return Err(corrupt(format!(
-                "checkpoint {} names namespace {:?} segment {}",
-                s.0,
+            return Err(bad(format!(
+                "names namespace {:?} segment {}",
                 ck.namespace.as_str(),
                 ck.segment.0
             )));
         }
-        self.check_epoch(ck.epoch)?;
+        self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
         Ok(Index::from_checkpoint(&ck))
     }
 

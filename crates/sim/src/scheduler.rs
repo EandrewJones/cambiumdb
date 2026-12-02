@@ -4,7 +4,7 @@ use crate::invariants::InvariantViolation;
 use crate::storage_model::{LatencyProfile, StorageModel};
 use crate::workload;
 use cambiumdb_core::conformance::TraceEvent;
-use cambiumdb_core::owner::{CloseReason, Input, Output, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::{Key, StorageRequest};
 use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId};
 use rand_chacha::rand_core::{RngCore, SeedableRng};
@@ -44,6 +44,8 @@ pub struct SimReport {
     pub steps: u64,
     pub acks: Vec<(ClientTag, Outcome, Instant)>,
     pub closed: Vec<CloseReason>,
+    /// Every notice, with the owner slot that emitted it, in emission order.
+    pub notices: Vec<(usize, Notice)>,
     pub trace_len: usize,
     pub hit_step_cap: bool,
     pub crashes: u32,
@@ -159,6 +161,7 @@ pub struct Sim<M: StateMachine> {
     /// The slot that emitted each entry of `acks`.
     ack_owners: Vec<usize>,
     closed: Vec<CloseReason>,
+    notices: Vec<(usize, Notice)>,
     steps: u64,
     /// Every submission ever made, by tag.
     submissions: BTreeMap<ClientTag, Op>,
@@ -214,6 +217,7 @@ impl<M: StateMachine> Sim<M> {
             acks: Vec::new(),
             ack_owners: Vec::new(),
             closed: Vec::new(),
+            notices: Vec::new(),
             steps: 0,
             submissions: BTreeMap::new(),
             resubmits_of: BTreeMap::new(),
@@ -386,6 +390,7 @@ impl<M: StateMachine> Sim<M> {
             steps: self.steps,
             acks: self.acks.clone(),
             closed: self.closed.clone(),
+            notices: self.notices.clone(),
             trace_len: self.storage.trace().len(),
             hit_step_cap: self.violation.is_none() && !self.queue.is_empty(),
             crashes: self.crashes,
@@ -635,6 +640,7 @@ impl<M: StateMachine> Sim<M> {
                     self.closed.push(reason);
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
+                Output::Notice(n) => self.notices.push((owner, n)),
             }
         }
     }

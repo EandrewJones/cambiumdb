@@ -5,9 +5,10 @@ use bytes::Bytes;
 use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, segment_hash};
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Output, Owner};
+use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner};
 use cambiumdb_core::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
+use std::collections::BTreeMap as Map;
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 
@@ -302,23 +303,6 @@ fn corrupt_segment_closes_corrupt() {
     assert_eq!(owner.phase_name(), "closed");
 }
 
-#[test]
-fn corrupt_checkpoint_closes_corrupt() {
-    let mut s = ScriptedStorage::new();
-    s.insert_epochs(&ns(), &[1]);
-    s.insert(
-        keys::ckpt(&ns(), SegNo(4)),
-        Bytes::from_static(b"CDBC garbage"),
-    );
-    let owner = s.start(cfg(), &ns(), US);
-    assert!(
-        matches!(s.closed, Some(CloseReason::Corrupt(_))),
-        "{:?}",
-        s.closed
-    );
-    assert_eq!(owner.phase_name(), "closed");
-}
-
 /// The zombie (epoch 1) lands slot 2 just before our fence put.
 fn zombie_lands(s: &mut ScriptedStorage, log: &[Built], zombie: Built) {
     let k = keys::log(&ns(), SegNo(log.len() as u64 + 1));
@@ -577,6 +561,7 @@ fn checkpoint_from_higher_epoch_closes_fenced() {
     let owner = s.start(cfg(), &ns(), US);
     assert_eq!(s.closed, Some(CloseReason::Fenced));
     assert_eq!(owner.phase_name(), "closed");
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
 }
 
 /// Gaps between successive `WakeAt`s, starting from time 0. Every storage answer is instant in
@@ -631,23 +616,6 @@ fn epoch_claim_always_ambiguous_backs_off() {
         7
     );
     assert_eq!(fence_at(&s, 1).header.epoch, Epoch(1));
-}
-
-#[test]
-fn listed_checkpoint_missing_is_corrupt() {
-    let mut s = ScriptedStorage::new();
-    s.insert_epochs(&ns(), &[1]);
-    s.on(
-        |r| is_list_of(r, &keys::ckpt_prefix(&ns())),
-        Action::Respond(StorageResponse::List(Ok(vec![keys::ckpt(&ns(), SegNo(5))]))),
-    );
-    let owner = s.start(cfg(), &ns(), US);
-    assert!(
-        matches!(s.closed, Some(CloseReason::Corrupt(_))),
-        "{:?}",
-        s.closed
-    );
-    assert_eq!(owner.phase_name(), "closed");
 }
 
 #[test]
@@ -732,4 +700,251 @@ fn growing_segments_under_reverse_order_drop_and_refetch_within_budget() {
         refetched > 0,
         "the backstop dropped and refetched some slot"
     );
+}
+
+// ---- checkpoint fallback (issue #1) -----------------------------------------------------------
+
+/// The 5-segment log of `recovers_index_from_checkpoint_plus_tail`, with its checkpoints after
+/// segments 1 and 3. Nothing is stored yet except `epoch/1`.
+struct CkptFixture {
+    log: Vec<Built>,
+    ck1: Checkpoint,
+    ck3: Checkpoint,
+    s: ScriptedStorage,
+}
+
+fn ckpt_fixture() -> CkptFixture {
+    let log = build_log(
+        &ns(),
+        &[
+            SegSpec::puts(1, vec![(1, "a", b"a1"), (2, "b", b"b1")]),
+            SegSpec::puts(1, vec![(3, "a", b"a2")]),
+            SegSpec::puts(1, vec![(4, "c", b"c1")]),
+            SegSpec::puts(1, vec![(5, "b", b"b2"), (6, "d", b"d1")]),
+            SegSpec::puts(1, vec![(7, "a", b"a3")]),
+        ],
+    );
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.insert_log(&ns(), &log);
+    let ck1 = replay_all(&log[..1]).to_checkpoint(&ns());
+    let ck3 = replay_all(&log[..3]).to_checkpoint(&ns());
+    CkptFixture { log, ck1, ck3, s }
+}
+
+fn ckpt_key(n: u64) -> cambiumdb_core::storage::Key {
+    keys::ckpt(&ns(), SegNo(n))
+}
+
+fn flipped_last_byte(b: Bytes) -> Bytes {
+    let mut v = b.to_vec();
+    *v.last_mut().expect("non-empty") ^= 0xFF;
+    Bytes::from(v)
+}
+
+fn skipped_segments(s: &ScriptedStorage) -> Vec<SegNo> {
+    s.notices
+        .iter()
+        .map(|n| match n {
+            Notice::CheckpointSkipped { segment, .. } => *segment,
+        })
+        .collect()
+}
+
+fn assert_recovered(owner: &Owner, s: &ScriptedStorage, log: &[Built]) {
+    assert_serving(owner, s);
+    let paths = BTreeSet::from(["a", "b", "c", "d"]);
+    assert_same_entries(owner.index(), &replay_all(log), &paths);
+}
+
+fn log_gets(s: &ScriptedStorage, slot: u64) -> usize {
+    s.count_issued(|r| is_get_of(r, &keys::log(&ns(), SegNo(slot))))
+}
+
+#[test]
+fn corrupt_newest_checkpoint_falls_back_to_older() {
+    let CkptFixture {
+        log,
+        ck1,
+        ck3,
+        mut s,
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+
+    assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    let Notice::CheckpointSkipped { reason, .. } = &s.notices[0];
+    assert!(
+        reason.starts_with(&format!("{}: ", ckpt_key(3).as_str())),
+        "reason names the key: {reason}"
+    );
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(1))), 1);
+    assert_eq!(log_gets(&s, 1), 0, "slot 1 is covered by ckpt/1");
+    for slot in 2..=5 {
+        assert_eq!(log_gets(&s, slot), 1, "slot {slot}");
+    }
+}
+
+#[test]
+fn all_checkpoints_bad_replays_from_log_1() {
+    let CkptFixture { log, mut s, .. } = ckpt_fixture();
+    s.insert(ckpt_key(1), Bytes::from_static(b"CDBC garbage"));
+    s.insert(ckpt_key(3), Bytes::from_static(b"CDBC garbage"));
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+
+    assert_eq!(skipped_segments(&s), vec![SegNo(3), SegNo(1)]);
+    assert!(log_gets(&s, 1) >= 1, "replayed from log/1");
+}
+
+#[test]
+fn listed_checkpoint_missing_falls_back() {
+    let CkptFixture {
+        log,
+        ck1,
+        ck3,
+        mut s,
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+    s.on(
+        |r| is_list_of(r, &keys::ckpt_prefix(&ns())),
+        Action::Respond(StorageResponse::List(Ok(vec![
+            ckpt_key(5),
+            ckpt_key(3),
+            ckpt_key(1),
+        ]))),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+
+    assert_eq!(skipped_segments(&s), vec![SegNo(5)]);
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(3))), 1);
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(1))), 0);
+    for slot in 1..=3 {
+        assert_eq!(log_gets(&s, slot), 0, "slot {slot} is covered by ckpt/3");
+    }
+}
+
+#[test]
+fn checkpoint_with_wrong_segment_falls_back() {
+    let CkptFixture {
+        log, ck1, mut s, ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.insert(ckpt_key(3), encode_checkpoint(&ck1));
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+
+    assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    let Notice::CheckpointSkipped { reason, .. } = &s.notices[0];
+    assert!(reason.contains("segment 1"), "{reason}");
+}
+
+#[test]
+fn checkpoint_with_our_epoch_closes_corrupt() {
+    // epoch/1 exists, so we claim 2; the checkpoint claims to be from epoch 2.
+    let CkptFixture { mut ck3, mut s, .. } = ckpt_fixture();
+    ck3.epoch = Epoch(2);
+    s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
+}
+
+#[test]
+fn valid_checkpoint_with_wrong_chain_still_closes_corrupt() {
+    let CkptFixture {
+        ck1,
+        mut ck3,
+        mut s,
+        ..
+    } = ckpt_fixture();
+    ck3.last_hash = [7; 32];
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
+}
+
+fn put_op(n: u32) -> Op {
+    let mut id = [0xC0; 16];
+    id[..4].copy_from_slice(&n.to_le_bytes());
+    Op {
+        op_id: OpId(id),
+        origin: "test".into(),
+        requirements: Map::new(),
+        updates: Map::from([(
+            path("e"),
+            Update::Put {
+                content: Bytes::from_static(b"e1"),
+                metadata: Metadata::new(),
+            },
+        )]),
+        reads: Map::new(),
+    }
+}
+
+/// Recovers with `ckpt/1` good and `ckpt/3` corrupt or intact, commits one op, and returns
+/// whether a put to `ckpt/7` was issued.
+fn checkpoints_after_one_commit(ckpt3_corrupt: bool) -> bool {
+    let CkptFixture {
+        ck1, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    let ck3 = encode_checkpoint(&ck3);
+    s.insert(
+        ckpt_key(3),
+        if ckpt3_corrupt {
+            flipped_last_byte(ck3)
+        } else {
+            ck3
+        },
+    );
+    let config = OwnerConfig {
+        op_deadline_us: u64::MAX,
+        checkpoint_every_segments: 5,
+        ..OwnerConfig::default()
+    };
+    let mut owner = s.start(config, &ns(), US);
+    assert_serving(&owner, &s);
+    assert_eq!(owner.index().last_segment(), SegNo(6), "fence at slot 6");
+    s.submit(&mut owner, put_op(1), ClientTag(1));
+    s.run(&mut owner);
+    assert!(
+        matches!(
+            s.acks.as_slice(),
+            [(ClientTag(1), Outcome::Committed { .. })]
+        ),
+        "{:?}",
+        s.acks
+    );
+    assert_eq!(owner.index().last_segment(), SegNo(7), "commit at slot 7");
+    let any_ckpt_put = s.count_issued(
+        |r| matches!(r, StorageRequest::PutIfAbsent { key, .. } if key.as_str().contains("/ckpt/")),
+    );
+    let ckpt7_put = s.count_issued(|r| is_put_to(r, &ckpt_key(7)));
+    assert_eq!(any_ckpt_put, ckpt7_put, "only ckpt/7 is ever put");
+    ckpt7_put > 0
+}
+
+#[test]
+fn fallback_lengthens_tail_so_next_checkpoint_triggers_sooner() {
+    // Since ckpt/1 the tail is slots 2-7: 6 segments, at least 5.
+    assert!(checkpoints_after_one_commit(true));
+    // Control: since ckpt/3 the tail is slots 4-7: 4 segments, below 5.
+    assert!(!checkpoints_after_one_commit(false));
 }

@@ -1,7 +1,7 @@
 //! Mechanical tokio driver: pumps a `StateMachine`, executes its storage
 //! requests, delivers its wake-ups and resolves client calls. It makes no
 //! decisions: no retries, no backoff, no interpretation of responses.
-use cambiumdb_core::owner::{CloseReason, Input, Output, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::StorageResponse;
 use cambiumdb_core::types::{ClientTag, Instant, Op, Outcome, ReqId};
 use cambiumdb_storage::Storage;
@@ -269,6 +269,9 @@ impl<M: StateMachine + Send + 'static> Task<M> {
             }
             Output::WakeAt(t) => self.wake = Some(t),
             Output::Closed { reason } => return Some(ClosedBy::Owner(reason)),
+            Output::Notice(Notice::CheckpointSkipped { segment, reason }) => {
+                tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
+            }
         }
         None
     }

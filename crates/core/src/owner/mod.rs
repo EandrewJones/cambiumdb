@@ -45,10 +45,28 @@ pub enum CloseReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    Storage { req: ReqId, request: StorageRequest },
-    Ack { tag: ClientTag, outcome: Outcome },
-    Closed { reason: CloseReason },
+    Storage {
+        req: ReqId,
+        request: StorageRequest,
+    },
+    Ack {
+        tag: ClientTag,
+        outcome: Outcome,
+    },
+    Closed {
+        reason: CloseReason,
+    },
     WakeAt(Instant),
+    /// Something the driver should log; it changes nothing the owner does next.
+    Notice(Notice),
+}
+
+/// A condition worth an operator's attention that the owner handled on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// Recovery skipped `ckpt/<segment>` and will try an older one or replay from `log/1`.
+    /// `reason` starts with the checkpoint's full key.
+    CheckpointSkipped { segment: SegNo, reason: String },
 }
 
 pub trait StateMachine {
