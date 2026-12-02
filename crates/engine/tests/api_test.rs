@@ -4,7 +4,9 @@ use cambiumdb_core::keys;
 use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use cambiumdb_engine::api::{Engine, OpBuilder, OpenError, ReadError, SubmitError};
+use cambiumdb_engine::api::{
+    Engine, NamespaceHandle, OpBuilder, OpenError, ReadError, SubmitError,
+};
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
 use std::collections::{BTreeMap, BTreeSet};
@@ -520,8 +522,15 @@ async fn same_engine_double_open_shares_handle() {
     );
 }
 
-#[tokio::test]
-async fn state_at_fetches_only_the_chosen_checkpoint() {
+/// Eight single-segment commits, each given a checkpoint. Returns the engine, storage, handle,
+/// the commit seqs, and every checkpoint's number with its `last_seq`.
+async fn ckpt_fixture() -> (
+    Engine,
+    Arc<TestStorage>,
+    NamespaceHandle,
+    Vec<Seq>,
+    Vec<(u64, Seq)>,
+) {
     let config = OwnerConfig {
         checkpoint_every_segments: 1,
         ..OwnerConfig::default()
@@ -536,18 +545,24 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let name = Namespace::new("ckpts").unwrap();
-    let mut ckpt_last = vec![];
+    let mut ckpts = vec![];
     for key in list(&storage.inner, keys::ckpt_prefix(&name)).await {
         let n = keys::parse_number(&cambiumdb_core::storage::Key::new(key).unwrap()).unwrap();
         let seg = decode_segment(&get(&storage.inner, keys::log(&name, SegNo(n)).as_str()).await)
             .unwrap();
-        ckpt_last.push(seg.header.last_seq);
+        ckpts.push((n, seg.header.last_seq));
     }
+    (engine, storage, ns, seqs, ckpts)
+}
+
+#[tokio::test]
+async fn state_at_fetches_only_the_chosen_checkpoint() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
     let target = seqs[4];
     assert!(
-        ckpt_last.iter().any(|l| *l <= target)
-            && ckpt_last.iter().filter(|l| **l > target).count() >= 2,
-        "need checkpoints on both sides of the target: {ckpt_last:?}"
+        ckpts.iter().any(|(_, l)| *l <= target)
+            && ckpts.iter().filter(|(_, l)| *l > target).count() >= 2,
+        "need checkpoints on both sides of the target: {ckpts:?}"
     );
 
     storage.clear_gets();
@@ -557,6 +572,53 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
+}
+
+#[tokio::test]
+async fn state_at_falls_back_past_a_corrupt_checkpoint() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let target = seqs[4];
+    let qualifying: Vec<u64> = ckpts
+        .iter()
+        .filter(|(_, l)| *l <= target)
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        qualifying.len() >= 2,
+        "need a checkpoint below the chosen one: {ckpts:?}"
+    );
+    let chosen = *qualifying.iter().max().unwrap();
+    let name = Namespace::new("ckpts").unwrap();
+    storage.corrupt(keys::ckpt(&name, SegNo(chosen)).as_str());
+
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().1,
+        Bytes::from(vec![4u8])
+    );
+    assert_eq!(storage.gets_containing("/ckpt/"), 2);
+}
+
+#[tokio::test]
+async fn state_at_with_every_checkpoint_bad_replays_from_log_1() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let name = Namespace::new("ckpts").unwrap();
+    for (n, _) in &ckpts {
+        storage.corrupt(keys::ckpt(&name, SegNo(*n)).as_str());
+    }
+    let target = seqs[4];
+
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().1,
+        Bytes::from(vec![4u8])
+    );
+    assert!(
+        storage.gets_containing(keys::log(&name, SegNo(1)).as_str()) >= 1,
+        "log/…01 should have been fetched"
+    );
 }
 
 #[tokio::test]

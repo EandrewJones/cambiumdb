@@ -335,24 +335,44 @@ impl Fetcher {
                 hi = mid;
             }
         }
-        if lo == 0 {
-            return Ok(None);
+        // Walk down from the search's pick to the newest checkpoint that is intact.
+        for i in (0..lo).rev() {
+            let n = numbers[i];
+            let expected = match chosen_last {
+                Some((m, last)) if m == n => last,
+                _ => self.segment(SegNo(n)).await?.0.header.last_seq,
+            };
+            let Some(bytes) = self.get(keys::ckpt(&self.ns, SegNo(n)), None).await? else {
+                tracing::warn!(
+                    checkpoint = n,
+                    reason = "missing",
+                    "snapshot skipped a bad checkpoint"
+                );
+                continue;
+            };
+            let ck = match decode_checkpoint(&bytes) {
+                Ok(ck) => ck,
+                Err(e) => {
+                    tracing::warn!(checkpoint = n, reason = %e, "snapshot skipped a bad checkpoint");
+                    continue;
+                }
+            };
+            if ck.namespace != self.ns || ck.segment != SegNo(n) {
+                tracing::warn!(
+                    checkpoint = n,
+                    reason = "names another namespace or segment",
+                    "snapshot skipped a bad checkpoint"
+                );
+                continue;
+            }
+            if ck.last_seq != expected {
+                return Err(ReadError::Corrupt(format!(
+                    "checkpoint {n} does not match log segment {n}"
+                )));
+            }
+            return Ok(Some(ck));
         }
-        let n = numbers[lo - 1];
-        let expected = match chosen_last {
-            Some((m, last)) if m == n => last,
-            _ => self.segment(SegNo(n)).await?.0.header.last_seq,
-        };
-        let bytes = self
-            .get_present(keys::ckpt(&self.ns, SegNo(n)), None)
-            .await?;
-        let ck = decode_checkpoint(&bytes)?;
-        if ck.namespace != self.ns || ck.segment != SegNo(n) || ck.last_seq != expected {
-            return Err(ReadError::Corrupt(format!(
-                "checkpoint {n} does not match log segment {n}"
-            )));
-        }
-        Ok(Some(ck))
+        Ok(None)
     }
 
     /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
