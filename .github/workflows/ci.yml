@@ -39,6 +39,19 @@ jobs:
       - name: Log engine crates (incl. S3 conformance on SeaweedFS)
         run: cargo test --workspace --exclude cambiumdb-server -- --test-threads=4
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Build cambiumdb-core for wasm32
+        run: cargo build -p cambiumdb-core --target wasm32-unknown-unknown
+      - name: Build cambiumdb-sim library for wasm32
+        run: cargo build -p cambiumdb-sim --lib --target wasm32-unknown-unknown
+
   docker:
     runs-on: ubuntu-latest
     steps:
