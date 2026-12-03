@@ -25,6 +25,7 @@ coverage = []
 [dev-dependencies]
 # Self dependency: turns on `test-support` for this crate's own integration tests (`tests/`).
 cambiumdb-core = { path = ".", features = ["test-support"] }
+proptest = "1.12"
 
 [[test]]
 name = "owner_coverage_test"
