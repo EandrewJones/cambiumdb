@@ -11,5 +11,6 @@ stateright = "0.31"
 bytes = "1"
 
 [dev-dependencies]
-# Turns on core's deliberate bugs for `catches_planted_bug`.
+# Turns on core's deliberate bugs for `catches_planted_bug`. Feature unification compiles core's
+# mutation hooks into the build `exhaustive_at_ci_bounds` runs too, with no mutation set there.
 cambiumdb-core = { path = "../core", features = ["mutation-testing"] }

@@ -1,6 +1,6 @@
 //! Exhaustive model checking of the real owner at the CI bounds, and a planted bug the checker
 //! must catch so the properties are known not to be vacuous.
-use cambiumdb_check::model::{Action, Bounds, OwnerModel, State};
+use cambiumdb_check::model::{Action, Bounds, HasBounds, OwnerModel, State};
 use cambiumdb_check::properties::{properties, COMMITTED_ACKS_IN_LOG};
 use cambiumdb_core::mutation::{self, Mutation};
 use stateright::{Checker, HasDiscoveries, Model, Property};
@@ -36,6 +36,12 @@ fn exhaustive_at_ci_bounds() {
 struct Mutated {
     inner: OwnerModel,
     mutation: Mutation,
+}
+
+impl HasBounds for Mutated {
+    fn bounds(&self) -> &Bounds {
+        &self.inner.bounds
+    }
 }
 
 impl Model for Mutated {

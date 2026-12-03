@@ -1,10 +1,11 @@
-//! The five safety properties, evaluated on every state. They read only the state (acks and
-//! storage), so any model over [`State`] can use them; the log is decoded with
+//! The five safety properties, evaluated on every state, and reachability checks showing that
+//! the situations they speak about occur. They read the state (acks and storage) and, for one
+//! check, the model's bounds, so any model over [`State`] can use them; the log is decoded with
 //! `encoding::decode_segment`.
-use crate::model::{namespace, Ack, State};
+use crate::model::{namespace, Ack, HasBounds, State};
 use cambiumdb_core::encoding::decode_segment;
 use cambiumdb_core::keys;
-use cambiumdb_core::types::{Epoch, LogStatus, OpId, Outcome, Segment};
+use cambiumdb_core::types::{Epoch, LogStatus, OpId, Outcome, SegNo, Segment};
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,14 +15,50 @@ pub const EPOCHS_MONOTONIC: &str = "epochs never decrease along the log";
 pub const FENCED_NEVER_COMMITS: &str = "fenced owners never ack Committed afterwards";
 pub const EXACTLY_ONCE: &str = "one op_id commits at most once and its acks agree";
 
-/// The safety properties, for any model over [`State`] (the tests wrap [`crate::model::OwnerModel`]).
-pub fn properties<M: Model<State = State>>() -> Vec<Property<M>> {
+/// The safety properties (`always`) and the reachability checks (`sometimes`), for any model
+/// over [`State`] (the tests wrap [`crate::model::OwnerModel`]). `assert_properties` fails if
+/// a reachability check never finds an example, so a bound change that makes a safety property
+/// vacuous is noticed.
+pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
     vec![
         Property::always(COMMITTED_ACKS_IN_LOG, |_, s| committed_acks_in_log(s)),
         Property::always(ONE_OP_PER_SEQ, |_, s| one_op_per_seq(s)),
         Property::always(EPOCHS_MONOTONIC, |_, s| epochs_monotonic(s)),
         Property::always(FENCED_NEVER_COMMITS, |_, s| fenced_never_commits(s)),
         Property::always(EXACTLY_ONCE, |_, s| exactly_once(s)),
+        Property::sometimes("reach: a Committed ack", |_, s: &State| {
+            acks(s).any(|a| matches!(a.outcome, Outcome::Committed { .. }))
+        }),
+        Property::sometimes("reach: a Conflict ack", |_, s: &State| {
+            acks(s).any(|a| matches!(a.outcome, Outcome::Conflict { .. }))
+        }),
+        Property::sometimes(
+            "reach: one op_id acked definitively twice",
+            |_, s: &State| {
+                let mut seen = BTreeSet::new();
+                acks(s)
+                    .filter(|a| {
+                        matches!(
+                            a.outcome,
+                            Outcome::Committed { .. } | Outcome::Conflict { .. }
+                        )
+                    })
+                    .any(|a| !seen.insert(a.op_id))
+            },
+        ),
+        Property::sometimes("reach: a checkpoint is written", |_, s: &State| {
+            s.storage.keys().any(|k| k.as_str().contains("/ckpt/"))
+        }),
+        Property::sometimes("reach: the top log slot is written", |m: &M, s: &State| {
+            s.storage
+                .contains_key(&keys::log(&namespace(), SegNo(m.bounds().slots)))
+        }),
+        Property::sometimes("reach: an orphaned put lands", |_, s: &State| {
+            s.orphan_landed
+        }),
+        Property::sometimes("reach: an ack after Closed(Fenced)", |_, s: &State| {
+            acks(s).any(|a| a.after_fenced)
+        }),
     ]
 }
 

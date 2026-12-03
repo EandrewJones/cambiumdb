@@ -53,6 +53,17 @@ impl Bounds {
     }
 }
 
+/// A model that knows its bounds, for the reachability checks in [`crate::properties`].
+pub trait HasBounds {
+    fn bounds(&self) -> &Bounds;
+}
+
+impl HasBounds for OwnerModel {
+    fn bounds(&self) -> &Bounds {
+        &self.bounds
+    }
+}
+
 /// The checked model. Its state space is finite: see the README for why time stays bounded.
 #[derive(Debug, Clone)]
 pub struct OwnerModel {
@@ -145,6 +156,8 @@ pub struct State {
     pub submitted: u8,
     pub crashes: u8,
     pub faults: u8,
+    /// Some orphaned put has landed (evidence for a reachability check).
+    pub orphan_landed: bool,
 }
 
 /// The namespace every owner serves.
@@ -160,14 +173,15 @@ pub(crate) fn namespace() -> Namespace {
 ///   future time; with them the space grew thirtyfold. The simulator covers them.
 /// - 1 us backoff, so a retry is one tick and the backoff state is tiny.
 /// - A checkpoint every two segments, so a restarted owner can load one within three slots.
-/// - A probe window of two, so the tail probe still overlaps Gets.
+/// - A probe window of one: one tail Get at a time (out-of-order probe completion is covered
+///   by core's recovery tests). A window of two put the CI run near 280 s.
 fn owner_config() -> OwnerConfig {
     OwnerConfig {
         window_us: 0,
         max_batch_ops: 2,
         op_deadline_us: u64::MAX,
         checkpoint_every_segments: 2,
-        probe_window: 2,
+        probe_window: 1,
         backoff_initial_us: 1,
         backoff_max_us: 1,
         ..OwnerConfig::default()
@@ -392,6 +406,7 @@ impl Model for OwnerModel {
             submitted: 0,
             crashes: 0,
             faults: 0,
+            orphan_landed: false,
         };
         for slot in 0..state.slots.len() {
             Self::start(&mut state, slot, 0);
@@ -404,7 +419,9 @@ impl Model for OwnerModel {
         let can_fault = state.faults < b.faults;
         for (i, s) in state.slots.iter().enumerate() {
             let owner = i as u8;
-            if state.live(i).is_some() {
+            // Closed owners too: they ack `NotCommitted` at once, which shows a fenced owner
+            // never acks `Committed` afterwards.
+            if s.owner.is_some() {
                 for op in 0..b.submissions() {
                     if state.submitted & (1 << op) == 0 {
                         actions.push(Action::Submit { owner, op });
@@ -445,10 +462,12 @@ impl Model for OwnerModel {
             if s.armed.is_some() {
                 actions.push(Action::Tick { owner });
             }
-            match s.owner {
-                Some(_) if state.crashes < b.crashes => actions.push(Action::Crash { owner }),
-                None => actions.push(Action::Start { owner }),
-                Some(_) => {}
+            // Only live owners crash: a closed one already does nothing, and spending the
+            // crash budget on it would only grow the space.
+            if s.owner.is_none() {
+                actions.push(Action::Start { owner });
+            } else if state.live(i).is_some() && state.crashes < b.crashes {
+                actions.push(Action::Crash { owner });
             }
         }
         actions.extend((0..state.orphans.len()).map(|put| Action::Land { put }));
@@ -488,6 +507,7 @@ impl Model for OwnerModel {
             Action::Land { put } => {
                 let (key, bytes) = state.orphans.remove(put);
                 state.put(&key, &bytes);
+                state.orphan_landed = true;
             }
         }
         state.normalise_orphans();
