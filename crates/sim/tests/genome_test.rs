@@ -1,5 +1,10 @@
 //! Genomes: their text format, and the coverage-guided search over them.
-use cambiumdb_sim::genome::Genome;
+use cambiumdb_sim::faults::FaultRates;
+use cambiumdb_sim::genome::{
+    Genome, Latency, MAX_CLIENTS, MAX_CRASH_RATE, MAX_FAULT_RATE, MAX_OPS, MAX_PATHS,
+    MAX_PAUSE_RATE,
+};
+use cambiumdb_sim::real::FaultProfile;
 use cambiumdb_sim::search::Search;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -90,4 +95,61 @@ fn search_keeps_only_new_pairs() {
         }
     }
     assert!(kept > 1, "kept {kept}");
+}
+
+/// The genome bounds guarantee a run ends (see `genome::MAX_PAUSE_RATE`): with every rate at
+/// its bound, every latency, fault profile and zombie setting finishes under the step cap.
+/// `stall` is tried at 0 too, the worst case measured (a stalled request keeps its owner busy,
+/// so it cannot be paused), and so is a single client, whose owner is idle most often.
+///
+/// 144 runs take about 15 s in a debug build and 3 s in the sweep profile, so it is ignored
+/// in normal runs: CI runs it in release (`cargo test --release -p cambiumdb-sim --test
+/// genome_test -- --ignored`), and cargo-mutants includes it.
+#[test]
+#[ignore = "15 s in debug; CI runs it in release"]
+fn corner_genomes_finish() {
+    for latency in Latency::ALL {
+        for profile in [FaultProfile::Standard, FaultProfile::CheckpointDamage] {
+            for zombie in [false, true] {
+                for stall in [0.0, MAX_FAULT_RATE] {
+                    for clients in [1, MAX_CLIENTS] {
+                        for seed in 0..3 {
+                            let g = Genome {
+                                seed,
+                                latency,
+                                profile,
+                                faults: FaultRates {
+                                    put_lands_but_ambiguous: MAX_FAULT_RATE,
+                                    put_ambiguous_not_landed: MAX_FAULT_RATE,
+                                    transient: MAX_FAULT_RATE,
+                                    stall,
+                                    corrupt_checkpoint: MAX_FAULT_RATE,
+                                },
+                                clients,
+                                ops: MAX_OPS,
+                                paths: MAX_PATHS,
+                                zombie,
+                                crash_rate: MAX_CRASH_RATE,
+                                pause_rate: MAX_PAUSE_RATE,
+                            };
+                            let run = g.run();
+                            assert!(
+                                !run.report.hit_step_cap,
+                                "hit the step cap:\n{}",
+                                g.to_text()
+                            );
+                            if let Err(v) = run.check() {
+                                panic!(
+                                    "invariant {} violated: {}\n{}",
+                                    v.id,
+                                    v.detail,
+                                    g.to_text()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

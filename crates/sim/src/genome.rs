@@ -71,25 +71,31 @@ pub struct Genome {
 }
 
 /// Upper bounds of the drawn values: twice the standard run's counts (4 clients, 200 ops, 16
-/// paths) and crash rate (0.002), 4/3 of its pause rate (0.03), and 5 times its fault rates.
+/// paths) and crash rate (0.002), 2/3 of its pause rate (0.03), and 5 times its fault rates.
 ///
-/// Higher rates make runs that never settle: every crash or pause starts a replacement owner,
-/// and once replacements start faster than recovery finishes, owners pile up (hundreds, then
-/// thousands) and the run hits its step cap, a liveness failure of the configuration rather
-/// than of the owner. With every rate up to 0.3, the second random genome tried did; with crash
-/// up to 0.01 and pause up to 0.06, one of the first 462 did (676 owners after 30000 steps).
-/// With these bounds none of 3000 random or mutated genomes took more than 18000 steps.
-const MAX_CLIENTS: u32 = 8;
-const MAX_OPS: u32 = 400;
-const MAX_PATHS: u32 = 32;
-const MAX_FAULT_RATE: f64 = 0.1;
-const MAX_CRASH_RATE: f64 = 0.004;
-const MAX_PAUSE_RATE: f64 = 0.04;
+/// Every run must end. Each pause (and crash) starts a replacement owner, and the replacement's
+/// recovery and the paused owner's traffic when it resumes are more steps in which to pause
+/// again. Past a threshold this feeds itself: owners pile up and the run never settles, a
+/// liveness failure of the configuration rather than of the owner. The pause rate decides it:
+/// over 300 seeds of the runaway genome the first long search found (pause 0.037, crash 0.0038),
+/// 68 hit the step cap, none with pause 0, and still 20 with crash 0. The worst corner measured is every rate at
+/// its bound except `stall` at 0 (a stalled request keeps its owner busy, so it cannot be
+/// paused), one client and 400 ops: there, 100 seeds per latency gave at pause 0.04 a cap hit
+/// in 87 (seaweedfs-local), 64 (s3-express) and 23 (s3-standard); at 0.03 none, but up to
+/// 47862 steps; at 0.025 up to 22924; and at 0.02 at most 7701 steps. `tests/genome_test.rs`
+/// (`corner_genomes_finish`) keeps the corners within [`MAX_STEPS`].
+pub const MAX_CLIENTS: u32 = 8;
+pub const MAX_OPS: u32 = 400;
+pub const MAX_PATHS: u32 = 32;
+pub const MAX_FAULT_RATE: f64 = 0.1;
+pub const MAX_CRASH_RATE: f64 = 0.004;
+pub const MAX_PAUSE_RATE: f64 = 0.02;
 
-/// The step cap of a genome's run: over 10 times the most any of 3000 random genomes took, and
-/// far below the standard run's 2 000 000, so a genome whose owners pile up fails (invariant 9)
-/// in seconds instead of running for minutes with gigabytes of trace.
-const MAX_STEPS: u64 = 200_000;
+/// The step cap of a genome's run: 2.5 times the most any of 3000 random genomes took (18000
+/// with the earlier, wider bounds), far below the standard run's 2 000 000. It also bounds
+/// time: a runaway's cost per step grows with its owner count (none is ever removed), so one
+/// cut at 50000 steps takes about a second, while one at 200000 took 9.4 hours.
+pub const MAX_STEPS: u64 = 50_000;
 
 /// The genome's fields, in text order.
 const KEYS: [&str; 14] = [

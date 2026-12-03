@@ -37,10 +37,14 @@ jobs:
           RUST_TEST_THREADS: 4
         run: cargo test --test integration
       - name: Log engine crates (incl. S3 conformance on SeaweedFS)
-        run: cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check -- --test-threads=4
+        # The search corpus replays once, in release, in the step below.
+        run: cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check -- --test-threads=4 --skip corpus_replays_clean
       - name: Model checking (exhaustive Stateright search, release)
         timeout-minutes: 10
         run: cargo test -p cambiumdb-check --release -j 4 -- --test-threads=1
+      - name: Simulator genome bounds and search corpus (release)
+        timeout-minutes: 10
+        run: cargo test -p cambiumdb-sim --release -j 4 --test genome_test --test corpus_test -- --include-ignored --test-threads=4
       - name: Simulator sweeps (invariants and coverage gate)
         run: |
           cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4

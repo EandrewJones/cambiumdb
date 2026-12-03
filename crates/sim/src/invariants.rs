@@ -9,7 +9,8 @@
 //!   `Committed` or `Conflict` ack is checked against what storage holds at that moment (1),
 //!   so an owner that acks before its segment is durable is caught.
 //! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
-//!   under the most specific invariant: the per-step result, 10 (the storage trace), owner
+//!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
+//!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
 //!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
 //!   resolves) and 5 (every owner's checkpoint skip is of a damaged checkpoint, the final
 //!   owner skips exactly the damaged ones newest first, and every owner's index and every
@@ -682,6 +683,11 @@ pub fn check_invariants(
     if let Some(v) = ctx.per_step {
         return Err(v.clone());
     }
+    // 9 first when the run was cut off: an unfinished run has no settled final owner, so the
+    // later checks (5 above all) would report the cut as something else.
+    if ctx.hit_step_cap {
+        return fail(9, "the run hit its step cap".into());
+    }
     // 10: the storage model honoured the conformance properties, except on the keys its
     // checkpoint-damage fault corrupted on purpose.
     if let Err(v) = conformance::check_except(trace, storage.corrupted()) {
@@ -905,15 +911,13 @@ fn check_acks(
 /// 9: every op resolves. Each valid submitted `op_id` got a definitive ack (`Committed` or
 /// `Conflict`, which 1 matched to the log), and a malformed one only `NotCommitted`. For each
 /// op acked `Unknown` or lost, the final owner's `outcome()` is the log's truth, and every
-/// surviving owner that acked it `Unknown` reports either nothing or that truth.
+/// surviving owner that acked it `Unknown` reports either nothing or that truth. A run cut
+/// off at its step cap fails 9 before any of this, in [`check_invariants`].
 fn check_resolution(
     acks: &[(ClientTag, Outcome, Instant)],
     ctx: &RunContext,
     checker: &LogChecker,
 ) -> Result<(), InvariantViolation> {
-    if ctx.hit_step_cap {
-        return fail(9, "the run hit its step cap".into());
-    }
     let mut resolved: BTreeSet<OpId> = BTreeSet::new();
     let mut doubtful: BTreeSet<OpId> = BTreeSet::new();
     for (i, (tag, outcome, _)) in acks.iter().enumerate() {
