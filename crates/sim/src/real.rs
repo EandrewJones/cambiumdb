@@ -90,8 +90,8 @@ impl FaultProfile {
 /// steps and a pause attempt every 33 steps on average, and clients that retry until they get a
 /// definitive answer.
 ///
-/// The pause rate is set so a 500-seed sweep of each configuration reaches every transition it
-/// can (see [`crate::coverage`]): a pause that lands while an owner waits out a backoff during
+/// The pause rate is set so a gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each
+/// configuration reaches every transition it can (see [`crate::coverage`]): a pause that lands while an owner waits out a backoff during
 /// recovery lets its replacement overtake it (T6, T24), and one that lands
 /// just before the replacement's fence lets the paused owner's next segment race that fence
 /// (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.

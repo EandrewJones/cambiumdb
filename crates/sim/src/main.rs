@@ -6,8 +6,9 @@
 //! exits 1 if any fails. It then prints the owners' transition coverage summed over the sweep
 //! and, with at least `GATE_MIN_SEEDS` seeds, also exits 1 if an item the configuration is
 //! expected to reach never was (see `cambiumdb_sim::coverage`). `replay` re-runs one seed
-//! deterministically, optionally printing its storage trace and acks. Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`.
-//! Fault profiles: `standard` (default), `checkpoint-damage`.
+//! deterministically, optionally printing its storage trace and acks. Profiles: `s3-standard`
+//! (default), `s3-express`, `seaweedfs-local`. Fault profiles: `standard` (default),
+//! `checkpoint-damage`.
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::Notice;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};

@@ -1,6 +1,6 @@
 //! Transition coverage in the simulator: summed over every owner of a run, and the sweep gate.
 use cambiumdb_core::coverage::{Coverage, Item, Transition};
-use cambiumdb_sim::coverage::{gate, unreachable};
+use cambiumdb_sim::coverage::{gate, unreachable, GATE_MIN_SEEDS};
 use cambiumdb_sim::real::{self, FaultProfile};
 use cambiumdb_sim::LatencyProfile;
 use std::collections::BTreeSet;
@@ -49,14 +49,18 @@ fn sweep(n: u64, zombie: bool, faults: FaultProfile) -> Coverage {
     total.into_inner().unwrap()
 }
 
+/// The same gate as CI's three `run` sweeps, over the same seeds. 30000 seeds take minutes in a
+/// debug build, so it is ignored there: `cargo test --release -p cambiumdb-sim --test
+/// coverage_test -- --ignored`.
 #[test]
+#[ignore = "30000 seeds; CI's sweeps apply the same gate"]
 fn sweep_reaches_every_expected_item() {
     for (zombie, faults) in [
         (false, FaultProfile::Standard),
         (true, FaultProfile::Standard),
         (false, FaultProfile::CheckpointDamage),
     ] {
-        let cov = sweep(500, zombie, faults);
+        let cov = sweep(GATE_MIN_SEEDS, zombie, faults);
         let missing = gate(&cov, zombie, faults);
         assert!(
             missing.is_empty(),

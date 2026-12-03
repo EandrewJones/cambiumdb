@@ -9,13 +9,22 @@ use cambiumdb_core::coverage::{Coverage, Item, SlotCase, Transition};
 use std::fmt::Write;
 
 /// The fewest seeds for which `run` applies the gate. Smaller sweeps print the table only.
-pub const GATE_MIN_SEEDS: u64 = 500;
+///
+/// Sized so the rarest expected item averages at least 7 per sweep in every configuration, so
+/// a gate failure means a lost transition, not bad luck. The rarest is T24 (a checkpoint from
+/// a newer epoch, met when an owner is paused during a backoff in recovery while its
+/// replacement writes a checkpoint): about 0.9 per 1000 seeds with `--faults
+/// checkpoint-damage`, 1.25 per 1000 standard, 7 per 1000 with `--zombie` (measured over seeds
+/// 0..40000, 2026-12-02). Four disjoint 10000-seed windows each reached T24 6 to 16 times.
+pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.
 ///
-/// Everything else is reached by seeds `0..GATE_MIN_SEEDS` of each configuration CI sweeps
-/// (`tests/coverage_test.rs`); the counts are in the crate README.
+/// Everything else is reached by seeds `0..GATE_MIN_SEEDS` of each configuration CI sweeps; the
+/// counts are in the crate README.
 pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static str)> {
+    // No item depends on `zombie`: pauses give a non-zombie run an older owner racing a newer
+    // one, which is everything the second owner adds (T6, T21, T22, T24, OlderWhileFencing).
     let _ = zombie;
     let mut out = vec![
         (
