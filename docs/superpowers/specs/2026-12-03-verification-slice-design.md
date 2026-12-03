@@ -19,7 +19,7 @@ CI builds `cambiumdb-core` and the `cambiumdb-sim` library for `wasm32-unknown-u
 - The core gains a `coverage` module: `Transition` (T1–T26), `SlotCase` (the slot rule's cases) and `OutcomeKind`, plus a `Coverage` value holding per-item counts and **transition-pair** counts (previous transition → this one, per owner).
 - **T1–T25** are the walkthrough's names (state machine chapter of the slice 1 walkthrough artifact; triggers are copied into the module docs). The hardening changed two things, recorded here:
   - **T26 (new): LoadCheckpoint → LoadCheckpoint or ProbeTail.** A listed checkpoint is bad (missing, CRC or decode failure) and recovery falls back to an older one or to an empty index, emitting `Notice::CheckpointSkipped`.
-  - **T24** no longer covers a bad checkpoint CRC; it is a `Permanent` storage error in any phase, or a `last_seq` mismatch closing `Corrupt`.
+  - **T24** no longer covers a bad checkpoint CRC. It is a `Permanent` storage error in any phase, plus any other close that is neither T6 nor T23 (for example a checkpoint from our own or a newer epoch). A checkpoint whose `last_seq` disagrees with the tail surfaces as a seq gap during tail replay, so it counts as T6.
 - Counting is behind a core feature `coverage`. With it off, recording compiles to nothing. Core stays sans-IO and wasm32-safe either way.
 - `Owner::coverage() -> &Coverage`. `Coverage` implements `Hash` and `PartialEq` as no-ops, so it never splits model-checker states (goal 4).
 - The simulator enables the feature, sums `Coverage` over every owner in a run (live, crashed and paused ones), and `run` sums over the sweep, prints a table (each transition, slot case and outcome kind, with counts), and **exits 1 when an expected item has a count of 0**.
