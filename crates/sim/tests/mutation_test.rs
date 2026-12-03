@@ -1,6 +1,7 @@
 //! Non-vacuity: each deliberate owner bug (core's `mutation-testing` feature) is caught by the
 //! invariant checker in most seeds where it can bite. Thresholds are set below what was
-//! measured; see the Task 14 report.
+//! measured. Each test notes the last measured count (2026-12-02); `--nocapture` prints the
+//! current ones.
 use cambiumdb_core::mutation::{self, Mutation};
 use cambiumdb_core::owner::{CloseReason, Notice};
 use cambiumdb_core::types::Outcome;
@@ -95,7 +96,7 @@ fn ack_before_durable_is_caught() {
 
 #[test]
 fn checkpoint_without_outcomes_is_caught() {
-    // Measured: 82/82 seeds that write a checkpoint.
+    // Measured: 93/93 seeds that write a checkpoint.
     let c = run_mutated(
         Mutation::CheckpointOmitsOutcomes,
         0..100,
@@ -115,7 +116,7 @@ fn checkpoint_without_outcomes_is_caught() {
 
 #[test]
 fn segment_before_blobs_is_caught() {
-    // Measured: 74/78 seeds that write a blob (the rest reuse a stored blob or diverge).
+    // Measured: 77/78 seeds that write a blob (the rest reuse a stored blob or diverge).
     let c = run_mutated(
         Mutation::SegmentBeforeBlobs,
         0..100,
@@ -135,7 +136,7 @@ fn segment_before_blobs_is_caught() {
 
 #[test]
 fn higher_epoch_absorbed_is_caught() {
-    // Measured: 32/38 zombie seeds where an owner is fenced (the mutated run can diverge
+    // Measured: 35/40 zombie seeds where an owner is fenced (the mutated run can diverge
     // before the fencing write).
     let c = run_mutated(
         Mutation::HigherEpochAbsorbable,

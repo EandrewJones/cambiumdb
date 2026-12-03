@@ -135,29 +135,76 @@ async fn seaweedfs_passes_conformance_suite() {
     assert_eq!(check(&trace), Ok(()));
 }
 
+/// Racing creators: at most one `Created`, and the stored object is a writer's payload.
+///
+/// SeaweedFS sometimes holds a losing conditional put open until the client times out
+/// (measured 2026-12-03: 81 of 320 puts with 16 clients), so a loser may report `Ambiguous`,
+/// or `Transient` for a 409 conflict. Neither may hide a second winner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn seaweedfs_racing_creators_one_winner() {
     let sw = start_seaweed().await;
     let clients: Vec<Arc<S3Storage>> = (0..4)
-        .map(|_| Arc::new(S3Storage::new(cfg(&sw.endpoint)).unwrap()))
+        .map(|_| {
+            let mut c = cfg(&sw.endpoint);
+            c.request_timeout = Duration::from_secs(3);
+            Arc::new(S3Storage::new(c).unwrap())
+        })
         .collect();
-    for i in 0..50 {
-        let key = format!("race/{i:03}");
+    // SeaweedFS grows its volumes on the first write, which can outlast a short timeout.
+    let warm = S3Storage::new(cfg(&sw.endpoint)).unwrap();
+    assert_eq!(
+        warm.execute(put_req("race/warm")).await,
+        StorageResponse::Put(Ok(PutOutcome::Created))
+    );
+    for round in 0..50 {
+        let key = format!("race/{round:03}");
         let mut handles = Vec::new();
-        for c in &clients {
+        for (i, c) in clients.iter().enumerate() {
             let c = c.clone();
-            let req = put_req(&key);
+            let req = StorageRequest::PutIfAbsent {
+                key: k(&key),
+                bytes: Bytes::from(vec![i as u8; 64]),
+            };
             handles.push(tokio::spawn(async move { c.execute(req).await }));
         }
-        let mut created = 0;
-        for h in handles {
+        let mut winner = None;
+        let mut unknown = Vec::new();
+        for (i, h) in handles.into_iter().enumerate() {
             match h.await.unwrap() {
-                StorageResponse::Put(Ok(PutOutcome::Created)) => created += 1,
+                StorageResponse::Put(Ok(PutOutcome::Created)) => {
+                    assert!(winner.is_none(), "two winners for {key}");
+                    winner = Some(i as u8);
+                }
                 StorageResponse::Put(Ok(PutOutcome::AlreadyExists)) => {}
-                other => panic!("unexpected {other:?}"),
+                StorageResponse::Put(Err(StorageError::Ambiguous)) => unknown.push(i as u8),
+                StorageResponse::Put(Err(StorageError::Transient)) => {}
+                other => panic!("unexpected {other:?} for {key}"),
             }
         }
-        assert_eq!(created, 1, "key {key}");
+        let stored = match clients[0]
+            .execute(StorageRequest::Get {
+                key: k(&key),
+                range: None,
+            })
+            .await
+        {
+            StorageResponse::Get(Ok(b)) => b,
+            other => panic!("read back {key}: {other:?}"),
+        };
+        match (winner, stored) {
+            (Some(w), Some(b)) => assert_eq!(b, Bytes::from(vec![w; 64]), "{key}"),
+            (Some(w), None) => panic!("{key}: writer {w} was told Created but nothing is stored"),
+            (None, Some(b)) => {
+                let w = b[0];
+                assert_eq!(b, Bytes::from(vec![w; 64]), "{key}");
+                assert!(
+                    unknown.contains(&w),
+                    "{key}: stored by {w}, who was told it lost"
+                );
+            }
+            // Every writer that could have won timed out without applying.
+            (None, None) => assert!(!unknown.is_empty(), "{key}: nobody won"),
+        }
     }
 }
 
