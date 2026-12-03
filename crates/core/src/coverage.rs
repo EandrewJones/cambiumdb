@@ -37,7 +37,7 @@
 //! | T21 | ResolvingSlot -> AbsorbZombie | slot Get -> older epoch while writing our fence |
 //! | T22 | AbsorbZombie -> WriteFence | older segment replayed; retry fence one slot later |
 //! | T23 | ResolvingSlot -> Closed | newer epoch (Fenced); our epoch other nonce, or older epoch while serving (Corrupt) |
-//! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), or a checkpoint `last_seq` mismatch (Corrupt) |
+//! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
 //!
@@ -159,8 +159,8 @@ impl Transition {
                  (Corrupt)"
             }
             T24 => {
-                "a Permanent storage error (StoragePermanent), or a checkpoint last_seq \
-                 mismatch (Corrupt)"
+                "a Permanent storage error (StoragePermanent), or any other close that is \
+                 neither T6 nor T23"
             }
             T25 => "segment put -> Created, nothing waiting",
             T26 => {
