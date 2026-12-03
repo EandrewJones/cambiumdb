@@ -71,6 +71,27 @@ Counts for seeds 0..10000, `s3-standard` (2026-12-02; 17 s, 28 s and 21 s wall o
 
 Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`), and T26 without `--faults checkpoint-damage` (nothing else damages a checkpoint).
 
+## Coverage-guided search
+
+A genome (`src/genome.rs`) is every knob of one run: seed, latency profile, fault profile (which sets the owner's checkpoint interval), the five fault rates, client, op and path counts, zombie on or off, and crash and pause rates. It is stored as a small text file, one `key = value` per line:
+
+```sh
+# search for 600 s from search seed 0, writing each kept genome to crates/sim/corpus/NNNN.genome
+cargo run --profile sweep -p cambiumdb-sim -- search --secs 600
+# elsewhere, from another search seed
+cargo run --profile sweep -p cambiumdb-sim -- search --secs 600 --search-seed 7 --out /tmp/corpus
+# plain seeds 0.. of the standard configuration for the same time, for comparison
+cargo run --profile sweep -p cambiumdb-sim -- search --secs 600 --random-baseline
+# replay one genome and print its trace
+cargo run -p cambiumdb-sim -- replay --genome crates/sim/corpus/0003.genome --trace
+```
+
+`search` mutates the genomes kept so far (one or two fields redrawn), or one time in four draws a fresh one, runs it single-threaded, and keeps it if it reaches a transition pair (one owner transition right after another) no earlier run reached. A genome that violates an invariant is kept too, printed as `FAIL`, and makes `search` exit 1. It prints `<elapsed>s steps <runs> corpus <kept> pairs <distinct pairs>` every 10 s and at the end; `--random-baseline` prints the same line (corpus 0). Given its search seed, the sequence of genomes is deterministic; only how far it gets depends on the time box. New files are numbered after the highest index already in the directory.
+
+Drawn values stay within: 1-8 clients, 1-400 ops and 1-32 paths (twice the standard run's 4, 200 and 16), at most 0.1 for each fault rate, 0.04 for the pause rate and 0.004 for the crash rate. Higher rates make runs that never settle (every crash or pause starts a replacement owner, and once replacements start faster than recovery finishes, owners pile up into the hundreds) and hit the step cap, a liveness failure of the configuration rather than a bug in the owner. A genome's run is capped at 200000 steps (the standard run's cap is 2000000), so one that does pile up fails invariant 9 in seconds; none of 3000 random genomes needed more than 18000.
+
+`tests/corpus_test.rs` replays every committed `corpus/*.genome` in the normal test run and fails, naming the file, on any invariant violation. A failing genome found by `search` is a bug to fix, not one to commit.
+
 `tests/mutation_test.rs` enables core's `mutation-testing` feature and checks that deliberately introduced bugs are caught.
 
 Mutation testing of the core with cargo-mutants (config and exclusions in `.cargo/mutants.toml`): `RUST_TEST_THREADS=2 cargo mutants -p cambiumdb-core -j 2` (`-p` is required; add `--file crates/core/src/keys.rs` to narrow). Each mutant runs core's tests, then the sim tests and the 500-seed sweep (`tests/mutants_sweep_test.rs`, four configurations); cargo stops at the first failing test binary, so the sweep only runs for mutants core's tests miss.

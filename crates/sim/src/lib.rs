@@ -4,9 +4,11 @@
 //! clock, no threads and no hash-order iteration: the same seed always yields the same trace.
 pub mod coverage;
 pub mod faults;
+pub mod genome;
 pub mod invariants;
 pub mod real;
 pub mod scheduler;
+pub mod search;
 pub mod storage_model;
 pub mod workload;
 
