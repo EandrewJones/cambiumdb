@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Current committed state: path to entry, plus the outcome of every op seen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Index {
     entries: BTreeMap<Path, Entry>,
     outcomes: BTreeMap<OpId, Outcome>,

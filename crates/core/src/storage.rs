@@ -22,7 +22,7 @@ impl Key {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StorageRequest {
     PutIfAbsent { key: Key, bytes: Bytes },
     Get { key: Key, range: Option<Range<u64>> },

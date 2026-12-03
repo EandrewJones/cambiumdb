@@ -37,14 +37,14 @@ pub enum Input {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CloseReason {
     Fenced,
     Corrupt(String),
     StoragePermanent(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Output {
     Storage {
         req: ReqId,
@@ -63,7 +63,7 @@ pub enum Output {
 }
 
 /// A condition worth an operator's attention that the owner handled on its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Notice {
     /// Recovery skipped `ckpt/<segment>` and will try an older one or replay from `log/1`.
     /// `reason` starts with the checkpoint's full key.
@@ -75,6 +75,7 @@ pub trait StateMachine {
     fn poll(&mut self) -> Option<Output>;
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Owner {
     config: OwnerConfig,
     ns: Namespace,
@@ -191,6 +192,12 @@ impl Owner {
     /// What this owner reached so far; empty unless the `coverage` feature is on.
     pub fn coverage(&self) -> &Coverage {
         &self.coverage
+    }
+
+    /// Mutable coverage, so tests can show that coverage never splits states.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn coverage_mut(&mut self) -> &mut Coverage {
+        &mut self.coverage
     }
 
     pub fn index(&self) -> &Index {

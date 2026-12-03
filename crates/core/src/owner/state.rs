@@ -8,6 +8,7 @@ use crate::types::*;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Phase {
     /// S1: list `epoch/` and claim `max + 1`.
     ClaimEpoch,
@@ -37,14 +38,14 @@ impl Phase {
 }
 
 /// S2 bookkeeping: the listed checkpoints not yet tried.
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LoadState {
     /// Ascending, so `pop` yields the newest.
     pub(crate) remaining: Vec<SegNo>,
 }
 
 /// What an outstanding storage request is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Purpose {
     ListEpochs,
     PutEpoch(Epoch),
@@ -65,6 +66,7 @@ pub(crate) enum Purpose {
 }
 
 /// A request to (re)issue once `due` has passed.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Timer {
     pub(crate) due: Instant,
     pub(crate) purpose: Purpose,
@@ -75,6 +77,7 @@ pub(crate) struct Timer {
 /// progress (a phase change, a replayed probe slot, a committed batch or an absorbed
 /// predecessor segment), never merely on a successful response. One value is shared: at most
 /// one segment put is being resolved at a time, and blob retries precede it.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Backoff {
     next_us: Option<u64>,
 }
@@ -100,6 +103,7 @@ impl Backoff {
 
 /// The tail probe. Slots are segment numbers; `next_replay` (owned by the index, as
 /// `last_segment + 1`) is the only slot that may be replayed next.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ProbeState {
     /// Lowest slot never issued.
     pub(crate) next_issue: u64,
@@ -132,6 +136,7 @@ impl ProbeState {
 }
 
 /// A frozen segment put: the bytes never change once first issued, and retries resend them.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FenceState {
     pub(crate) slot: SegNo,
     pub(crate) segment: Segment,
@@ -144,6 +149,7 @@ pub(crate) struct FenceState {
 /// Every op that is pending (in either batch) has an entry in `waiters`, which is therefore
 /// also the set of pending `op_id`s: a duplicate attaches its tag there and never enters a
 /// batch. An op leaves `waiters` exactly when it is acked.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ServingState {
     pub(crate) building: Batch,
     pub(crate) inflight: Option<InFlight>,
@@ -163,26 +169,27 @@ impl ServingState {
 }
 
 /// A path's state as seen by requirement checks: its version and whether it is live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PathState {
     pub(crate) version: Seq,
     pub(crate) live: bool,
 }
 
 /// The validation verdict for an op, decided on arrival and final for its batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Verdict {
     Commit,
     Reject(ConflictRecord),
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BatchOp {
     pub(crate) op: Op,
     pub(crate) verdict: Verdict,
 }
 
 /// The batch accepting ops. Seqs are provisional here; they are assigned when it is frozen.
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Batch {
     pub(crate) ops: Vec<BatchOp>,
     /// Estimated encoded size, checked against `max_batch_bytes`.
@@ -203,6 +210,7 @@ impl Batch {
 
 /// The frozen batch: blobs being stored, then its segment put. Its bytes never change once the
 /// segment put is first issued.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct InFlight {
     pub(crate) slot: SegNo,
     /// The frozen ops, kept for acks on close.
@@ -217,6 +225,7 @@ pub(crate) struct InFlight {
 }
 
 /// An encoded segment: the bytes put, their hash, and the range-filled segment for the index.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FrozenPut {
     pub(crate) bytes: Bytes,
     pub(crate) hash: [u8; 32],
