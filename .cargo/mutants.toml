@@ -1,0 +1,44 @@
+# cargo-mutants configuration (27.1). Mutates cambiumdb-core only; each mutant is tested with
+# the core's own tests plus the simulator's tests and its short invariant sweep.
+#
+# This file is also the exclusions file: every excluded mutant or file carries a comment that
+# says why. A surviving mutant fails the job unless it is excluded here with a reason.
+
+# Which files: run with `-p cambiumdb-core` (every file of the core). `examine_globs` is
+# deliberately not set here: cargo-mutants adds the config's globs to `--file`, so setting it
+# would make `--file crates/core/src/keys.rs` examine the whole crate.
+
+# Test packages run for every mutant. `cambiumdb-sim` holds the simulator and its sweep.
+test_package = ["cambiumdb-core", "cambiumdb-sim"]
+
+# Release speed with debug assertions on: the core's `debug_assert!`s are part of its checks.
+profile = "sweep"
+
+# The leading `--` hands the rest to the test harness. `--include-ignored` runs `mutant_sweep` (500 seeds, ignored in normal runs). It would also run
+# the 30000-seed coverage test, so that one is skipped: CI's sweeps already apply its gate.
+additional_cargo_test_args = [
+  "--",
+  "--include-ignored",
+  "--skip",
+  "sweep_reaches_every_expected_item",
+]
+
+# A mutant that makes a loop spin or a run hang is cut off at this multiple of the unmutated
+# test time (and at least `minimum_test_timeout` seconds).
+timeout_multiplier = 5
+minimum_test_timeout = 60
+
+# Whole files are excluded with `exclude_globs`, individual mutants with `exclude_re` (matched
+# against the names `cargo mutants --list` prints).
+exclude_globs = [
+  # Deliberate runtime bugs that the simulator's non-vacuity tests switch on; mutating them
+  # only makes more bugs, and the tests assert exactly those bugs are caught.
+  "crates/core/src/mutation.rs",
+  # Test-only transition counters. They observe the core and never feed back into it, so a
+  # mutant here cannot change behaviour that a correctness test could see.
+  "crates/core/src/coverage.rs",
+]
+
+exclude_re = [
+  # (none yet: equivalent mutants are added here with a reason after the first full run)
+]

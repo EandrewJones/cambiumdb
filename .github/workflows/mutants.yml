@@ -1,0 +1,32 @@
+name: Mutants
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: make protoc
+      # Full run over cambiumdb-core (config: .cargo/mutants.toml). 2 jobs x 2 test threads = 4
+      # cores. A surviving mutant fails the job (cargo-mutants exits 2).
+      - name: cargo mutants
+        env:
+          RUST_TEST_THREADS: 2
+        run: cargo mutants -p cambiumdb-core -j 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out
+          path: mutants.out

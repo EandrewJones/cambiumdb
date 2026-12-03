@@ -44,6 +44,33 @@ jobs:
           cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --zombie
           cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults checkpoint-damage
 
+  # Mutation testing on the PR's diff only (config: .cargo/mutants.toml). 2 jobs x 2 test
+  # threads = 4 cores. A surviving mutant fails the job (cargo-mutants exits 2).
+  mutants-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: make protoc
+      - name: Diff against the base branch
+        run: git diff origin/${{ github.base_ref }}... > pr.diff
+      - name: cargo mutants --in-diff
+        env:
+          RUST_TEST_THREADS: 2
+        run: cargo mutants -p cambiumdb-core --in-diff pr.diff -j 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-diff-out
+          path: mutants.out
+
   wasm:
     runs-on: ubuntu-latest
     steps:
