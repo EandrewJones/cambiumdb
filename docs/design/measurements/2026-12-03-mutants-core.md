@@ -4,7 +4,7 @@ Date: 2026-12-03. Tool: cargo-mutants 27.1.0, Rust 1.94.0. Config: `.cargo/mutan
 
 ## Read this first
 
-- **Kill rate before triage: 84.8%** (367 of the 433 viable mutants caught, 4 more timed out, 62 survived); **after triage: 100%** (413 caught, 0 missed, 3 timeouts). Every survivor, in `owner/` and `encoding.rs` and elsewhere in the core, was killed by a new test, removed with the code it mutated, or excluded as equivalent with a reason (5 mutants).
+- **Kill rate, caught / (caught + missed): 85.5% before triage** (367 caught, 62 missed; 4 timeouts and 53 unviable left out) **and 100% after** (413 caught, 0 missed; 3 timeouts). Counting timeouts as detected instead: 85.7% before, 100% after. Every survivor, in `owner/` and `encoding.rs` and elsewhere in the core, was killed by a new test, removed with the code it mutated, or excluded as equivalent with a reason (5 mutants).
 - **The first run was split in two** because the local CPU budget changed part-way (from 4 to 14 cores). The first part ran at `-j 2` and was stopped cleanly after 77 mutants; the second resumed with `--iterate`, which skipped the 71 already caught or unviable and retested the rest. No source or test changed between the two parts: both tested the tree at `4fec5cc`.
 - **No bug found in the core.** Every survivor was a gap in the tests (mostly exact boundaries and the batch size estimate), dead or redundant code, or an equivalent mutant.
 - **Timeouts count as caught**: a mutant that makes the tests hang is detected. cargo-mutants exits 3 when the only non-caught mutants are timeouts, and both CI mutants jobs accept exit 3 as a pass (exit 2, a missed mutant, still fails).
@@ -31,8 +31,8 @@ CI keeps `-j 2` with 2 test threads (4 cores). Durations: the first part about 2
 | Missed | 62 |
 | Timeout | 4 |
 | Unviable | 53 |
-| **Kill rate** (caught / (caught + missed)) | **84.8%** |
-| Kill rate counting timeouts as detected | 85.7% |
+| **Kill rate** (caught / (caught + missed)) | **85.5%** |
+| Kill rate counting timeouts as detected ((caught + timeout) / (caught + missed + timeout)) | 85.7% |
 
 Missed by file: `owner/commit.rs` 25 (21 in `entry_size`), `owner/recovery.rs` 13, `owner/checkpoint.rs` 4, `owner/mod.rs` 4, `owner/resolve.rs` 1, `encoding.rs` 5, `conformance.rs` 5, `types.rs` 4, `index.rs` 1. `owner/state.rs` had none: the core's own tests catch `Backoff::next -> 1` (the unit test `zero_initial_backoff_still_grows`) and `Backoff::reset -> ()` (`failing_get_retries_with_doubling_backoff_capped_at_1s`, which checks the delay restarts after a commit), though the simulator alone does not.
 
@@ -97,7 +97,8 @@ A full run over the triaged tree (`RUST_TEST_THREADS=2 cargo mutants -p cambiumd
 | Missed | **0** |
 | Timeout | 3 |
 | Unviable | 53 |
-| **Kill rate** | **100%** |
+| **Kill rate** (caught / (caught + missed)) | **100%** |
+| Kill rate counting timeouts as detected | 100% |
 
 469 rather than 486: 5 mutants are excluded, and 12 went with the code that was removed or moved (the `frame` capacity argument, `Index::set_last_hash`, `Owner::start_serving`, and the deliberate-bug condition now in `mutation.rs`). The three timeouts are three of the first run's four: `Index::empty -> Default::default()` (`Index::default` calls `empty`, so the mutant recurses forever) and two in `Owner::pump_probe`; the fourth (`delete !` in the refetch bookkeeping) is now caught outright.
 

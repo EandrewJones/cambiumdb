@@ -20,7 +20,8 @@ jobs:
           tool: cargo-mutants@27.1.0
       - run: make protoc
       # Full run over cambiumdb-core (config: .cargo/mutants.toml). 2 jobs x 2 test threads = 4
-      # cores. A surviving mutant fails the job (cargo-mutants exits 2).
+      # cores. A surviving mutant fails the job (cargo-mutants exits 2); exit 3
+      # (timeouts only) is accepted.
       - name: cargo mutants
         env:
           RUST_TEST_THREADS: 2
