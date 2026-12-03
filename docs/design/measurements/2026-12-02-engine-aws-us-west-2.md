@@ -2,7 +2,7 @@
 
 Date: 2026-12-02. Binary: `cambiumdb-demo` at branch `slice-1-hardening` (format v2, checkpoint fallback), built with `bench/aws/build-al2023.sh`. Scripts: `bench/aws/`. Spec: `docs/superpowers/specs/2026-11-30-slice-1-hardening-design.md` (#5).
 
-This repeats the storage spike's M3 (group commit) and M4 (cold start) against the real engine, on the same instance type, AZ and bucket types. The spike measured raw object storage with a purpose-built harness (report `2026-11-29-aws-us-west-2.md`, on the local `spike/storage-measurements` branch, not yet published); its numbers are quoted below for comparison.
+This repeats the storage spike's M3 (group commit) and M4 (cold start) against the real engine, on the same instance type, AZ and bucket types. The spike measured raw object storage with a purpose-built harness (report [`2026-11-29-aws-us-west-2.md`](https://github.com/EandrewJones/cambiumdb/blob/spike/storage-measurements/docs/design/measurements/2026-11-29-aws-us-west-2.md) on the `spike/storage-measurements` branch); its numbers are quoted below for comparison.
 
 ## Read this first
 
