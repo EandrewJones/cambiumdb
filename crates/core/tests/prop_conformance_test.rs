@@ -18,7 +18,7 @@ use cambiumdb_core::storage::{
 use cambiumdb_core::types::Instant;
 use proptest::prelude::*;
 use proptest::sample::Index;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, RngSeed, TestRunner};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -409,6 +409,9 @@ fn checker_agrees_with_reference() {
     );
     let mut runner = TestRunner::new(Config {
         cases: CASES,
+        // Fixed seed: deterministic in CI, and every failure (including the aggregate count
+        // assertions below, which have no per-case input) reproduces by re-running the test.
+        rng_seed: RngSeed::Fixed(0x5eed_cab1),
         failure_persistence: None,
         ..Config::default()
     });
