@@ -7,7 +7,7 @@ Date: 2026-12-03. Tool: cargo-mutants 27.1.0, Rust 1.94.0. Config: `.cargo/mutan
 - **Kill rate before triage: 84.8%** (367 of the 433 viable mutants caught, 4 more timed out, 62 survived); **after triage: 100%** (413 caught, 0 missed, 3 timeouts). Every survivor, in `owner/` and `encoding.rs` and elsewhere in the core, was killed by a new test, removed with the code it mutated, or excluded as equivalent with a reason (5 mutants).
 - **The first run was split in two** because the local CPU budget changed part-way (from 4 to 14 cores). The first part ran at `-j 2` and was stopped cleanly after 77 mutants; the second resumed with `--iterate`, which skipped the 71 already caught or unviable and retested the rest. No source or test changed between the two parts: both tested the tree at `4fec5cc`.
 - **No bug found in the core.** Every survivor was a gap in the tests (mostly exact boundaries and the batch size estimate), dead or redundant code, or an equivalent mutant.
-- **Timeouts are detections, not survivors**, but cargo-mutants exits 3 when any mutant times out, so the weekly job fails on them. See "Concerns".
+- **Timeouts count as caught**: a mutant that makes the tests hang is detected. cargo-mutants exits 3 when the only non-caught mutants are timeouts, and both CI mutants jobs accept exit 3 as a pass (exit 2, a missed mutant, still fails).
 
 ## Commands
 
@@ -107,7 +107,3 @@ None remain among the survivors. Two weaker spots the run exposed but did not fl
 
 - **Coverage-only code paths are tested by the core's coverage tests alone.** The transition counters (T15, T19) feed the simulator's coverage gate and the seed search, not correctness, so a wrong count is visible only to `owner_coverage_test`.
 - **The probe's byte accounting is exercised in detail only by scripted, held-order tests.** The simulator's sweep did not kill any of the probe-accounting mutants on its own.
-
-## Concerns
-
-- **Timeouts fail the CI job.** cargo-mutants exits 3 when a mutant times out and none is missed, and both mutants jobs treat any non-zero exit as failure. The four timeouts are real detections (the mutant makes the probe or a test loop forever), so as configured the weekly run fails every week. Either the workflow should accept exit 3, or the four mutants need a test that fails fast instead of hanging.
