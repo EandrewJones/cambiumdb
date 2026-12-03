@@ -5,12 +5,23 @@ use cambiumdb_sim::LatencyProfile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// 200 standard, 150 zombie, 150 checkpoint-damage seeds.
-const CASES: [(u64, bool, FaultProfile); 3] = [
-    (200, false, FaultProfile::Standard),
-    (150, true, FaultProfile::Standard),
-    (150, false, FaultProfile::CheckpointDamage),
+/// 125 seeds in each of the four configurations (both fault profiles, with and without a
+/// zombie): 500 in all.
+const CASES: [(u64, bool, FaultProfile); 4] = [
+    (125, false, FaultProfile::Standard),
+    (125, true, FaultProfile::Standard),
+    (125, false, FaultProfile::CheckpointDamage),
+    (125, true, FaultProfile::CheckpointDamage),
 ];
+
+/// Worker threads: `RUST_TEST_THREADS` (the mutants jobs set it to 2), else 2.
+fn workers() -> usize {
+    std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(2)
+}
 
 #[test]
 #[ignore = "run by cargo-mutants with --include-ignored"]
@@ -22,7 +33,7 @@ fn mutant_sweep() {
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|s| {
-        for _ in 0..4 {
+        for _ in 0..workers() {
             s.spawn(|| loop {
                 if failure.lock().unwrap().is_some() {
                     break;
