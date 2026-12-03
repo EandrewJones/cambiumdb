@@ -236,7 +236,6 @@ fn fence(no: u64, first: u64, last: u64, epoch: u64, prev: [u8; 32]) -> Segment 
 #[test]
 fn fence_segment_applies() {
     let mut i = index();
-    i.set_last_hash(h(12));
     i.apply_segment(&fence(3, 4, 3, 1, h(12))).unwrap();
     assert_eq!(i.last_seq(), Seq(3));
     assert_eq!(i.last_segment(), SegNo(3));

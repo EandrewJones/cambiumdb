@@ -155,10 +155,7 @@ impl Owner {
             return Ok(SlotRead::Ours);
         }
         #[cfg(feature = "mutation-testing")]
-        if crate::mutation::on(crate::mutation::Mutation::HigherEpochAbsorbable)
-            && h.epoch > self.epoch
-            && !a.absorbable
-        {
+        if crate::mutation::absorbs_higher_epoch(h.epoch, self.epoch, a.absorbable) {
             self.coverage.record_slot(SlotCase::Newer);
             let hash = segment_hash(&bytes);
             return Ok(SlotRead::Predecessor(seg, hash));

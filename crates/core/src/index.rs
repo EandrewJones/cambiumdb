@@ -181,9 +181,6 @@ impl Index {
     pub fn epoch_seen_max(&self) -> Epoch {
         self.epoch_seen_max
     }
-    pub fn set_last_hash(&mut self, hash: [u8; 32]) {
-        self.last_hash = hash;
-    }
     pub fn outcomes(&self) -> &BTreeMap<OpId, Outcome> {
         &self.outcomes
     }

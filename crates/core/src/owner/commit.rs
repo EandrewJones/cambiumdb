@@ -88,11 +88,6 @@ impl Owner {
         }
     }
 
-    /// Entered Serving: take over the submissions queued during recovery.
-    pub(super) fn start_serving(&mut self) {
-        self.serving_pump();
-    }
-
     pub(super) fn on_serving_submit(&mut self, op: Op, tag: ClientTag) {
         // Arrival order is admission order: nothing overtakes a queued op.
         if !self.queued_submits.is_empty() {

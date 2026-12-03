@@ -406,3 +406,35 @@ fn checkpoint_does_not_block_commit_in_flight() {
     assert_eq!(ckpt_puts(&s), 2);
     assert!(s.objects.contains_key(&ckpt_key(5)));
 }
+
+/// The byte trigger counts the whole uncheckpointed tail: the segments a new owner replayed, its
+/// fence and its commits, and fires once the total reaches `checkpoint_every_bytes` exactly.
+#[test]
+fn byte_trigger_counts_the_replayed_tail_and_fires_at_the_exact_total() {
+    // Two owners: the first writes its fence and two batches (slots 1-3), the second replays
+    // them, writes its fence (slot 4) and commits one batch (slot 5).
+    let scenario = |every_bytes: u64| {
+        let config = OwnerConfig {
+            checkpoint_every_bytes: every_bytes,
+            ..cfg(1_000)
+        };
+        let (mut s, mut owner) = start(config.clone());
+        commit_one(&mut s, &mut owner, 1);
+        commit_one(&mut s, &mut owner, 2);
+        let mut owner2 = s.start(config, &ns(), ZOMBIE);
+        commit_one(&mut s, &mut owner2, 3);
+        assert_eq!(s.closed, None);
+        s
+    };
+    let s = scenario(u64::MAX);
+    assert_eq!(ckpt_puts(&s), 0);
+    let tail: u64 = (1..=5)
+        .map(|slot| s.objects[&keys::log(&ns(), SegNo(slot))].len() as u64)
+        .sum();
+
+    let s = scenario(tail + 1);
+    assert_eq!(ckpt_puts(&s), 0, "one byte short of the trigger");
+    let s = scenario(tail);
+    assert_eq!(ckpt_puts(&s), 1);
+    assert!(s.objects.contains_key(&ckpt_key(5)));
+}

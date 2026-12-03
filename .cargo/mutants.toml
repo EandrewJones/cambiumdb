@@ -39,6 +39,24 @@ exclude_globs = [
   "crates/core/src/coverage.rs",
 ]
 
+# Each entry is anchored to one file and function (not line numbers, which drift) and matches only
+# the mutants named in its comment. Entries added after the first full run
+# (docs/design/measurements/2026-12-03-mutants-core.md).
 exclude_re = [
-  # (none yet: equivalent mutants are added here with a reason after the first full run)
+  # `Owner::send` numbers requests with `next_req += 1`. With `-=` the counter wraps (the sweep
+  # profile turns overflow checks off) and still hands out distinct ids, which is all a `ReqId`
+  # promises: the driver echoes it back and the owner looks it up. Equivalent.
+  '^crates/core/src/owner/mod\.rs:\d+:\d+: replace \+= with -= in Owner::send$',
+  # The `s == slot` guards on a checkpoint response cannot be false: only one checkpoint
+  # request is outstanding at a time, a response is matched to its request by `ReqId` before
+  # it gets here, and the in-flight checkpoint is cleared only by that request's own answer or
+  # by closing (which drops every pending request). Defensive, so `true` is equivalent.
+  '^crates/core/src/owner/checkpoint\.rs:\d+:\d+: replace match guard s == slot with true in Owner::on_checkpoint_response$',
+  # `Owner::on_probe` handling a `None` at `slot`: `slot < n` (is this a lower end than the one
+  # known?) and `retain(|&r| r < slot)` (keep only refetches below the end) differ from `<=`
+  # only when `slot` equals the known end or a pending refetch. Neither can happen: a slot is
+  # answered once per issue, nothing at or above the known end is issued again, and a slot
+  # leaves `refetch` when it is re-issued, so the slot answering `None` is in neither.
+  # Equivalent.
+  '^crates/core/src/owner/recovery\.rs:\d+:\d+: replace < with <= in Owner::on_probe$',
 ]

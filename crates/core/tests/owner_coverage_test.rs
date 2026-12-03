@@ -108,6 +108,55 @@ fn lost_response_counts_slot_ours() {
     assert_eq!(owner.coverage().count(Item::SlotCase(SlotCase::Ours)), 1);
 }
 
+/// A commit with ops waiting in the building batch is T15 even when nothing is queued; the last
+/// commit, with nothing waiting, is T25.
+#[test]
+fn commit_with_a_building_batch_counts_t15() {
+    let (mut s, mut owner) = serving();
+    let k = keys::log(&ns(), SegNo(2));
+    s.on(move |r| is_put_to(r, &k), Action::Hold);
+    s.submit(&mut owner, put_op(1), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1);
+    s.submit(&mut owner, put_op(2), ClientTag(2));
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(s.acks.len(), 2);
+    assert_eq!(t(&owner, T15), 1);
+    assert_eq!(t(&owner, T25), 1);
+}
+
+/// A failed slot Get counts `GetFailed` either way, but only a retryable failure is T19; a
+/// `Permanent` one closes the owner (T24).
+#[test]
+fn failed_slot_get_counts_t19_only_when_retried() {
+    for (err, t19, t24) in [
+        (StorageError::Transient, 1, 0),
+        (StorageError::Permanent("gone".into()), 0, 1),
+    ] {
+        let (mut s, mut owner) = serving();
+        let k = keys::log(&ns(), SegNo(2));
+        s.on(
+            move |r| is_put_to(r, &k),
+            Action::Respond(StorageResponse::Put(Err(StorageError::Ambiguous))),
+        );
+        let k = keys::log(&ns(), SegNo(2));
+        s.on(
+            move |r| is_get_of(r, &k),
+            Action::Respond(StorageResponse::Get(Err(err.clone()))),
+        );
+        s.submit(&mut owner, put_op(1), ClientTag(1));
+        s.run(&mut owner);
+        assert_eq!(t(&owner, T19), t19, "{err:?}");
+        assert_eq!(t(&owner, T24), t24, "{err:?}");
+        assert_eq!(
+            owner.coverage().count(Item::SlotCase(SlotCase::GetFailed)),
+            1,
+            "{err:?}"
+        );
+    }
+}
+
 #[test]
 fn bad_checkpoint_counts_t26() {
     let log = build_log(

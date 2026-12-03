@@ -466,7 +466,8 @@ impl Owner {
         self.coverage.record(Transition::T7);
         let (last, fence_len) = (self.index.last_segment().0, f_len);
         self.checkpointer.seed_from_tail(last, fence_len);
+        // The submissions queued during recovery are admitted by the `serving_pump` that ends
+        // this input's `handle`.
         self.enter(Phase::Serving(Box::new(ServingState::new())));
-        self.start_serving();
     }
 }
