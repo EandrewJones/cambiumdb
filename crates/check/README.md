@@ -1,0 +1,83 @@
+# cambiumdb-check
+
+Exhaustive bounded model checking of the real `cambiumdb-core` owner with [Stateright](https://github.com/stateright/stateright). The simulator samples random runs; this crate visits every reachable state at small bounds and checks five safety properties in each one. Not part of the wasm build.
+
+```sh
+cargo test -p cambiumdb-check --release -- --test-threads=1   # each test uses 4 checker threads
+```
+
+## The model
+
+`model::OwnerModel` drives real `Owner`s exactly as the simulator does (each input, then drain `poll()`) and plays the world around them:
+
+- **Owners.** `owners` slots, all started at once, so they race for the epoch from the first step. `Crash` drops an owner; `Start` puts a fresh one (a new instance id) in the empty slot. Crashes count against `crashes`.
+- **Storage.** A `BTreeMap<Key, Bytes>` with create-only puts. Each outstanding request can be answered at any time, in any order (`Respond`): `Normal` is the honest answer; a put may instead be answered `Ambiguous` having landed or not, and any request `Transient`. Each faulty answer counts against `faults`.
+- **Orphaned puts.** The puts of a crashed or closed owner, and those it has abandoned (`Owner::awaits` is false), stay on the wire: `Land` applies one at any later point, or it never lands. Their reads are dropped, since nobody listens.
+- **Time** is abstract. `Tick` advances the clock to the owner's armed `WakeAt` and delivers `Input::Tick`.
+- **Clients.** A fixed list of submissions, each made at most once, to any live owner: `ops` distinct ops that all write path `a` (all but the first require `a` absent, so the order decides `Committed` versus `Conflict`), then op 0 again under the same `op_id`.
+- **Boundary.** A state with `log/<slots + 1>` is outside the search.
+
+### Properties (`Property::always`)
+
+The log is read by decoding every `log/` object with `encoding::decode_segment`.
+
+| Name | Holds when |
+|---|---|
+| committed acks are in the log once, at their seq | every `Committed { seq }` ack's op id appears in the log as `Committed` exactly once, at `seq` |
+| no two owners ack different ops at one seq | no two `Committed` acks at one seq name different op ids |
+| epochs never decrease along the log | segment epochs are non-decreasing in slot order (and every segment decodes) |
+| fenced owners never ack Committed afterwards | no `Committed` ack follows its owner's `Closed(Fenced)` |
+| one op_id commits at most once and its acks agree | no op id is logged `Committed` twice, and all `Committed`/`Conflict` acks of one op id are equal |
+
+`catches_planted_bug` turns on core's `Mutation::AckBeforeDurable` (via the `mutation-testing` feature, set in every checker thread) and requires a counterexample to the first property; breadth-first search finds one in 6 steps (one submission and five honest answers: the owner recovers, puts the batch and acks it before the put is answered).
+
+### Owner configuration
+
+Small so the state stays bounded: no batching window (`window_us: 0`; a batch freezes as soon as nothing is in flight, and ops arriving while one is in flight share the next batch, up to `max_batch_ops: 2`), no op deadline, 1 us backoff, a checkpoint every 2 segments (so a restarted owner can load one within 3 slots) and a probe window of 2.
+
+### Why the search is finite
+
+Time only moves on a `Tick`, and with no window and no deadline the only timers are backoff retries. Every retry follows a faulty answer (a transient or ambiguous response, or a slot read that finds nothing after a put that did not land), so ticks are bounded by `faults` and the clock never runs away. Epoch claims are bounded by owner starts, segments by `slots`, submissions by the fixed list. No tick counter is needed.
+
+## Results
+
+`Bounds::ci()`: 2 owners, 3 slots, 2 ops + 1 resubmit, 1 crash, 1 fault.
+
+| | |
+|---|---|
+| unique states | 41,595,954 |
+| total states generated | 129,641,423 |
+| max depth | 40 |
+| wall time | 194-200 s, 4 threads, depth-first, release (2026-12-03, two runs) |
+| peak memory | 0.65 GB |
+| result | all five properties hold |
+
+Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
+
+### Bounds tuning
+
+The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 faults, to be raised toward 3 owners and 4 slots. Measured (4 threads, depth-first unless noted):
+
+| Bounds (owners, slots, ops, crashes, faults) | Unique states | Time | |
+|---|---|---|---|
+| 2, 3, 2, 0, 0 | 23,660 | 0.1 s | |
+| 2, 3, 2, 1, 0 | 2,150,068 | 9 s | |
+| 2, 3, 2, 0, 1 | 427,908 | 2.5 s | |
+| **2, 3, 2, 1, 1** | **41,595,954** | **200 s** | **CI** |
+| 2, 3, 1, 1, 2 | 33,072,132 | 135 s | one op only: no conflicts, and "one op per seq" is vacuous |
+| 2, 2, 2, 1, 2 | over 61,700,000 | did not finish in 290 s | |
+| 2, 3, 2, 1, 2 | | not attempted: each fault multiplies the space by about 20 | |
+
+Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 faults, 3 owners or 4 slots are out of reach of a 5-minute run. Configuration costs, measured along the way: a 1 us batching window doubled the space (2, 3, 2, 1, 0: 6,562,338 against 3,124,396 states, before abandoned requests were turned into orphans), and an op deadline multiplied the space by about 30 (2, 3, 2, 0, 0: 2,342,552 states with a 4 us deadline and a 1 us window, against 79,516 without the deadline).
+
+## What the model abstracts away
+
+- **Time and latency.** No clock: a response arrives whenever the checker chooses, and a tick jumps to the owner's next wake. Interleaving covers every ordering of responses, so latency is the order of events, not a duration.
+- **List ordering.** Lists return keys sorted; the owner does not depend on the order (it takes the maximum epoch and sorts checkpoints).
+- **Op deadlines.** Off, so no deadline `Unknown` acks (they only affect acks; the simulator covers them). A closing owner still acks `Unknown`.
+- **Permanent errors, corrupt objects, blobs and checkpoint damage.** Not injected; content is inline (one byte), so no blob puts. The simulator covers these.
+- **Duplicate delivery.** Each response is delivered at most once.
+- **Batching window.** Zero; group commit still happens behind the in-flight batch.
+- **Bounds.** Everything above is exhaustive only within `Bounds::ci()`.
+
+Liveness is out of scope.

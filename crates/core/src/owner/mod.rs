@@ -213,6 +213,13 @@ impl Owner {
         self.index.outcomes().get(op_id).cloned()
     }
 
+    /// Whether the owner still awaits the response to `req`. It ignores the response to any
+    /// other request (one of an abandoned phase, or already answered), so a driver may drop it,
+    /// though a put's effect on storage still happens.
+    pub fn awaits(&self, req: ReqId) -> bool {
+        self.pending.contains_key(&req)
+    }
+
     // ---- plumbing shared by every phase -------------------------------------------------
 
     fn send(&mut self, purpose: Purpose, request: StorageRequest) {

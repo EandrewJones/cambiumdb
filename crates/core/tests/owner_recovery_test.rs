@@ -1125,3 +1125,42 @@ fn probe_buffer_accounting_is_exact() {
     s.run(&mut owner);
     assert_serving(&owner, &s);
 }
+
+#[test]
+fn awaits_only_requests_still_pending() {
+    use cambiumdb_core::owner::{Input, StateMachine};
+    let storage_reqs = |outs: Vec<Output>| -> Vec<ReqId> {
+        outs.into_iter()
+            .filter_map(|o| match o {
+                Output::Storage { req, .. } => Some(req),
+                _ => None,
+            })
+            .collect()
+    };
+    let (mut owner, initial) = Owner::new(cfg(), ns(), US, Instant(0));
+    let list = storage_reqs(initial);
+    assert_eq!(list.len(), 1);
+    assert!(owner.awaits(list[0]));
+    assert!(!owner.awaits(ReqId(list[0].0 + 100)));
+
+    owner.handle(
+        Input::Storage {
+            req: list[0],
+            resp: StorageResponse::List(Ok(vec![])),
+        },
+        Instant(0),
+    );
+    let put = storage_reqs(std::iter::from_fn(|| owner.poll()).collect());
+    assert!(!owner.awaits(list[0]), "answered");
+    assert!(owner.awaits(put[0]));
+
+    // A transient answer moves the retry to a timer: the old id is no longer awaited.
+    owner.handle(
+        Input::Storage {
+            req: put[0],
+            resp: StorageResponse::Put(Err(StorageError::Transient)),
+        },
+        Instant(0),
+    );
+    assert!(!owner.awaits(put[0]));
+}

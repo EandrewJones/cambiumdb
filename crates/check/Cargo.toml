@@ -1,0 +1,15 @@
+[package]
+name = "cambiumdb-check"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+cambiumdb-core = { path = "../core" }
+stateright = "0.31"
+bytes = "1"
+
+[dev-dependencies]
+# Turns on core's deliberate bugs for `catches_planted_bug`.
+cambiumdb-core = { path = "../core", features = ["mutation-testing"] }

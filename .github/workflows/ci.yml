@@ -37,7 +37,9 @@ jobs:
           RUST_TEST_THREADS: 4
         run: cargo test --test integration
       - name: Log engine crates (incl. S3 conformance on SeaweedFS)
-        run: cargo test --workspace --exclude cambiumdb-server -- --test-threads=4
+        run: cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check -- --test-threads=4
+      - name: Model checking (exhaustive Stateright search, release)
+        run: cargo test -p cambiumdb-check --release -j 4 -- --test-threads=1
       - name: Simulator sweeps (invariants and coverage gate)
         run: |
           cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4

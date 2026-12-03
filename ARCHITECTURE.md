@@ -25,6 +25,7 @@ How the log engine in `crates/` works. It is the foundation the project builds o
 | `cambiumdb-storage` | The async `Storage` trait and its backends (memory, local filesystem, S3), plus the conformance suite every backend must pass. |
 | `cambiumdb-engine` | The Tokio driver, the shared content cache and the Rust API (`Engine`, `NamespaceHandle`, `OpBuilder`, `Txn`). |
 | `cambiumdb-sim` | A seeded, deterministic simulator: fault injection, random workloads, per-step invariants and an independent oracle. |
+| `cambiumdb-check` | Exhaustive bounded model checking (Stateright) of the real `Owner` against create-only storage, with ambiguous and transient faults and crashes. Not part of the wasm build. |
 
 ## Data model
 
@@ -104,7 +105,8 @@ Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`
 
 ## Testing
 
-- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server`).
+- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check`).
+- Model checking: `cargo test -p cambiumdb-check --release` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)).
 - The storage conformance suite against memory, the local filesystem and S3 (SeaweedFS via testcontainers).
 - Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on.
 - CI runs fmt, clippy on the whole workspace, all tests and a Docker build on every PR.
