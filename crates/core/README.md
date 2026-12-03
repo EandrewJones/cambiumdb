@@ -25,5 +25,37 @@ To drive an `Owner` yourself, call `Owner::new(config, namespace, instance, now)
 
 ## Features
 
+- `coverage`: the owner counts the transitions, slot-rule cases and ack outcomes it reaches, and transition pairs (`Owner::coverage()`, module `coverage`). Off by default; off, recording compiles to nothing.
 - `mutation-testing`: deliberate bugs used by the simulator's mutation tests. Off by default.
 - `test-support`: test-only constructors such as `Owner::new_serving`.
+
+## Owner transitions
+
+The names counted by the `coverage` feature (the slice 1 walkthrough's, plus T26). Where each is recorded, and the calls made where the table is loose, are in the `coverage` module docs.
+
+- T1, ClaimEpoch -> ClaimEpoch: epoch put -> AlreadyExists; relist and claim the next
+- T2, ClaimEpoch -> LoadCheckpoint: epoch put -> Created, or Ambiguous and a Get shows our instance
+- T3, LoadCheckpoint -> ProbeTail: a checkpoint loaded and verified, or none listed
+- T4, ProbeTail -> ProbeTail: a tail segment replayed (epoch <= ours, CRC and hash link ok)
+- T5, ProbeTail -> WriteFence: Get of the next slot -> None: end of log; put the fence
+- T6, ProbeTail -> Closed: replayed segment has a higher epoch (Fenced), or CRC/hash link fails (Corrupt)
+- T7, WriteFence -> Idle: fence put -> Created (or slot rule finds ours)
+- T8, WriteFence -> ResolvingSlot: fence put -> AlreadyExists / Ambiguous / Transient
+- T9, Idle -> Batching: first submit
+- T10, Batching -> Batching: further submit
+- T11, Batching -> WritingBlobs: batch closes with content over the inline limit
+- T12, Batching -> SegmentInFlight: batch closes, no large content; segment put
+- T13, WritingBlobs -> WritingBlobs: blob put -> Transient / Ambiguous; re-put
+- T14, WritingBlobs -> SegmentInFlight: every blob stored; segment put
+- T15, SegmentInFlight -> Batching: segment put -> Created, ops waiting
+- T16, SegmentInFlight -> SegmentInFlight: submit while a segment is in flight
+- T17, SegmentInFlight -> ResolvingSlot: segment put -> AlreadyExists / Ambiguous / Transient
+- T18, ResolvingSlot -> SegmentInFlight: slot Get -> None; re-put identical bytes
+- T19, ResolvingSlot -> ResolvingSlot: the slot Get itself fails; retry
+- T20, ResolvingSlot -> Batching or Idle: slot Get -> our writer token; ack as committed
+- T21, ResolvingSlot -> AbsorbZombie: slot Get -> older epoch while writing our fence
+- T22, AbsorbZombie -> WriteFence: older segment replayed; retry fence one slot later
+- T23, ResolvingSlot -> Closed: newer epoch (Fenced); our epoch other nonce, or older epoch while serving (Corrupt)
+- T24, any -> Closed: a Permanent storage error (StoragePermanent), or a checkpoint `last_seq` mismatch (Corrupt); in practice every close that is not T6 or T23
+- T25, SegmentInFlight -> Idle: segment put -> Created, nothing waiting
+- T26, LoadCheckpoint -> LoadCheckpoint or ProbeTail: a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`)

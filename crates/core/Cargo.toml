@@ -18,7 +18,14 @@ thiserror = "2"
 test-support = []
 # Deliberate, runtime-selected bugs (`mutation::set`) for the simulator's non-vacuity tests.
 mutation-testing = []
+# Counts the owner's transitions, slot-rule cases and ack outcomes (`coverage::Coverage`). Off,
+# every recording call compiles to nothing and `Coverage` holds no data.
+coverage = []
 
 [dev-dependencies]
 # Self dependency: turns on `test-support` for this crate's own integration tests (`tests/`).
 cambiumdb-core = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "owner_coverage_test"
+required-features = ["coverage"]

@@ -31,6 +31,7 @@
 //! later ack of that tag is suppressed, and `outcome(op_id)` reports the truth once known.
 use super::state::{Phase, Purpose};
 use super::{corrupt, CloseReason, Output, Owner};
+use crate::coverage::{SlotCase, Transition};
 use crate::encoding::segment_hash;
 use crate::keys;
 use crate::storage::{PutOutcome, StorageError, StorageRequest};
@@ -87,17 +88,25 @@ impl Owner {
             return;
         }
         match r {
-            Ok(PutOutcome::Created) => self.slot_landed(s),
+            Ok(PutOutcome::Created) => self.slot_landed(s, false),
             Err(StorageError::Permanent(m)) => self.close(CloseReason::StoragePermanent(m)),
             Ok(PutOutcome::AlreadyExists)
             | Err(StorageError::Ambiguous)
-            | Err(StorageError::Transient) => self.send(
-                Purpose::GetSlot(s),
-                StorageRequest::Get {
-                    key: keys::log(&self.ns, s),
-                    range: None,
-                },
-            ),
+            | Err(StorageError::Transient) => {
+                let t = if matches!(self.phase, Phase::WriteFence(_)) {
+                    Transition::T8
+                } else {
+                    Transition::T17
+                };
+                self.coverage.record(t);
+                self.send(
+                    Purpose::GetSlot(s),
+                    StorageRequest::Get {
+                        key: keys::log(&self.ns, s),
+                        range: None,
+                    },
+                )
+            }
         }
     }
 
@@ -107,24 +116,30 @@ impl Owner {
             return;
         };
         match self.classify_slot(&a, got) {
-            Ok(SlotRead::Ours) => self.slot_landed(s),
+            Ok(SlotRead::Ours) => self.slot_landed(s, true),
             Ok(SlotRead::Empty) => {
+                self.coverage.record(Transition::T18);
                 let request = StorageRequest::PutIfAbsent {
                     key: keys::log(&self.ns, s),
                     bytes: a.bytes,
                 };
                 self.send_later(Purpose::PutSegment(s), request);
             }
-            Ok(SlotRead::Predecessor(seg, hash)) => self.absorb(seg, hash),
+            Ok(SlotRead::Predecessor(seg, hash)) => {
+                self.coverage.record(Transition::T21);
+                self.absorb(seg, hash)
+            }
             Err(CloseReason::Fenced) => self.close_fenced(),
-            Err(reason) => self.close(reason),
+            Err(reason) => self.close_as(Transition::T23, reason),
         }
     }
 
-    /// The slot-rule table, for a successful read of the awaited slot.
-    fn classify_slot(&self, a: &Awaited, got: Option<Bytes>) -> Result<SlotRead, CloseReason> {
+    /// The slot-rule table, for a successful read of the awaited slot. Counts the row it
+    /// matched (none for bytes that do not decode or our token with other bytes).
+    fn classify_slot(&mut self, a: &Awaited, got: Option<Bytes>) -> Result<SlotRead, CloseReason> {
         let s = a.slot;
         let Some(bytes) = got else {
+            self.coverage.record_slot(SlotCase::Empty);
             return Ok(SlotRead::Empty);
         };
         let seg = self.decode_slot(s.0, &bytes)?;
@@ -136,6 +151,7 @@ impl Owner {
                     s.0
                 )));
             }
+            self.coverage.record_slot(SlotCase::Ours);
             return Ok(SlotRead::Ours);
         }
         #[cfg(feature = "mutation-testing")]
@@ -143,13 +159,16 @@ impl Owner {
             && h.epoch > self.epoch
             && !a.absorbable
         {
+            self.coverage.record_slot(SlotCase::Newer);
             let hash = segment_hash(&bytes);
             return Ok(SlotRead::Predecessor(seg, hash));
         }
         if h.epoch > self.epoch {
+            self.coverage.record_slot(SlotCase::Newer);
             return Err(CloseReason::Fenced);
         }
         if h.epoch == self.epoch {
+            self.coverage.record_slot(SlotCase::SameEpochOtherNonce);
             return Err(corrupt(format!(
                 "slot {} holds our epoch with another writer token",
                 s.0
@@ -157,20 +176,22 @@ impl Owner {
         }
         if !a.absorbable {
             // A batch slot is above our landed fence: no predecessor can have reached it.
+            self.coverage.record_slot(SlotCase::OlderAfterFence);
             return Err(corrupt(format!(
                 "slot {} holds epoch {} after our fence",
                 s.0, h.epoch.0
             )));
         }
+        self.coverage.record_slot(SlotCase::OlderWhileFencing);
         let hash = segment_hash(&bytes);
         Ok(SlotRead::Predecessor(seg, hash))
     }
 
-    /// Our frozen bytes are durable at `s`.
-    fn slot_landed(&mut self, s: SegNo) {
+    /// Our frozen bytes are durable at `s`: answered `Created`, or found by the slot rule.
+    fn slot_landed(&mut self, s: SegNo, by_slot_rule: bool) {
         match self.phase {
             Phase::WriteFence(_) => self.fence_landed(),
-            Phase::Serving(_) => self.commit_inflight(s),
+            Phase::Serving(_) => self.commit_inflight(s, by_slot_rule),
             _ => {}
         }
     }
@@ -181,6 +202,7 @@ impl Owner {
         if let Err(e) = self.index.apply_chained(&seg, hash) {
             return self.close(corrupt(e.reason));
         }
+        self.coverage.record(Transition::T22);
         self.start_fence();
     }
 
@@ -189,7 +211,7 @@ impl Owner {
     /// gives an issued put), then the queue is, by `close`.
     fn close_fenced(&mut self) {
         self.ack_batches(Outcome::NotCommitted);
-        self.close(CloseReason::Fenced);
+        self.close_as(Transition::T23, CloseReason::Fenced);
     }
 
     // ---- deadlines ----------------------------------------------------------------------
@@ -208,6 +230,7 @@ impl Owner {
     /// Acks `tag` unless it was already acked (by its deadline).
     pub(super) fn ack(&mut self, tag: ClientTag, outcome: Outcome) {
         if self.open.remove(&tag) {
+            self.coverage.record_outcome(&outcome);
             self.outbox.push_back(Output::Ack { tag, outcome });
         }
     }
