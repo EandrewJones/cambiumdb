@@ -92,7 +92,7 @@ See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 - recovery after a crash reproduces the committed state exactly;
 - no `op_id` commits twice.
 
-Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them.
+Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them. With core's `coverage` feature on, `run` also counts every owner transition (T1-T26), slot-rule case and ack outcome over the sweep, and fails a sweep of 500 or more seeds that never reaches an item its configuration can reach.
 
 ## Known limitations
 

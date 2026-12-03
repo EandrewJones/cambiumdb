@@ -38,6 +38,11 @@ jobs:
         run: cargo test --test integration
       - name: Log engine crates (incl. S3 conformance on SeaweedFS)
         run: cargo test --workspace --exclude cambiumdb-server -- --test-threads=4
+      - name: Simulator sweeps (invariants and coverage gate)
+        run: |
+          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000 --jobs 4
+          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000 --jobs 4 --zombie
+          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000 --jobs 4 --faults checkpoint-damage
 
   wasm:
     runs-on: ubuntu-latest

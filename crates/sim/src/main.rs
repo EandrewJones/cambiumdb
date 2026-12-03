@@ -3,14 +3,18 @@
 //! `cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]`
 //!
 //! `run` checks every seed in `A..B` (end exclusive) against the invariants, in parallel, and
-//! exits 1 if any fails. `replay` re-runs one seed deterministically, optionally printing its
-//! storage trace and acks. Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`.
+//! exits 1 if any fails. It then prints the owners' transition coverage summed over the sweep
+//! and, with at least `GATE_MIN_SEEDS` seeds, also exits 1 if an item the configuration is
+//! expected to reach never was (see `cambiumdb_sim::coverage`). `replay` re-runs one seed
+//! deterministically, optionally printing its storage trace and acks. Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`.
 //! Fault profiles: `standard` (default), `checkpoint-damage`.
+use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::Notice;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::Outcome;
+use cambiumdb_sim::coverage::{gate, table, GATE_MIN_SEEDS};
 use cambiumdb_sim::invariants::InvariantViolation;
-use cambiumdb_sim::real::{run_seed, sim_config, simulate, FaultProfile};
+use cambiumdb_sim::real::{sim_config, simulate, FaultProfile};
 use cambiumdb_sim::{LatencyProfile, SimReport};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,6 +118,8 @@ struct Totals {
     corrupted_checkpoints: u64,
     skipped_checkpoints: u64,
     failures: Vec<(u64, InvariantViolation)>,
+    /// Every owner's coverage, over every seed (failed ones too).
+    coverage: Coverage,
 }
 
 impl Totals {
@@ -152,10 +158,16 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
                 if seed >= hi {
                     break;
                 }
-                let result = run_seed(seed, args.profile, args.zombie, args.faults);
+                let run = simulate(
+                    sim_config(seed, args.profile, args.zombie, args.faults),
+                    args.faults.owner_config(),
+                );
+                let result = run.check();
+                let coverage = run.coverage();
                 let mut t = totals.lock().expect("no panics while holding the lock");
+                t.coverage.merge(&coverage);
                 match result {
-                    Ok(r) => t.add(&r),
+                    Ok(()) => t.add(&run.report),
                     Err(v) => t.failures.push((seed, v)),
                 }
             });
@@ -192,7 +204,19 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
     for (seed, v) in &t.failures {
         println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
     }
-    if t.failures.is_empty() {
+    println!("coverage:");
+    print!("{}", table(&t.coverage, args.zombie, args.faults));
+    let gate_ok = if hi.saturating_sub(lo) >= GATE_MIN_SEEDS {
+        let missing = gate(&t.coverage, args.zombie, args.faults);
+        for item in &missing {
+            println!("  MISSING {item}: expected in this configuration, never reached");
+        }
+        missing.is_empty()
+    } else {
+        println!("coverage gate skipped: fewer than {GATE_MIN_SEEDS} seeds");
+        true
+    };
+    if t.failures.is_empty() && gate_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

@@ -95,7 +95,7 @@ fn ack_before_durable_is_caught() {
 
 #[test]
 fn checkpoint_without_outcomes_is_caught() {
-    // Measured: 82/82 seeds that write a checkpoint.
+    // Measured: 97/97 seeds that write a checkpoint (82/82 at pause rate 0.005).
     let c = run_mutated(
         Mutation::CheckpointOmitsOutcomes,
         0..100,
@@ -115,7 +115,8 @@ fn checkpoint_without_outcomes_is_caught() {
 
 #[test]
 fn segment_before_blobs_is_caught() {
-    // Measured: 74/78 seeds that write a blob (the rest reuse a stored blob or diverge).
+    // Measured: 77/78 seeds that write a blob (74/78 at pause rate 0.005; the rest reuse a
+    // stored blob or diverge).
     let c = run_mutated(
         Mutation::SegmentBeforeBlobs,
         0..100,
@@ -135,8 +136,8 @@ fn segment_before_blobs_is_caught() {
 
 #[test]
 fn higher_epoch_absorbed_is_caught() {
-    // Measured: 32/38 zombie seeds where an owner is fenced (the mutated run can diverge
-    // before the fencing write).
+    // Measured: 71/74 zombie seeds where an owner is fenced (32/38 at pause rate 0.005; the
+    // mutated run can diverge before the fencing write).
     let c = run_mutated(
         Mutation::HigherEpochAbsorbable,
         0..100,
@@ -157,7 +158,8 @@ fn higher_epoch_absorbed_is_caught() {
 #[test]
 fn close_on_bad_checkpoint_is_caught() {
     // Eligible: some owner skipped a bad checkpoint in the clean run, so the mutated owner
-    // closes Corrupt there instead. Measured: 54/54 seeds that skip a bad checkpoint.
+    // closes Corrupt there instead. Measured: 59/59 seeds that skip a bad checkpoint (54/54 at
+    // pause rate 0.005).
     let c = run_mutated(
         Mutation::CloseOnBadCheckpoint,
         0..100,
