@@ -163,6 +163,7 @@ pub fn sim_config(
         max_resubmits: 1_000,
         max_steps: 2_000_000,
         compactors: CompactorSetup {
+            namespace: namespace(),
             count: if zombie { 2 } else { 1 },
             config: compactor_config(profile),
             memory_bytes: SIM_COMPACTOR_MEMORY_BYTES,
@@ -406,6 +407,7 @@ pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
         max_resubmits: 0,
         max_steps: 5_000_000,
         compactors: CompactorSetup {
+            namespace: namespace(),
             count: 1,
             config: CompactorConfig {
                 checkpoint: preset.checkpoint_policy(),
