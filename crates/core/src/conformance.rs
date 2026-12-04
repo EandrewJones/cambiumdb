@@ -58,10 +58,27 @@ struct PutAttempt<'a> {
 /// A key's history is cut into intervals by the `Delete`s that took effect. Properties 1, 2, 5
 /// and 7 hold within an interval. An `Ok` delete takes effect somewhere in its call. An
 /// `Ambiguous` delete is read both ways: the trace passes when some reading of each key's
-/// ambiguous deletes explains all of that key's calls. (A key with more than
-/// [`MAX_AMBIGUOUS_DELETES`] ambiguous deletes is not checked for its delete-sensitive
-/// properties: the readings are exponential, and skipping can only miss a violation.)
+/// ambiguous deletes explains all of that key's calls. Ambiguous deletes of a key that no other
+/// call on it separates are one choice, since their readings are equivalent. A key that still
+/// has more than [`MAX_AMBIGUOUS_DELETES`] choices is not checked for the properties that depend
+/// on deletes (1, 2, 3, 4, 6, 7, 9, 10): the readings are exponential, and skipping can only
+/// miss a violation. Properties 5 and 8 are still reported for it when they hold under both
+/// the "none landed" and "all landed" readings.
+///
+/// Soundness: the checker never rejects a trace that has a linearization. It is not complete
+/// when a delete is concurrent with another call on its key: each rule is excused by *some*
+/// instant of the delete on its own, where a linearization commits to one.
+///
+/// [`check_report`] names the partly checked keys; `check` drops that list.
 pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
+    check_events(trace).map(|_| ())
+}
+
+/// [`check`], returning on success the keys that were only partly checked (see
+/// [`MAX_AMBIGUOUS_DELETES`]). The list is empty for every trace without a huge number of
+/// separated ambiguous deletes of one key; callers that must not skip silently fail or count on
+/// a non-empty list.
+pub fn check_report(trace: &[TraceEvent]) -> Result<Vec<Key>, Violation> {
     check_events(trace)
 }
 
@@ -71,7 +88,7 @@ pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
 /// and Lists are still checked, so properties 1, 3 and 6 and Get-`None` visibility still hold.
 pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), Violation> {
     if exempt.is_empty() {
-        return check_events(trace);
+        return check_events(trace).map(|_| ());
     }
     let kept: Vec<TraceEvent> = trace
         .iter()
@@ -83,10 +100,11 @@ pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), 
         })
         .cloned()
         .collect();
-    check_events(&kept)
+    check_events(&kept).map(|_| ())
 }
 
-/// The most ambiguous deletes of one key whose readings the checker enumerates.
+/// The most independent ambiguous-delete choices of one key whose readings the checker
+/// enumerates (consecutive ambiguous deletes that no other call separates count once).
 pub const MAX_AMBIGUOUS_DELETES: usize = 10;
 
 /// A delete that took effect (or is read as having), as its call interval.
@@ -126,7 +144,7 @@ impl Deletes {
     }
 }
 
-fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
+fn check_events(trace: &[TraceEvent]) -> Result<Vec<Key>, Violation> {
     let mut ok: BTreeMap<Key, Vec<Span>> = BTreeMap::new();
     let mut ambiguous: BTreeMap<Key, Vec<Span>> = BTreeMap::new();
     let mut any = Vec::new();
@@ -146,26 +164,52 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
     }
     let mut deletes = Deletes { effective: ok, any };
     // Keys are independent (a violation names the one key whose calls it is about), so pick
-    // each key's reading on its own: the first one that leaves that key without a violation.
-    let mut unchecked: BTreeSet<Key> = BTreeSet::new();
+    // each key's reading on its own, looking only at that key's calls: the first reading that
+    // leaves the key without a violation.
+    let mut unchecked: Vec<Key> = Vec::new();
+    let mut partial: Vec<(Key, Violation)> = Vec::new();
     for (key, spans) in &ambiguous {
-        if spans.len() > MAX_AMBIGUOUS_DELETES {
-            unchecked.insert(key.clone());
+        let sub = calls_on(trace, key);
+        let choices = independent_choices(spans, &sub);
+        let base = deletes.effective.get(key).cloned().unwrap_or_default();
+        if choices.len() > MAX_AMBIGUOUS_DELETES {
+            // Only properties 5 and 8 survive: report them when they hold with no ambiguous
+            // delete landed and with all of them landed.
+            unchecked.push(key.clone());
+            let mut found: Vec<Vec<(Key, Violation)>> = Vec::new();
+            for landed in [false, true] {
+                let mut reading = base.clone();
+                if landed {
+                    reading.extend(spans.iter().copied());
+                }
+                deletes.effective.insert(key.clone(), reading);
+                found.push(
+                    find_violations(&sub, &deletes, Some(key))
+                        .into_iter()
+                        .filter(|(k, v)| k == key && matches!(v.property, 5 | 8))
+                        .collect(),
+                );
+            }
+            deletes.effective.insert(key.clone(), base);
+            let both = found
+                .remove(0)
+                .into_iter()
+                .find(|(_, v)| found[0].iter().any(|(_, w)| w.property == v.property));
+            partial.extend(both);
             continue;
         }
-        let base = deletes.effective.get(key).cloned().unwrap_or_default();
         let mut chosen = base.clone();
-        for mask in 0u32..(1 << spans.len()) {
+        for mask in 0u32..(1 << choices.len()) {
             let mut reading = base.clone();
             reading.extend(
-                spans
+                choices
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| mask >> i & 1 == 1)
                     .map(|(_, s)| *s),
             );
             deletes.effective.insert(key.clone(), reading.clone());
-            if !find_violations(trace, &deletes)
+            if !find_violations(&sub, &deletes, Some(key))
                 .iter()
                 .any(|(k, _)| k == key)
             {
@@ -175,18 +219,117 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
         }
         deletes.effective.insert(key.clone(), chosen);
     }
-    match find_violations(trace, &deletes)
+    let found = find_violations(trace, &deletes, None)
         .into_iter()
-        .find(|(k, _)| !unchecked.contains(k))
-    {
+        .find(|(k, _)| !unchecked.contains(k));
+    match found.or_else(|| partial.into_iter().next()) {
         Some((_, v)) => Err(v),
-        None => Ok(()),
+        None => Ok(unchecked),
     }
 }
 
+/// The calls that bear on one key: its own puts, gets and deletes, and the lists that cover it.
+fn calls_on(trace: &[TraceEvent], key: &Key) -> Vec<TraceEvent> {
+    trace
+        .iter()
+        .filter(|e| match &e.req {
+            StorageRequest::PutIfAbsent { key: k, .. }
+            | StorageRequest::Get { key: k, .. }
+            | StorageRequest::Delete { key: k } => k == key,
+            StorageRequest::List { prefix } => key.as_str().starts_with(prefix.as_str()),
+        })
+        .cloned()
+        .collect()
+}
+
+/// Groups a key's ambiguous deletes so that two in one group have no other call between them
+/// (nothing overlaps the span from the earlier one's start to the later one's end). Whether one
+/// or several of a group landed makes no difference to any other call, so a group is a single
+/// yes/no choice, represented by its first delete.
+fn independent_choices(spans: &[Span], calls: &[TraceEvent]) -> Vec<Span> {
+    let mut sorted = spans.to_vec();
+    sorted.sort();
+    let others: Vec<Span> = calls
+        .iter()
+        .filter(|e| {
+            !(matches!(
+                &e.resp,
+                StorageResponse::Delete(Err(StorageError::Ambiguous))
+            ))
+        })
+        .map(|e| (e.start, e.end))
+        .collect();
+    let mut reps: Vec<Span> = Vec::new();
+    let mut group_start: Option<Instant> = None;
+    for s in sorted {
+        let joins = group_start.is_some_and(|gs| !others.iter().any(|o| o.1 > gs && o.0 < s.1));
+        if !joins {
+            reps.push(s);
+            group_start = Some(s.0);
+        }
+    }
+    reps
+}
+
+/// The most calls (Created puts and deletes of one key together) [`chain_exists`] searches
+/// exhaustively; more are accepted if there are enough deletes (permissive, never a false alarm).
+const MAX_CHAIN_CALLS: usize = 20;
+
+/// Whether the Created puts `creates` can be ordered so that a distinct delete from `deletes`
+/// falls between each consecutive pair, every call taking effect at one instant inside its
+/// interval. A greedy choice is not enough (a call that is free early may have to wait for one
+/// with a tight deadline), so this searches the alternating sequences, remembering for each set
+/// of used calls the earliest instant it was reached at.
+fn chain_exists(creates: &[Span], deletes: &[Span]) -> bool {
+    let n = creates.len();
+    if n < 2 {
+        return true;
+    }
+    if deletes.len() < n - 1 {
+        return false;
+    }
+    if n + deletes.len() > MAX_CHAIN_CALLS {
+        return true;
+    }
+    let calls: Vec<Span> = creates.iter().chain(deletes).copied().collect();
+    fn go(
+        calls: &[Span],
+        n: usize,
+        used: u32,
+        at: Option<Instant>,
+        seen: &mut BTreeMap<u32, Option<Instant>>,
+    ) -> bool {
+        let made = (used & ((1 << n) - 1)).count_ones() as usize;
+        if made == n {
+            return true;
+        }
+        if seen.get(&used).is_some_and(|earlier| *earlier <= at) {
+            return false;
+        }
+        seen.insert(used, at);
+        let removed = used.count_ones() as usize - made;
+        let want = if made == removed {
+            0..n
+        } else {
+            n..calls.len()
+        };
+        want.filter(|i| used >> i & 1 == 0 && at.is_none_or(|a| calls[*i].1 > a))
+            .any(|i| {
+                let next = at.map_or(calls[i].0, |a| a.max(calls[i].0));
+                go(calls, n, used | 1 << i, Some(next), seen)
+            })
+    }
+    go(&calls, n, 0, None, &mut BTreeMap::new())
+}
+
 /// Every violation under one reading of the deletes, in the order the checks found them, each
-/// with the key whose calls it is about.
-fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violation)> {
+/// with the key whose calls it is about. `only` limits the work (and the violations) of list
+/// observations to one key; `trace` should then hold only the calls on that key.
+fn find_violations(
+    trace: &[TraceEvent],
+    deletes: &Deletes,
+    only: Option<&Key>,
+) -> Vec<(Key, Violation)> {
     let mut out: Vec<(Key, Violation)> = Vec::new();
     let mut puts: BTreeMap<&Key, Vec<PutAttempt>> = BTreeMap::new();
     for (idx, e) in trace.iter().enumerate() {
@@ -224,29 +367,26 @@ fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violati
         }
     }
 
-    // Property 1: two Created puts need a delete between them.
+    // Property 1: n Created puts need n-1 distinct deletes, one between each consecutive pair.
     for (key, attempts) in &puts {
-        let created: Vec<&PutAttempt> = attempts
+        let created: Vec<Span> = attempts
             .iter()
             .filter(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
+            .map(|p| (p.start, p.end))
             .collect();
-        'pairs: for (i, p) in created.iter().enumerate() {
-            for q in &created[i + 1..] {
-                if !deletes.between(key, p.start, q.end) && !deletes.between(key, q.start, p.end) {
-                    out.push((
-                        (*key).clone(),
-                        violation(
-                            1,
-                            format!(
-                                "{} puts returned Created for key {} with no delete between",
-                                created.len(),
-                                key.as_str()
-                            ),
-                        ),
-                    ));
-                    break 'pairs;
-                }
-            }
+        if created.len() > 1 && !chain_exists(&created, deletes.of(key)) {
+            out.push((
+                (*key).clone(),
+                violation(
+                    1,
+                    format!(
+                        "{} puts returned Created for key {} without {} deletes between them",
+                        created.len(),
+                        key.as_str(),
+                        created.len() - 1
+                    ),
+                ),
+            ));
         }
     }
 
@@ -254,17 +394,13 @@ fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violati
         match (&e.req, &e.resp) {
             (StorageRequest::Get { key, range }, StorageResponse::Get(Ok(got))) => {
                 let attempts = puts_of(key);
-                // Created puts that may still hold the key: started, and not deleted since.
+                // Created puts that surely still hold the key: completed before this call started, and
+                // no delete could have followed them before it ended.
                 let alive: Vec<&PutAttempt> = attempts
                     .iter()
                     .filter(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
-                    .filter(|p| p.start < e.end)
-                    .filter(|p| {
-                        !deletes
-                            .of(key)
-                            .iter()
-                            .any(|d| d.0 >= p.end && d.1 <= e.start)
-                    })
+                    .filter(|p| p.end <= e.start)
+                    .filter(|p| !deletes.between(key, p.start, e.end))
                     .collect();
                 let created = alive.first().copied();
                 let prop = if range.is_some() { 4 } else { 2 };
@@ -288,7 +424,6 @@ fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violati
                                 ),
                             ),
                         ));
-                        continue;
                     }
                 }
                 // Property 2: visible once a put has completed (unless a delete could follow it).
@@ -334,7 +469,6 @@ fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violati
                                 ),
                             ),
                         ));
-                        continue;
                     }
                     // Property 5: bytes must come from some put to this key that had started.
                     // (An ambiguous put before this Get is judged under property 6 instead.)
@@ -415,7 +549,7 @@ fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violati
                     }
                 }
                 // Property 9 for lists: a deleted key is not listed until a later put.
-                for key in keys {
+                for key in keys.iter().filter(|k| only.is_none_or(|o| o == *k)) {
                     let attempts = puts_of(key);
                     if let Some(d) = deletes
                         .of(key)
@@ -542,7 +676,7 @@ fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violati
                 if let (StorageRequest::List { .. }, StorageResponse::List(Ok(keys))) =
                     (&obs.req, &obs.resp)
                 {
-                    for key in keys {
+                    for key in keys.iter().filter(|k| only.is_none_or(|o| o == *k)) {
                         check_monotonic(trace, deletes, obs, key, None, &mut out);
                     }
                 }

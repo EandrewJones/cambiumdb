@@ -1,5 +1,7 @@
 use bytes::Bytes;
-use cambiumdb_core::conformance::{check, check_except, slice_range, TraceEvent};
+use cambiumdb_core::conformance::{
+    check, check_except, check_report, slice_range, TraceEvent, MAX_AMBIGUOUS_DELETES,
+};
 use cambiumdb_core::storage::{
     Key, PutOutcome, StorageError, StorageRequest as Rq, StorageResponse as Rs,
 };
@@ -469,4 +471,106 @@ fn ambiguous_delete_accepts_either_reading() {
     assert_eq!(check(&t), Ok(()));
     t.push(get("p/a", None, Some(b"x"), 8, 9));
     assert!(check(&t).is_err());
+}
+
+#[test]
+fn created_puts_need_one_delete_each_between_them() {
+    // (a) Three racing Created puts and one delete: needs two deletes.
+    let t = vec![
+        put("p/a", b"x", C, 0, 10),
+        put("p/a", b"y", C, 0, 10),
+        put("p/a", b"z", C, 0, 10),
+        del("p/a", Ok(()), 0, 10),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 1);
+    // With two deletes it is possible.
+    let mut t2 = t.clone();
+    t2.push(del("p/a", Ok(()), 0, 10));
+    assert_eq!(check(&t2), Ok(()));
+    // (b) Three Created puts, one delete placed between at most one pair.
+    let t = vec![
+        put("p/a", b"x", C, 0, 3),
+        del("p/a", Ok(()), 2, 6),
+        put("p/a", b"y", C, 5, 7),
+        put("p/a", b"z", C, 1, 8),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 1);
+}
+
+#[test]
+fn ambiguous_delete_cannot_excuse_two_pairs() {
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", AMB, 2, 3),
+        put("p/a", b"y", C, 4, 5),
+        put("p/a", b"z", C, 6, 7),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 1);
+}
+
+/// `n` ambiguous deletes of `p/a`, each followed by a Get, so no two are interchangeable.
+fn separated_ambiguous_deletes(n: u64) -> Vec<TraceEvent> {
+    let mut t = vec![put("p/a", b"x", C, 0, 1)];
+    for i in 0..n {
+        t.push(del("p/a", AMB, 10 + 10 * i, 12 + 10 * i));
+        t.push(get("p/a", None, Some(b"x"), 14 + 10 * i, 15 + 10 * i));
+    }
+    t
+}
+
+#[test]
+fn capped_key_still_reports_bytes_nobody_wrote() {
+    let n = MAX_AMBIGUOUS_DELETES as u64 + 1;
+    let mut t = separated_ambiguous_deletes(n);
+    // Every Get saw the key, which the "none landed" reading explains: checked but capped.
+    assert_eq!(check_report(&t), Ok(vec![k("p/a")]));
+    t.push(get("p/a", None, Some(b"ghost"), 1000, 1001));
+    assert_eq!(check(&t).unwrap_err().property, 5);
+    // A violation that depends on deletes is skipped on a capped key, and the key is named.
+    let mut t = separated_ambiguous_deletes(n);
+    t.push(put("p/a", b"y", C, 1000, 1001));
+    assert_eq!(check_report(&t), Ok(vec![k("p/a")]));
+}
+
+#[test]
+fn consecutive_ambiguous_deletes_are_one_choice() {
+    // Twenty ambiguous deletes with nothing between them: not capped, fully checked.
+    let mut t = vec![put("p/a", b"x", C, 0, 1)];
+    for i in 0..20 {
+        t.push(del("p/a", AMB, 10, 11 + i));
+    }
+    t.push(get("p/a", None, None, 100, 101));
+    assert_eq!(check_report(&t), Ok(vec![]));
+    t.push(get("p/a", None, Some(b"x"), 102, 103));
+    assert!(
+        check_report(&t).is_err(),
+        "the key cannot be both gone and back"
+    );
+    let mut t = vec![put("p/a", b"x", C, 0, 1)];
+    for i in 0..20 {
+        t.push(del("p/a", AMB, 10, 11 + i));
+    }
+    t.push(get("p/a", None, Some(b"ghost"), 100, 101));
+    // Either the content of the live put (2) or the unwritten bytes (5), never silence.
+    assert!(matches!(check(&t).unwrap_err().property, 2 | 5));
+}
+
+/// Many keys with an ambiguous delete each must not make the check quadratic in the readings.
+#[test]
+fn many_keys_with_ambiguous_deletes_check_quickly() {
+    let mut t = Vec::new();
+    for i in 0..300u64 {
+        let key = format!("p/{i:04}");
+        let at = 10 * i;
+        t.push(put(&key, b"x", C, at, at + 1));
+        t.push(get(&key, None, Some(b"x"), at + 2, at + 3));
+        t.push(del(&key, AMB, at + 4, at + 5));
+        t.push(get(&key, None, None, at + 6, at + 7));
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(check(&t), Ok(()));
+    let took = started.elapsed();
+    // About 80 ms in debug builds on a laptop; the whole-trace-per-reading version took
+    // minutes. The bound is loose enough for a loaded CI machine.
+    assert!(took.as_secs() < 5, "took {took:?}");
 }
