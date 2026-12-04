@@ -302,43 +302,104 @@ pub struct Checkpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnerConfig {
-    /// Batching window (microseconds): how long the first op of a batch waits for company.
-    /// Trades ack latency for PUT cost: a batch holds about `1 + rate * window` ops, and PUTs
-    /// per second are at most `1 / max(window, put latency)`. Default 50,000; 5,000 to
-    /// 1,000,000, or 0 only together with `max_put_rate`.
+    /// Batching window: how long the first op of a batch waits for company.
+    ///
+    /// Unit: microseconds. Default: 50,000. Safe range: 5,000 to 1,000,000; 0 only together
+    /// with `max_put_rate`.
+    ///
+    /// Trades: ack latency for PUT cost; a batch holds about `1 + rate * window` ops, and PUTs
+    /// per second are at most `1 / max(window, put latency)`.
     pub window_us: u64,
     /// The most segments per second this namespace may freeze: a batch freezes no sooner than
     /// `1 / max_put_rate` after the last one. A hard PUT ceiling whatever the backend's latency
-    /// (with `window_us: 0` it is the only bound). `None` (default) means no cap; 1 to 100.
-    /// Trades latency under load for a PUT cap. Never changes what commits or in what order.
+    /// (with `window_us: 0` it is the only bound). Never changes what commits or in what order.
+    ///
+    /// Unit: segments per second. Default: `None` (no cap). Safe range: 1 to 100 on Standard;
+    /// up to about 140, the measured Express ceiling, on Express.
+    ///
+    /// Trades: latency under load for a hard PUT cap.
     pub max_put_rate: Option<u32>,
     /// Aim for this many ops per segment: while ops are arriving, the window stretches to
-    /// `target / arrival rate`, clamped to `window_us..=window_max_us`. `None` (default) means
-    /// the fixed `window_us`. 1 to 100. Trades latency at low load for fewer PUTs per op.
+    /// `target / arrival rate`, clamped to `window_us..=window_max_us`.
+    ///
+    /// Unit: ops. Default: `None` (the fixed `window_us`). Safe range: 1 to 100.
+    ///
+    /// Trades: latency at low load for fewer PUTs per op.
     pub target_ops_per_segment: Option<u32>,
-    /// The longest the adaptive window may wait (microseconds), at least `window_us`.
-    /// Default 1,000,000; at most 1 s. Only used with `target_ops_per_segment`.
+    /// The longest the adaptive window may wait. Only used with `target_ops_per_segment`.
+    ///
+    /// Unit: microseconds. Default: 1,000,000. Safe range: at least `window_us`, at most
+    /// 1,000,000.
+    ///
+    /// Trades: the most that adaptive batching may add to an ack, for its PUT savings.
     pub window_max_us: u64,
+    /// The most encoded bytes in one segment; a full batch freezes at once.
+    ///
+    /// Unit: bytes. Default: 8 MiB. Safe range: leave as is.
+    ///
+    /// Trades: segment size against put latency.
     pub max_batch_bytes: u64,
+    /// The most ops in one segment; a full batch freezes at once.
+    ///
+    /// Unit: ops. Default: 10,000. Safe range: leave as is (it rarely binds below 5,000 ops/s).
+    ///
+    /// Trades: segment size against put latency.
     pub max_batch_ops: u32,
+    /// Values up to this size are stored inside the segment; larger ones become blobs, each
+    /// one an extra PUT before the segment's.
+    ///
+    /// Unit: bytes. Default: 16 KiB. Safe range: 16 KiB to 1 MiB.
+    ///
+    /// Trades: blob PUTs and ack latency against segment size and pinned dead bytes.
     pub inline_threshold: u32,
     /// A submission still unresolved this long after arrival is acked `Unknown`. `u64::MAX`
     /// means no deadline.
     pub op_deadline_us: u64,
+    /// When to write a checkpoint and how many to keep: see
+    /// [`CheckpointPolicy`](crate::checkpoint_policy::CheckpointPolicy), whose fields carry
+    /// the same documentation.
     pub checkpoint: crate::checkpoint_policy::CheckpointPolicy,
+    /// How many segment keys past the log's end recovery probes in one round.
+    ///
+    /// Unit: segments. Default: 32. Safe range: 32 to 256; raise it with
+    /// `checkpoint.max_segments`.
+    ///
+    /// Trades: open latency against probe memory (`probe_bytes`); the tail takes about
+    /// `1 / probe_window` as many rounds.
     pub probe_window: u32,
+    /// The most segment bytes recovery holds across one probe round.
+    ///
+    /// Unit: bytes. Default: 64 MiB. Safe range: 64 MiB and up, with `probe_window`.
+    ///
+    /// Trades: open latency against probe memory.
     pub probe_bytes: u64,
     pub backoff_initial_us: u64,
     pub backoff_max_us: u64,
     /// How long, by the owner's wall clock (`Input::WallClock`), an op id's outcome is kept.
     /// Each frozen segment records a cutoff at least `wall_ms - op_retention_ms`. `u64::MAX`
-    /// keeps outcomes forever (subject to `max_outcomes`).
+    /// keeps outcomes forever (subject to `max_outcomes`). Past the horizon a lookup answers
+    /// `Outcome::Expired`, and a retry of an op older than it is no longer deduplicated:
+    /// exactly-once holds only within `op_retention_ms` and `max_outcomes`.
+    ///
+    /// Unit: milliseconds. Default: 3,600,000 (1 h). Safe range: 600,000 to 86,400,000.
+    ///
+    /// Trades: retry-dedup horizon against memory and checkpoint size.
     pub op_retention_ms: u64,
     /// The most outcomes kept: a frozen segment's cutoff drops all but the newest
     /// `max_outcomes` of the owner's outcome set (same-millisecond ties may keep a few more).
+    /// 0 means no count bound.
+    ///
+    /// Unit: count. Default: 1,000,000. Safe range: 10^5 to 10^7.
+    ///
+    /// Trades: the same as `op_retention_ms`, bounded by count: 20 B of checkpoint and 78 B of
+    /// RAM per outcome.
     pub max_outcomes: u64,
     /// An op id stamped more than this far past the owner's wall clock is acked
     /// `NotCommitted`, which bounds how long a fast client clock extends retention.
+    ///
+    /// Unit: milliseconds. Default: 300,000. Safe range: 1,000 to 3,600,000.
+    ///
+    /// Trades: tolerance for fast client clocks against how long a wild id is held.
     pub max_future_ms: u64,
 }
 

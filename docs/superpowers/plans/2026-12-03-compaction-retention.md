@@ -289,7 +289,7 @@
       pub ops_per_s: f64, pub live_paths: u64, pub value_bytes: u64, pub namespaces: u64,
       pub idle_fraction: f64, pub opens_per_month: f64, pub put_latency_s: f64, pub get_latency_s: f64,
       pub bucket: BucketKind, pub prices: Prices, pub owner: OwnerConfig,
-      pub fallback_poll_us: Option<u64>, pub log_retention: bool }
+      pub fallback_poll_us: Option<u64>, pub compactor_memory_bytes: u64, pub log_retention: bool }
   #[derive(Debug, Clone, PartialEq)] pub struct CostBreakdown {
       pub ops_per_segment: f64, pub segments_per_s: f64, pub commit_puts: f64, pub blob_puts: f64,
       pub upload_bytes: f64, pub checkpoint_puts: f64, pub checkpoint_storage: f64, pub compactor_gets: f64,

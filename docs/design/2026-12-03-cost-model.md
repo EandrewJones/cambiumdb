@@ -205,7 +205,7 @@ idle cost per namespace-month = (2.628e6 / poll_s) · p_get
 With commit notices from the owner, the in-process engine already knows when slot s landed, so the compactor reads only slots that exist. Each committed segment is GET once by the compactor (one GET per PUT, so +8% on Standard, +3% on Express). A slow fallback poll, `fallback_poll_us`, covers notices lost to a crash or a separate process.
 - Liveness only: a missed notice delays a checkpoint, never safety.
 - The fallback interval bounds how stale a checkpoint can get when notices fail.
-- **Better still, skip the GET.** The owner already holds the encoded segment bytes, so the notice could carry them (an `Arc<Bytes>`) when compactor and owner share a process. The compactor still verifies the CRC and the hash chain, so this trusts nothing new. Compactor GETs then cost 0 in the common case. This keeps the compactor a separate state machine: the notice is an input it may use, and its fallback path is the poll.
+- **Better still, skip the GET.** The owner already holds the encoded segment bytes, so the notice could carry them (an `Arc<Bytes>`) when compactor and owner share a process. The compactor still verifies the CRC and the hash chain, so this trusts nothing new. Compactor GETs for following the log then cost 0 in the common case. The checkpoint's own requests remain: the read-back of each checkpoint, and for a transient build the previous checkpoint and the tail (§5.2 and the note under the §10 preset table). This keeps the compactor a separate state machine: the notice is an input it may use, and its fallback path is the poll.
 
 ### 5.2 Memory: resident (a) against transient (b)
 
@@ -215,7 +215,7 @@ Measured: index memory m_p = 207 B per path and m_o = 78 B per op id. A decoded 
 |---|---|---|
 | memory | Σ over open namespaces of (207·P_i + 78·N_out,i); doubles the owner's | workers × (2 × the largest index + C_max) peak, 0 at rest |
 | CPU per checkpoint | apply tail + `to_checkpoint` and encode: 0.20 µs/path + 0.07 µs/op id | GET C + decode and build 0.50 µs/path + 0.20 µs/op id + apply tail + encode: about 3.5× (a) |
-| requests per checkpoint | 1 LIST + 1 PUT | + 1 GET of C (Express: + C × $0.0006/GB) |
+| requests per checkpoint | 1 LIST + 1 PUT, + 1 read-back GET of C | 1 LIST + 1 PUT + 1 read-back GET of C, + 1 GET of the previous C and one GET per tail segment (Express: + C × $0.0006/GB) |
 | example, 1 M paths | 207 MB resident for ever | 413 MB + 30 MB peak for 0.7 s, then 0 |
 
 **At scale.** 10,000 open namespaces of 100,000 paths each means 10⁹ paths: (a) adds 207 GB of RAM. (b) with 2 workers peaks at 2 × (41 MB + 3 MB) = 88 MB. (a) uses less peak memory than (b) only when Σ M_i < workers × 2 × max M_i: with 2 workers, only when about 4 equal-sized namespaces or fewer are open.

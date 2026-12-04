@@ -6,7 +6,8 @@ use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use cambiumdb_engine::api::{
-    Engine, NamespaceHandle, OpBuilder, OpenError, ReadError, SubmitError, Value, ValueInfo,
+    BucketKind, Engine, EngineConfig, NamespaceHandle, OpBuilder, OpenError, Preset, ReadError,
+    SubmitError, Value, ValueInfo,
 };
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
@@ -95,7 +96,16 @@ impl Storage for TestStorage {
 
 fn engine_with(config: OwnerConfig) -> (Engine, Arc<TestStorage>) {
     let storage = Arc::new(TestStorage::default());
-    (Engine::new(storage.clone(), config), storage)
+    (
+        Engine::with_config(
+            storage.clone(),
+            EngineConfig {
+                owner: config,
+                ..EngineConfig::default()
+            },
+        ),
+        storage,
+    )
 }
 
 fn engine() -> (Engine, Arc<TestStorage>) {
@@ -399,8 +409,8 @@ async fn invalid_namespace_name_is_open_error() {
 #[tokio::test]
 async fn closed_namespace_rejects_submit() {
     let storage = Arc::new(MemoryStorage::new());
-    let e1 = Engine::new(storage.clone(), OwnerConfig::default());
-    let e2 = Engine::new(storage.clone(), OwnerConfig::default());
+    let e1 = Engine::new(storage.clone());
+    let e2 = Engine::new(storage.clone());
     let first = e1.open("shared").await.unwrap();
     seq_of(&first.submit(put("a", b"1")).await.unwrap());
 
@@ -844,7 +854,13 @@ async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
     drop(ns);
     drop(engine);
 
-    let engine = Engine::new(storage.clone(), config);
+    let engine = Engine::with_config(
+        storage.clone(),
+        EngineConfig {
+            owner: config,
+            ..EngineConfig::default()
+        },
+    );
     let ns = engine.open("cold").await.unwrap();
     let timings = ns.recovery_timings().unwrap();
     let names: Vec<&str> = timings.phases.iter().map(|p| p.phase).collect();
@@ -921,4 +937,35 @@ async fn far_future_supplied_id_invalid() {
     ));
     // Nothing was sent: the namespace is still empty.
     assert!(ns.read("c").await.unwrap().is_none());
+}
+
+#[test]
+fn balanced_is_default() {
+    assert_eq!(
+        EngineConfig::preset(Preset::Balanced, BucketKind::Standard).owner,
+        OwnerConfig::default()
+    );
+    assert_eq!(
+        EngineConfig::preset(Preset::Balanced, BucketKind::Express),
+        EngineConfig::default()
+    );
+}
+
+#[test]
+fn latency_first_express_caps_rate() {
+    let c = EngineConfig::preset(Preset::LatencyFirst, BucketKind::Express).owner;
+    assert_eq!(c.window_us, 0);
+    assert_eq!(c.max_put_rate, Some(140));
+    let s = EngineConfig::preset(Preset::LatencyFirst, BucketKind::Standard).owner;
+    assert_eq!((s.window_us, s.max_put_rate), (10_000, None));
+}
+
+#[test]
+fn cost_first_values() {
+    let c = EngineConfig::preset(Preset::CostFirst, BucketKind::Standard).owner;
+    assert_eq!(c.window_us, 500_000);
+    assert_eq!(c.checkpoint.ratio_permille, 1_000);
+    assert_eq!(c.checkpoint.max_segments, 50_000);
+    assert_eq!(c.op_retention_ms, 600_000);
+    assert_eq!(c.checkpoint.keep_checkpoints, 1);
 }

@@ -19,6 +19,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use cambiumdb_core::cost::{BucketKind, Preset};
+
 pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
 
 /// `Txn::read` records each read's version into the op's `reads` (spec section 5.3). Capture is
@@ -469,12 +471,57 @@ pub struct Engine {
     registry: Mutex<HashMap<Namespace, Slot>>,
 }
 
+/// Everything an [`Engine`] is configured with. Safety depends on none of it: every field
+/// changes only how much is batched, what is kept, or how much memory is used.
+///
+/// Start from a preset ([`EngineConfig::preset`]) or the default (Balanced), and change fields
+/// as needed. `docs/operations.md` has the full knob table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// The per-namespace knobs: batching, outcomes, checkpoints, probing. Documented on
+    /// [`OwnerConfig`] and its `checkpoint` policy.
+    pub owner: OwnerConfig,
+    /// The shared content cache's bound.
+    ///
+    /// Unit: bytes. Default: 256 MiB. Safe range: workload-dependent.
+    ///
+    /// Trades: memory against read GETs (each miss is one GET).
+    pub cache_bytes: u64,
+}
+
+impl Default for EngineConfig {
+    /// The Balanced preset.
+    fn default() -> Self {
+        EngineConfig {
+            owner: OwnerConfig::default(),
+            cache_bytes: DEFAULT_CACHE_BYTES,
+        }
+    }
+}
+
+impl EngineConfig {
+    /// The configuration of `preset` on `bucket` (cost model section 10). The values come from
+    /// [`Preset::owner_config`]; this wraps them.
+    pub fn preset(preset: Preset, bucket: BucketKind) -> EngineConfig {
+        EngineConfig {
+            owner: preset.owner_config(bucket),
+            ..EngineConfig::default()
+        }
+    }
+}
+
 impl Engine {
-    pub fn new(storage: Arc<dyn Storage>, config: OwnerConfig) -> Engine {
+    /// An engine with the Balanced configuration.
+    pub fn new(storage: Arc<dyn Storage>) -> Engine {
+        Engine::with_config(storage, EngineConfig::default())
+    }
+
+    /// An engine with `config`.
+    pub fn with_config(storage: Arc<dyn Storage>, config: EngineConfig) -> Engine {
         Engine {
             storage,
-            config,
-            cache: Arc::new(Mutex::new(ContentCache::new(DEFAULT_CACHE_BYTES))),
+            config: config.owner,
+            cache: Arc::new(Mutex::new(ContentCache::new(config.cache_bytes))),
             registry: Mutex::new(HashMap::new()),
         }
     }

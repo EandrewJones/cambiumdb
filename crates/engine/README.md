@@ -10,14 +10,14 @@ This crate is not wired into the CambiumDB service, which still runs Design A. S
 
 ```rust
 use bytes::Bytes;
-use cambiumdb_core::types::{Metadata, Outcome, OwnerConfig, Requirement};
+use cambiumdb_core::types::{Metadata, Outcome, Requirement};
 use cambiumdb_engine::api::{Engine, OpBuilder};
 use cambiumdb_storage::MemoryStorage;
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
-let engine = Engine::new(Arc::new(MemoryStorage::new()), OwnerConfig::default());
+let engine = Engine::new(Arc::new(MemoryStorage::new()));
 let ns = engine.open("workspace-a").await.unwrap();
 
 // One op, two paths, committed atomically.

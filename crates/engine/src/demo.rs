@@ -3,9 +3,16 @@
 //! ```text
 //! cambiumdb-demo walkthrough --backend <B>
 //! cambiumdb-demo bench       --backend <B> --rate <ops/s> --secs <n> --window-ms <w>
+//!                             [--preset <latency|balanced|cost>]
 //! cambiumdb-demo cold-start  --backend <B> --paths <n> [--tail-segments 100] [--tail-bytes 65536]
 //!                             [--repeats 3] [--batch 1000] [--confirm-secs 120]
+//!                             [--preset <latency|balanced|cost>]
 //! ```
+//!
+//! `--preset` (default `balanced`) is the base owner configuration. The bucket kind it is
+//! resolved for comes from the backend: a bucket named `*--x-s3` is Express, anything else
+//! Standard. `bench` then replaces the preset's window with `--window-ms`; `cold-start`
+//! overrides only the checkpoint trigger it needs for seeding.
 //!
 //! `cold-start` reproduces the storage spike's M4: it seeds `--paths` paths, waits until a
 //! checkpoint covering them is confirmed in storage, writes a tail of `--tail-segments`
@@ -25,7 +32,7 @@
 //! A bucket named `*--x-s3` is an S3 Express One Zone directory bucket and uses session auth.
 //!
 //! Each run uses a fresh namespace, so a backend can be reused between runs.
-use crate::api::{Engine, OpBuilder};
+use crate::api::{BucketKind, Engine, EngineConfig, OpBuilder, Preset};
 use bytes::Bytes;
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::keys;
@@ -40,13 +47,13 @@ use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
-const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w>\n  cold-start: --paths <n> [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
+const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w> [--preset <latency|balanced|cost>]\n  cold-start: --paths <n> [--preset <latency|balanced|cost>] [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
 
 pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     let accepts: &[&str] = match *cmd {
         "walkthrough" => &["--backend"],
-        "bench" => &["--backend", "--rate", "--secs", "--window-ms"],
+        "bench" => &["--backend", "--rate", "--secs", "--window-ms", "--preset"],
         "cold-start" => &[
             "--backend",
             "--paths",
@@ -55,11 +62,14 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
             "--repeats",
             "--batch",
             "--confirm-secs",
+            "--preset",
         ],
         other => return Err(format!("unknown command {other:?}\n{USAGE}")),
     };
     let opts = Opts::parse(rest, accepts)?;
-    let storage = backend(opts.get("--backend").ok_or("missing --backend")?)?;
+    let backend_spec = opts.get("--backend").ok_or("missing --backend")?;
+    let storage = backend(backend_spec)?;
+    let base = preset_owner(opts.get("--preset"), backend_spec)?;
     match *cmd {
         "walkthrough" => walkthrough(storage, out).await,
         "bench" => {
@@ -68,6 +78,7 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
                 opts.num("--rate")?,
                 opts.num("--secs")?,
                 opts.num("--window-ms")?,
+                base,
                 out,
             )
             .await
@@ -81,7 +92,7 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
                 batch: opts.opt_num("--batch")?.unwrap_or(1000),
                 confirm_secs: opts.opt_num("--confirm-secs")?.unwrap_or(120),
             };
-            cold_start(storage, args, out).await
+            cold_start(storage, args, base, out).await
         }
         _ => unreachable!("commands are matched above"),
     }
@@ -114,6 +125,27 @@ impl<'a> Opts<'a> {
     fn num(&self, k: &str) -> Res<u64> {
         self.opt_num(k)?.ok_or(format!("missing {k}"))
     }
+}
+
+/// The owner configuration of `--preset` (default `balanced`) for the backend's bucket kind: a
+/// bucket named `*--x-s3` is Express, anything else (including `memory` and `localfs:`) is
+/// Standard.
+fn preset_owner(preset: Option<&str>, backend_spec: &str) -> Res<OwnerConfig> {
+    let preset = match preset {
+        None | Some("balanced") => Preset::Balanced,
+        Some("latency") => Preset::LatencyFirst,
+        Some("cost") => Preset::CostFirst,
+        Some(other) => return Err(format!("unknown preset {other:?} (latency|balanced|cost)")),
+    };
+    let express = backend_spec
+        .strip_prefix("s3:")
+        .is_some_and(|b| b.ends_with("--x-s3"));
+    let bucket = if express {
+        BucketKind::Express
+    } else {
+        BucketKind::Standard
+    };
+    Ok(EngineConfig::preset(preset, bucket).owner)
 }
 
 fn backend(spec: &str) -> Res<Arc<dyn Storage>> {
@@ -155,7 +187,7 @@ fn put(origin: &str, path: &str, content: &str) -> OpBuilder {
 
 async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> {
     let name = fresh_ns("walkthrough");
-    let engine = Engine::new(storage, OwnerConfig::default());
+    let engine = Engine::new(storage);
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     writeln!(out, "namespace {name}\n").map_err(w)?;
 
@@ -286,6 +318,7 @@ async fn bench(
     rate: u64,
     secs: u64,
     window_ms: u64,
+    base: OwnerConfig,
     out: &mut dyn Write,
 ) -> Res<()> {
     if rate == 0 || secs == 0 {
@@ -293,10 +326,10 @@ async fn bench(
     }
     let config = OwnerConfig {
         window_us: window_ms * 1000,
-        ..OwnerConfig::default()
+        ..base
     };
     let name = fresh_ns("bench");
-    let engine = Engine::new(storage.clone(), config);
+    let engine = engine_of(storage.clone(), config);
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     let total = rate * secs;
     let content = Bytes::from(vec![b'x'; 200]);
@@ -422,14 +455,24 @@ async fn commit(ns: &crate::api::NamespaceHandle, op: OpBuilder) -> Res<()> {
     }
 }
 
-fn no_checkpoints() -> OwnerConfig {
+fn engine_of(storage: Arc<dyn Storage>, owner: OwnerConfig) -> Engine {
+    Engine::with_config(
+        storage,
+        EngineConfig {
+            owner,
+            ..EngineConfig::default()
+        },
+    )
+}
+
+fn no_checkpoints(base: &OwnerConfig) -> OwnerConfig {
     OwnerConfig {
         checkpoint: CheckpointPolicy {
             min_segments: u64::MAX,
             max_segments: u64::MAX,
-            ..CheckpointPolicy::default()
+            ..base.checkpoint
         },
-        ..OwnerConfig::default()
+        ..base.clone()
     }
 }
 
@@ -450,7 +493,12 @@ fn median(mut v: Vec<Duration>) -> Option<Duration> {
 
 /// The spike's M4: seed `paths` paths, confirm a checkpoint covering them, write a tail, then
 /// time `repeats` cold opens, each split by recovery phase.
-async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write) -> Res<()> {
+async fn cold_start(
+    storage: Arc<dyn Storage>,
+    a: ColdStart,
+    base: OwnerConfig,
+    out: &mut dyn Write,
+) -> Res<()> {
     const INLINE_MAX: u64 = 16 << 10;
     if a.batch == 0 || a.repeats == 0 {
         return Err("--batch and --repeats must be positive".into());
@@ -460,7 +508,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
 
     // 1. Seed, checkpoints off.
     let t = Instant::now();
-    let engine = Engine::new(storage.clone(), no_checkpoints());
+    let engine = engine_of(storage.clone(), no_checkpoints(&base));
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     let mut written = 0;
     while written < a.paths {
@@ -486,11 +534,11 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
         checkpoint: CheckpointPolicy {
             min_segments: 1,
             max_segments: 1,
-            ..CheckpointPolicy::default()
+            ..base.checkpoint
         },
-        ..OwnerConfig::default()
+        ..base.clone()
     };
-    let engine = Engine::new(storage.clone(), config);
+    let engine = engine_of(storage.clone(), config);
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     commit(&ns, put("cold", "marker", "m")).await?;
     let marker = highest(&*storage, keys::log_prefix(&ns_key))
@@ -522,7 +570,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
 
     // 3. The tail: one op per segment, each of inline puts adding up to `tail_bytes`.
     let puts = a.tail_bytes.div_ceil(INLINE_MAX).max(1);
-    let engine = Engine::new(storage.clone(), no_checkpoints());
+    let engine = engine_of(storage.clone(), no_checkpoints(&base));
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     for k in 0..a.tail_segments {
         let mut op = OpBuilder::new("cold");
@@ -565,7 +613,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
             ckpt_gets: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
         });
-        let engine = Engine::new(counting.clone(), no_checkpoints());
+        let engine = engine_of(counting.clone(), no_checkpoints(&base));
         let t = Instant::now();
         let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
         let open = t.elapsed();
