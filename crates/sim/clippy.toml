@@ -1,0 +1,15 @@
+# std's f64 transcendentals call the platform libm, whose results can differ between targets
+# (native vs wasm), which would break "same seed, same run". The sim library uses the `libm`
+# crate instead. `src/main.rs` opts out with an `allow`.
+disallowed-methods = [
+    { path = "f64::ln", reason = "target-dependent; use libm::log" },
+    { path = "f64::log", reason = "target-dependent; use libm" },
+    { path = "f64::log2", reason = "target-dependent; use libm::log2" },
+    { path = "f64::log10", reason = "target-dependent; use libm::log10" },
+    { path = "f64::exp", reason = "target-dependent; use libm::exp" },
+    { path = "f64::cos", reason = "target-dependent; use libm::cos" },
+    { path = "f64::sin", reason = "target-dependent; use libm::sin" },
+    { path = "f64::tan", reason = "target-dependent; use libm::tan" },
+    { path = "f64::powf", reason = "target-dependent; use libm::pow" },
+    { path = "f64::powi", reason = "target-dependent; use libm::pow" },
+]

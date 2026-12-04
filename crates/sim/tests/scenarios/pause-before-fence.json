@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "run": { "seed": 1, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0 },
+  "overrides": [
+    { "when": { "phase": { "owner": 0, "is": "write_fence" } }, "pause": { "owner": 0, "for_us": 20000000 } }
+  ]
+}

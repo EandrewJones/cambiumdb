@@ -1,7 +1,9 @@
 //! In-memory object store with latency and fault injection that records a conformance trace.
 use crate::faults::{roll, unit, Fault, FaultRates, STALL_MAX_US, STALL_MIN_US};
+use crate::stepping::KeyClass;
 use bytes::Bytes;
 use cambiumdb_core::conformance::TraceEvent;
+use cambiumdb_core::keys;
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::Instant;
 use rand_chacha::rand_core::RngCore;
@@ -60,23 +62,29 @@ impl LatencyProfile {
             (self.get_p50_us, self.get_p99_us)
         };
         let (p50, p99) = (p50.max(1) as f64, p99.max(p50) as f64);
-        let sigma = (p99 / p50).ln() / Z99;
+        // libm, not std: std's ln/exp/cos come from glibc natively and from Rust's libm port on
+        // wasm, and can differ in the last bit. libm everywhere keeps draws identical.
+        let sigma = libm::log(p99 / p50) / Z99;
         // Box-Muller, always two draws.
         let u1 = 1.0 - unit(rng);
         let u2 = unit(rng);
-        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-        ((p50 * (sigma * z).exp()).round() as u64).max(1)
+        let z = libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(std::f64::consts::TAU * u2);
+        ((p50 * libm::exp(sigma * z)).round() as u64).max(1)
     }
 }
 
 /// What the model decided about a request when it was issued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Issued {
+    /// When the reply arrives, counted from the issue: the base latency plus any stall.
     pub latency_us: u64,
+    /// The drawn latency before any stall, which a forced fault keeps.
+    pub base_latency_us: u64,
     pub fault: Fault,
 }
 
-/// How many of each fault the model has injected, counted when the request completes.
+/// How many of each fault the model has injected, counted when the request completes. Faults
+/// a scenario forced count too: the model cannot tell them from drawn ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FaultCounts {
     pub put_lands_but_ambiguous: u64,
@@ -145,7 +153,8 @@ impl StorageModel {
             _ => (false, false),
         };
         let mut fault = roll(&self.faults, rng, is_put, is_ckpt_put);
-        let mut latency_us = self.latency.sample_us(rng, is_put);
+        let base_latency_us = self.latency.sample_us(rng, is_put);
+        let mut latency_us = base_latency_us;
         match fault {
             Fault::Stall => {
                 latency_us += STALL_MIN_US + rng.next_u64() % (STALL_MAX_US - STALL_MIN_US + 1);
@@ -157,7 +166,11 @@ impl StorageModel {
             }
             _ => {}
         }
-        Issued { latency_us, fault }
+        Issued {
+            latency_us,
+            base_latency_us,
+            fault,
+        }
     }
 
     /// Applies the request at its completion time, records the trace event and returns the
@@ -243,6 +256,26 @@ impl StorageModel {
                 StorageResponse::List(Ok(keys))
             }
         }
+    }
+}
+
+/// What a key names, and its number for epoch, log and checkpoint keys.
+pub(crate) fn classify(key: &Key) -> (KeyClass, Option<u64>) {
+    let k = key.as_str();
+    let class = if k.contains("/epoch/") {
+        KeyClass::Epoch
+    } else if k.contains("/log/") {
+        KeyClass::Log
+    } else if k.contains("/ckpt/") {
+        KeyClass::Ckpt
+    } else if k.contains("/blob/") {
+        KeyClass::Blob
+    } else {
+        return (KeyClass::Other, None);
+    };
+    match class {
+        KeyClass::Blob => (class, None),
+        _ => (class, keys::parse_number(key)),
     }
 }
 

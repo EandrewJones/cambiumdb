@@ -77,3 +77,28 @@ pub fn table(cov: &Coverage, zombie: bool, faults: FaultProfile) -> String {
     let _ = writeln!(out, "  pairs: {} distinct", cov.pairs().count());
     out
 }
+
+/// What `find` asks a run to reach: one item, or one transition taken straight after another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Item(Item),
+    Pair(Transition, Transition),
+}
+
+/// Parses an item as [`Item`]'s `Display` writes it (`T21`, `slot:OlderWhileFencing`,
+/// `outcome:Unknown`), or a pair `A>B` of transitions.
+pub fn parse_want(s: &str) -> Result<Want, String> {
+    let item = |name: &str| {
+        Item::all()
+            .into_iter()
+            .find(|i| i.to_string() == name)
+            .ok_or_else(|| format!("unknown item {name:?}"))
+    };
+    match s.split_once('>') {
+        None => item(s).map(Want::Item),
+        Some((a, b)) => match (item(a)?, item(b)?) {
+            (Item::Transition(a), Item::Transition(b)) => Ok(Want::Pair(a, b)),
+            _ => Err(format!("{s:?}: a pair takes two transitions, as T20>T21")),
+        },
+    }
+}

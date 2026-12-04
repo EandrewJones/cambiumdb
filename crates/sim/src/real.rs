@@ -2,16 +2,15 @@
 //! crashes and zombies, then a final recovery on the finished log and the invariant check.
 use crate::faults::FaultRates;
 use crate::invariants::{
-    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, LogChecker, RunContext,
+    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, RunContext,
 };
+use crate::scenario::Scenario;
 use crate::scheduler::{Sim, SimConfig, SimReport};
+use crate::stepping::{OverrideStatus, Run};
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
 use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
-use rand_chacha::rand_core::RngCore;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 /// The namespace every simulated owner serves.
 pub fn namespace() -> Namespace {
@@ -126,43 +125,52 @@ pub struct RealRun {
     pub final_owner: usize,
     /// When that owner started, with the run quiescent.
     pub final_start: Instant,
+    /// Each scenario override's status, in list order.
+    pub overrides: Vec<OverrideStatus>,
 }
 
 impl RealRun {
+    /// A 64-bit FNV-1a hash of everything observable about the run: the report's fields, the
+    /// storage trace, who acked what, the owner instance ids and the final owner. Stable
+    /// across refactors; any change means the run changed. It hashes explicit fields, not
+    /// the `Debug` of [`SimReport`], so fields added to the report later do not move it.
+    pub fn fingerprint(&self) -> u64 {
+        fn feed(h: &mut u64, x: &dyn std::fmt::Debug) {
+            for b in format!("{x:?}").bytes().chain(std::iter::once(b'\n')) {
+                *h = (*h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let r = &self.report;
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        feed(&mut h, &r.steps);
+        feed(&mut h, &r.acks);
+        feed(&mut h, &r.closed);
+        feed(&mut h, &r.notices);
+        feed(&mut h, &r.trace_len);
+        feed(&mut h, &r.fault_counts);
+        feed(&mut h, &r.hit_step_cap);
+        feed(&mut h, &r.crashes);
+        feed(&mut h, &r.pauses);
+        feed(&mut h, &r.resubmits);
+        feed(&mut h, &r.lost);
+        feed(&mut h, &r.violation);
+        feed(&mut h, &self.sim.trace());
+        feed(&mut h, &self.sim.ack_owners());
+        feed(&mut h, &self.instances);
+        feed(&mut h, &self.final_owner);
+        feed(&mut h, &self.final_start);
+        feed(&mut h, &self.sim.owner_count());
+        h
+    }
+
     /// Checks spec section 5.7's invariants 1-10 on this run.
     pub fn check(&self) -> Result<(), InvariantViolation> {
-        let sim = &self.sim;
-        let mut owner_indexes: Vec<_> = sim.dead_machines().iter().map(|m| m.index()).collect();
-        owner_indexes
-            .extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
-        let final_machine = sim.machine(self.final_owner);
-        let slot_outcome = |slot: usize, id: &_| sim.machine(slot).map(|m: &Owner| m.outcome(id));
-        let outcome = |id: &_| final_machine.and_then(|m| m.outcome(id));
-        let ctx = RunContext {
-            ns: &namespace(),
-            submissions: sim.submissions(),
-            ack_owners: sim.ack_owners(),
-            instances: &self.instances,
-            lost: &self.report.lost,
-            owner_indexes,
-            final_owner: final_machine.map(|m| FinalOwner {
-                phase: m.phase_name(),
-                index: m.index(),
-                outcome: &outcome,
-            }),
-            hit_step_cap: self.report.hit_step_cap,
-            slot_outcome: &slot_outcome,
-            per_step: self.report.violation.as_ref(),
-            notices: &self.report.notices,
-            final_slot: self.final_owner,
-            final_start: self.final_start,
-        };
-        check_invariants(
-            sim.storage(),
-            &self.report.acks,
-            &self.report.closed,
-            sim.trace(),
-            &ctx,
+        check_parts(
+            &self.sim,
+            &self.report,
+            &self.instances,
+            self.final_owner,
+            self.final_start,
         )
     }
 
@@ -207,37 +215,53 @@ impl RealRun {
     }
 }
 
-/// Runs the configured simulation to quiescence under the per-step [`LogChecker`], then,
-/// with crashes and pauses off, starts one more
-/// owner on the finished log and runs until it has recovered and gone idle.
-pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
-    let instances = Rc::new(RefCell::new(Vec::new()));
-    let ids = Rc::clone(&instances);
-    let monitor = Box::new(LogChecker::new(namespace()));
-    let mut sim = Sim::with_monitor(
-        cfg,
-        move |now, rng| {
-            let mut id = [0u8; 16];
-            rng.fill_bytes(&mut id);
-            ids.borrow_mut().push(InstanceId(id));
-            Owner::new(owner.clone(), namespace(), InstanceId(id), now)
-        },
-        Some(monitor),
-    );
-    sim.run();
-    sim.set_crash_rate(0.0);
-    sim.set_pause_rate(0.0);
-    let final_start = sim.now();
-    let final_owner = sim.start_owner(final_start);
-    let report = sim.run();
-    let instances = instances.borrow().clone();
-    RealRun {
-        sim,
-        report,
+/// Checks spec section 5.7's invariants 1-10 on a finished run given by its parts, so a
+/// [`Run`] can check before it has built its [`RealRun`].
+pub(crate) fn check_parts(
+    sim: &Sim<Owner>,
+    report: &SimReport,
+    instances: &[InstanceId],
+    final_owner: usize,
+    final_start: Instant,
+) -> Result<(), InvariantViolation> {
+    let mut owner_indexes: Vec<_> = sim.dead_machines().iter().map(|m| m.index()).collect();
+    owner_indexes.extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
+    let final_machine = sim.machine(final_owner);
+    let slot_outcome = |slot: usize, id: &_| sim.machine(slot).map(|m: &Owner| m.outcome(id));
+    let outcome = |id: &_| final_machine.and_then(|m| m.outcome(id));
+    let ctx = RunContext {
+        ns: &namespace(),
+        submissions: sim.submissions(),
+        ack_owners: sim.ack_owners(),
         instances,
-        final_owner,
+        lost: &report.lost,
+        owner_indexes,
+        final_owner: final_machine.map(|m| FinalOwner {
+            phase: m.phase_name(),
+            index: m.index(),
+            outcome: &outcome,
+        }),
+        hit_step_cap: report.hit_step_cap,
+        slot_outcome: &slot_outcome,
+        per_step: report.violation.as_ref(),
+        notices: &report.notices,
+        final_slot: final_owner,
         final_start,
-    }
+    };
+    check_invariants(
+        sim.storage(),
+        &report.acks,
+        &report.closed,
+        sim.trace(),
+        &ctx,
+    )
+}
+
+/// Runs the configured simulation to quiescence under the per-step [`crate::invariants::LogChecker`], then,
+/// with crashes and pauses off, starts one more owner on the finished log and runs until it
+/// has recovered and gone idle. A [`Run`] of the plain scenario, without events, finished.
+pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
+    Run::quiet(Scenario::plain(cfg, owner)).finish()
 }
 
 /// One run of `seed` under `profile`, checked.

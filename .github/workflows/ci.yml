@@ -115,6 +115,27 @@ jobs:
         run: cargo build -p cambiumdb-core --target wasm32-unknown-unknown
       - name: Build cambiumdb-sim library for wasm32
         run: cargo build -p cambiumdb-sim --lib --target wasm32-unknown-unknown
+      - name: Build cambiumdb-wasm for wasm32
+        run: cargo build -p cambiumdb-wasm --target wasm32-unknown-unknown --release
+
+  # The golden fingerprints and the seed-42 event stream must come out byte-identical under wasm,
+  # so the browser page replays a seed exactly like the CLI. wasip1 runs the test harness (the
+  # unknown-unknown target cannot); wasmtime is the runner.
+  wasm-determinism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      - name: Golden tests on wasm32-wasip1
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: cargo test -p cambiumdb-sim --profile sweep --target wasm32-wasip1 --test golden_test
 
   docker:
     runs-on: ubuntu-latest

@@ -204,6 +204,11 @@ impl Owner {
         &self.index
     }
 
+    /// The epoch this owner claimed; `Epoch(0)` until its claim succeeds.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     /// The durable outcome of `op_id`: `Committed` or `Conflict` once the segment recording it
     /// is durable (or was found in the log). `None` for an op that is unknown or still pending,
     /// including one already acked `Unknown` at its deadline that is still being resolved. After

@@ -187,7 +187,7 @@ fn blank_op() -> Op {
 fn stale_completion_after_crash_is_not_delivered_but_effect_applies() {
     // Tag 0 is a put to k/0.
     let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_, _| Mock::new(vec![]));
-    assert!(sim.step()); // the submit; the put is now in flight
+    assert!(sim.advance()); // the submit; the put is now in flight
     assert!(sim.trace().is_empty());
     sim.crash(0, Instant(0));
     assert!(sim.machine(0).is_none());
@@ -200,7 +200,7 @@ fn stale_completion_after_crash_is_not_delivered_but_effect_applies() {
 #[test]
 fn restarted_owner_does_not_receive_dead_owners_responses() {
     let mut sim = Sim::new(cfg(1, 1, FaultRates::none()), |_, _| Mock::new(vec![]));
-    assert!(sim.step());
+    assert!(sim.advance());
     sim.crash(0, Instant(0));
     let fresh = sim.start_owner(Instant(0));
     assert_eq!(fresh, 1);
@@ -235,6 +235,41 @@ fn step_cap_stops_run() {
     let report = sim.run();
     assert_eq!(report.steps, 10);
     assert!(report.hit_step_cap);
+}
+
+#[test]
+fn advance_loop_equals_run() {
+    let mut c = cfg(5, 50, some_faults());
+    c.crash_rate = 0.05;
+    c.pause_rate = 0.05;
+    let mut a = Sim::new(c.clone(), |_, _| Mock::new(vec![]));
+    let mut b = Sim::new(c, |_, _| Mock::new(vec![]));
+    let a_report = a.run();
+    while b.advance() {}
+    assert_eq!(b.report(), a_report);
+    assert_eq!(a.trace(), b.trace());
+}
+
+#[test]
+fn advance_stops_at_cap() {
+    let mut c = cfg(1, 50, FaultRates::none());
+    c.max_steps = 10;
+    let mut sim = Sim::new(c, |_, _| Mock::new(vec![]));
+    let mut n = 0;
+    while sim.advance() {
+        n += 1;
+    }
+    assert_eq!(n, 10);
+    assert!(sim.report().hit_step_cap);
+}
+
+#[test]
+fn advance_after_end_is_false_and_inert() {
+    let mut sim = Sim::new(cfg(2, 20, FaultRates::none()), |_, _| Mock::new(vec![]));
+    while sim.advance() {}
+    let before = sim.report();
+    assert!(!sim.advance());
+    assert_eq!(sim.report(), before);
 }
 
 #[test]
