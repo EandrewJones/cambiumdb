@@ -7,7 +7,10 @@ pub use event::{
     AckOutcome, CheckPoint, Event, FaultName, KeyClass, QuiesceReason, ReplyResult, ReqOp,
     StartCause, Step, SCHEMA_VERSION,
 };
-pub use snapshot::{OverrideState, OverrideStatus};
+pub use snapshot::{
+    AckSummary, CheckpointView, EndCheck, InflightView, InvariantStatus, LogSlot, OverrideState,
+    OverrideStatus, OwnerStatus, OwnerView, Snapshot, Stage, Violation,
+};
 
 use crate::invariants::LogChecker;
 use crate::real::{check_parts, namespace, RealRun};
@@ -18,19 +21,6 @@ use cambiumdb_core::types::{InstanceId, Instant};
 use rand_chacha::rand_core::RngCore;
 use std::cell::RefCell;
 use std::rc::Rc;
-
-/// Where a [`Run`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    /// Each step is one `advance()`. The step where it returns false quiesces the run and
-    /// starts the final owner.
-    Main,
-    /// The final owner recovers on the finished log. The step where `advance()` returns false
-    /// builds the report and runs the end check.
-    Final,
-    /// `step()` returns `None`.
-    Finished,
-}
 
 /// `simulate()` as a stepping session: each [`Run::step`] is one scheduler step, plus the
 /// events it caused. Stepping to the end, or stopping anywhere and calling [`Run::finish`],
@@ -50,6 +40,8 @@ pub struct Run {
     final_owner: usize,
     final_start: Instant,
     report: Option<SimReport>,
+    /// What the events taught it, for [`Run::snapshot`].
+    book: snapshot::Book,
 }
 
 impl Run {
@@ -96,6 +88,7 @@ impl Run {
             final_owner: 0,
             final_start: Instant(0),
             report: None,
+            book: snapshot::Book::default(),
         };
         // The initial owner's starting phase; its `owner_started` is already recorded.
         run.phase_changes();
@@ -165,6 +158,7 @@ impl Run {
                 }
             }
         }
+        self.observe(&events);
         self.n += 1;
         Some(Step {
             n: self.n,

@@ -168,6 +168,9 @@ pub enum Event {
 //   | ambiguous { landed: bool } | transient.  A corrupted checkpoint replies `created`, with planned_fault telling why.
 //   Flattened into reply: {"kind": "reply", …, "result": "ambiguous", "landed": true}.
 // AckOutcome: committed | conflict | not_committed | unknown.
+// phase_changed has from == to when only the epoch moved.
+// A per-step violation (invariant_broken, at per_step) appears again as invariant_broken { at: end }
+//   at the finish, because the end check sees it too.
 ```
 
 `op_id` is the 16-byte id as 32 lowercase hex characters. No payload bytes cross: puts report their size.
@@ -198,6 +201,8 @@ pub struct AckSummary { pub committed: u32, pub conflict: u32, pub not_committed
 pub struct InvariantStatus { pub per_step: Option<Violation>, pub end: EndCheck /* pending | ok | violated { id, detail } */ }
 pub struct OverrideStatus { pub index: usize, pub state: OverrideState /* pending | applied { sim_step } | inapplicable { sim_step, why } */ }
 ```
+
+Enums that carry data in a snapshot (`OwnerStatus`, `EndCheck`, `OverrideState`) are tagged with `"state"`; the unit-only `Stage` is a lowercase string. `OverrideStatus` flattens its state, so it reads `{"index":0,"state":"pending"}`, `{"index":1,"state":"applied","sim_step":7}` or `{"index":2,"state":"inapplicable","sim_step":9,"why":"…"}`. `EndCheck` is `pending` (not finished, or events off), `ok` or `violated { id, detail }`.
 
 A crashed owner's `phase` is the last phase it was seen in. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
 

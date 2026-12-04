@@ -158,6 +158,7 @@ pub enum Event {
         owner: usize,
         until_us: u64,
     },
+    /// `from == to` when only the epoch moved.
     PhaseChanged {
         owner: usize,
         from: String,
@@ -195,6 +196,8 @@ pub enum Event {
     OverrideApplied {
         index: usize,
     },
+    /// A per-step violation is reported again, as `at: end`, when the run finishes: the end
+    /// check sees it too.
     InvariantBroken {
         id: u8,
         detail: String,

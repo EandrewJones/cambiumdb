@@ -145,6 +145,32 @@ struct Slot<M> {
     paused_until: Option<Instant>,
 }
 
+/// One slot's bookkeeping, as [`Sim::slot_view`] reports it.
+pub(crate) struct SlotView {
+    pub closed: bool,
+    /// Submissions delivered and not yet acked.
+    pub open: usize,
+    /// Storage requests issued and not yet completed, stale ones included: `dispatch`
+    /// decrements it on every `StorageDone`.
+    pub inflight: u32,
+    pub paused_until: Option<Instant>,
+    /// False once the slot crashed.
+    pub live_machine: bool,
+}
+
+/// A storage request in the queue, as [`Sim::pending_requests`] reports it.
+pub(crate) struct PendingRequest<'a> {
+    pub owner: usize,
+    pub req: u64,
+    pub request: &'a StorageRequest,
+    pub issued: Instant,
+    pub due: Instant,
+    /// Its owner crashed since it was issued.
+    pub stale: bool,
+    pub fault: Fault,
+    pub forced: bool,
+}
+
 /// Builds a machine at the given time, drawing any randomness it needs (such as a fresh
 /// instance id) from the simulation's RNG.
 type Factory<M> = Box<dyn FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>)>;
@@ -407,6 +433,56 @@ impl<M: StateMachine> Sim<M> {
     /// The first violation the monitor reported, if any.
     pub(crate) fn violation(&self) -> Option<&InvariantViolation> {
         self.violation.as_ref()
+    }
+
+    /// How slot `owner` stands. Panics on a slot that was never started.
+    pub(crate) fn slot_view(&self, owner: usize) -> SlotView {
+        let s = &self.machines[owner];
+        SlotView {
+            closed: s.closed,
+            open: s.open.len(),
+            inflight: s.inflight,
+            paused_until: s.paused_until,
+            live_machine: s.machine.is_some(),
+        }
+    }
+
+    /// Every storage request still in the queue, in the order the queue will deliver them.
+    /// Includes stale ones: the reply is dropped, the effect still happens.
+    pub(crate) fn pending_requests(&self) -> Vec<PendingRequest<'_>> {
+        let mut out: Vec<(u64, PendingRequest<'_>)> = self
+            .queue
+            .iter()
+            .filter_map(|Reverse(q)| match &q.kind {
+                EventKind::StorageDone {
+                    req,
+                    request,
+                    fault,
+                    start,
+                } => Some((
+                    q.seq,
+                    PendingRequest {
+                        owner: q.owner,
+                        req: req.0,
+                        request,
+                        issued: *start,
+                        due: q.time,
+                        stale: self.machines[q.owner].generation != q.generation,
+                        fault: *fault,
+                        // Nothing forces a request yet.
+                        forced: false,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(seq, p)| (p.due, *seq));
+        out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Submissions that never got an ack so far.
+    pub(crate) fn lost_count(&self) -> usize {
+        self.lost.len()
     }
 
     /// Turns event recording on or off. Off, no event is built.
@@ -843,10 +919,19 @@ impl<M: StateMachine> Sim<M> {
 }
 
 /// The key a request names: a list's prefix stands in for it.
-fn request_key(request: &StorageRequest) -> &Key {
+pub(crate) fn request_key(request: &StorageRequest) -> &Key {
     match request {
         StorageRequest::PutIfAbsent { key, .. } | StorageRequest::Get { key, .. } => key,
         StorageRequest::List { prefix } => prefix,
+    }
+}
+
+/// The kind of a request.
+pub(crate) fn request_op(request: &StorageRequest) -> ReqOp {
+    match request {
+        StorageRequest::PutIfAbsent { .. } => ReqOp::Put,
+        StorageRequest::Get { .. } => ReqOp::Get,
+        StorageRequest::List { .. } => ReqOp::List,
     }
 }
 
