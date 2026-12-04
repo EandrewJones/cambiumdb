@@ -80,6 +80,10 @@ pub enum OpenError {
     /// A permanent storage error during recovery.
     #[error("storage error: {0}")]
     Storage(String),
+    /// Log retention deleted history that recovery read, and after `max_recovery_restarts`
+    /// restarts no readable checkpoint covers it.
+    #[error("no readable checkpoint covers the trimmed history")]
+    HistoryTrimmed,
     /// The driver stopped before recovery finished (a panic in the owner or the backend).
     #[error("driver stopped: {0}")]
     Driver(String),
@@ -136,6 +140,7 @@ fn open_error(reason: ClosedBy) -> OpenError {
         ClosedBy::Owner(CloseReason::Fenced) => OpenError::Fenced,
         ClosedBy::Owner(CloseReason::Corrupt(m)) => OpenError::Corrupt(m),
         ClosedBy::Owner(CloseReason::StoragePermanent(m)) => OpenError::Storage(m),
+        ClosedBy::Owner(CloseReason::HistoryTrimmed) => OpenError::HistoryTrimmed,
         ClosedBy::Driver(m) => OpenError::Driver(m),
     }
 }
@@ -927,6 +932,7 @@ fn closed_by(e: OpenError) -> ClosedBy {
         OpenError::Fenced => ClosedBy::Owner(CloseReason::Fenced),
         OpenError::Corrupt(m) => ClosedBy::Owner(CloseReason::Corrupt(m)),
         OpenError::Storage(m) => ClosedBy::Owner(CloseReason::StoragePermanent(m)),
+        OpenError::HistoryTrimmed => ClosedBy::Owner(CloseReason::HistoryTrimmed),
         OpenError::Driver(m) => ClosedBy::Driver(m),
         OpenError::InvalidName(e) => ClosedBy::Driver(e.to_string()),
     }

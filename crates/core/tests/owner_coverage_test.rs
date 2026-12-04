@@ -1,4 +1,4 @@
-//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T26), slot-rule
+//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T27), slot-rule
 //! cases and ack outcomes it reaches, and the transition pairs it takes; the compactor counts
 //! its transitions (C1-C11).
 mod support;
@@ -245,11 +245,12 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 26 + 7 + 5 + 11);
+    assert_eq!(all.len(), 27 + 7 + 5 + 11);
     assert_eq!(all[0], Item::Transition(T1));
-    assert_eq!(all[26], Item::SlotCase(SlotCase::Ours));
-    assert_eq!(all[33], Item::Outcome(OutcomeKind::Committed));
-    assert_eq!(all[38], Item::Compactor(CompactorTransition::C1));
+    assert_eq!(all[26], Item::Transition(T27));
+    assert_eq!(all[27], Item::SlotCase(SlotCase::Ours));
+    assert_eq!(all[34], Item::Outcome(OutcomeKind::Committed));
+    assert_eq!(all[39], Item::Compactor(CompactorTransition::C1));
     assert_eq!(Item::Compactor(CompactorTransition::C10).to_string(), "C10");
     assert!(CompactorTransition::C8.describe().contains("reload"));
     assert_eq!(Item::Transition(T7).to_string(), "T7");
@@ -263,6 +264,80 @@ fn items_list_and_display() {
         OutcomeKind::NotCommitted
     );
     assert!(T26.describe().contains("checkpoint"));
+    assert!(T27.describe().contains("fence slot"));
+}
+
+/// GC deleted `log/2` under `ckpt/2` (summarised), which the owner's listing missed: the fence lands in the
+/// hole, the witness lists `ckpt/2` (T27), and the restart loads it and serves (T3 again).
+#[test]
+fn witness_restart_counts_t27() {
+    let log = build_log(
+        &ns(),
+        &[
+            SegSpec::puts(1, vec![(1, "a", b"a1")]),
+            SegSpec::puts(1, vec![(2, "b", b"b1")]),
+            SegSpec::puts(1, vec![(3, "a", b"a2")]),
+        ],
+    );
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.insert_log(&ns(), &log);
+    let ck2 = replay_all(&log[..2]).to_checkpoint(&ns());
+    let (k2, b2) = (
+        keys::ckpt(&ns(), SegNo(2), ck2.last_seq),
+        encode_checkpoint(&ck2),
+    );
+    let prefix = keys::ckpt_prefix(&ns());
+    s.on(
+        move |r| is_list_of(r, &prefix),
+        Action::Respond(StorageResponse::List(Ok(Vec::new()))),
+    );
+    let slot2 = keys::log(&ns(), SegNo(2));
+    s.on(
+        move |r| is_get_of(r, &slot2),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(
+                keys::sum(&ns(), SegNo(2), ck2.last_seq),
+                Bytes::from_static(b"sum"),
+            );
+            objs.insert(k2, b2);
+            objs.remove(&keys::log(&ns(), SegNo(2)));
+        })),
+    );
+    let owner = s.start(OwnerConfig::default(), &ns(), US);
+    assert_eq!(owner.phase_name(), "serving");
+    assert_eq!(owner.index().last_segment(), SegNo(4));
+    assert_transitions(
+        owner.coverage(),
+        &[(T2, 1), (T3, 2), (T4, 2), (T5, 2), (T7, 1), (T27, 1)],
+    );
+    assert_eq!(owner.coverage().pair(T5, T27), 1);
+    assert_eq!(owner.coverage().pair(T27, T3), 1);
+}
+
+/// With no restarts allowed, the witness closes `HistoryTrimmed`, counted as T24.
+#[test]
+fn history_trimmed_counts_t24() {
+    // ckpt/1 is damaged and log/1 is gone: the fence lands at slot 1, below the checkpoint
+    // (summarised before its damage).
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.insert(
+        keys::sum(&ns(), SegNo(1), Seq(1)),
+        Bytes::from_static(b"sum"),
+    );
+    s.insert(
+        keys::ckpt(&ns(), SegNo(1), Seq(1)),
+        Bytes::from_static(b"CDBC garbage"),
+    );
+    let config = OwnerConfig {
+        max_recovery_restarts: 0,
+        ..OwnerConfig::default()
+    };
+    let owner = s.start(config, &ns(), US);
+    assert_eq!(owner.phase_name(), "closed");
+    assert_transitions(owner.coverage(), &[(T2, 1), (T5, 1), (T24, 1), (T26, 1)]);
+    assert_eq!(owner.coverage().pair(T5, T24), 1);
 }
 
 #[test]

@@ -1821,13 +1821,14 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     }
 }
 
-/// How a close reason reads in events: `fenced`, `corrupt: <why>` or
-/// `storage_permanent: <why>`.
+/// How a close reason reads in events: `fenced`, `corrupt: <why>`, `storage_permanent: <why>`
+/// or `history_trimmed`.
 fn close_reason(reason: &CloseReason) -> String {
     match reason {
         CloseReason::Fenced => "fenced".to_owned(),
         CloseReason::Corrupt(why) => format!("corrupt: {why}"),
         CloseReason::StoragePermanent(why) => format!("storage_permanent: {why}"),
+        CloseReason::HistoryTrimmed => "history_trimmed".to_owned(),
     }
 }
 

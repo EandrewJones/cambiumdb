@@ -16,7 +16,7 @@ The eight findings that matter most, each with the number that matters:
 4. **The #9 compactor's 1 s poll costs $1.05 per idle namespace-month on Standard** (2.6 million GETs). At 10,000 open idle namespaces that is $10,500/month for nothing. An idle owner itself issues no requests (measured: zero in 5 s). Commit notices with a 5-minute fallback poll bring this to $0.0035.
 5. **Retention reclaims much less log than it seems, and bigger batches make it worse.** Under uniform overwrites, the pinned log is H_k × live data, where H_k is the k-th harmonic number and k is ops/segment: 3.8× at k = 25 and 6.8× at k = 500 (simulated; it matches to 1%). Under a Zipf(1) workload it is 10× to 29×. For write-once keys, which are common in agent memory, log retention reclaims nothing at all until values are relocated.
 6. **Compactor memory option (a), a resident second index, does not scale.** An index costs about 207 B per path and 78 B per remembered op id (measured). Option (a) doubles that for every open namespace. Option (b) peaks at workers × 2 × the largest index, plus 3.5× the CPU per checkpoint. On price alone, (a) pays for itself only for a namespace that checkpoints more often than about every 20 s, which the default trigger produces only on Express. Use (b), with a bounded resident cache as the hybrid (§5).
-7. **Opening a namespace is cheap once and expensive in a loop.** An open costs 2 LIST, 2 PUT and (tail + 34) GETs: about $0.00007 on Standard with a 100-segment tail and $0.00043 with a 1,000-segment tail (measured counts). It also leaves an epoch object and a fence segment behind for ever, so `List epoch/` grows by one key per open. More than one open per ~100 commits makes opens a top cost driver.
+7. **Opening a namespace is cheap once and expensive in a loop.** An open costs 3 LIST (one is the fence witness), 2 PUT and (tail + 34) GETs: about $0.00008 on Standard with a 100-segment tail and $0.00044 with a 1,000-segment tail (measured counts, plus the witness). It also leaves an epoch object and a fence segment behind for ever, so `List epoch/` grows by one key per open. More than one open per ~100 commits makes opens a top cost driver.
 8. **The silent deployment costs can exceed the engine's own.** CloudTrail S3 data events cost $1 per million requests. That is 20% of a Standard PUT, 88% of an Express PUT and 33× an Express GET. A NAT gateway adds about $0.045/GB where a free gateway endpoint would do. Bucket versioning turns every GC delete into a delete marker that frees nothing.
 
 The proposed knobs and presets are in §10. The short version: cap PUTs/s per namespace (the window is that knob, made explicit); trigger checkpoints on a ratio of tail to checkpoint size with a segment cap; bound the op-id set by count as well as time; delete old checkpoints by default, independently of log retention; use transient compaction with a memory budget; and use a notice-driven compactor with a slow fallback poll.
@@ -323,9 +323,12 @@ Measured counts per open (§12.3), for a tail of n segments:
 requests = LIST epoch/ (⌈opens_ever / 1000⌉ pages) + PUT epoch
          + LIST ckpt/ (⌈N_ckpt / 1000⌉ pages) + GET ckpt (C bytes)
          + (n + 1) GET log  + probe_window GET misses (32)  + PUT fence
+         + LIST ckpt/ (the fence witness, retention rule 2)
 time     ≈ RTT_list + L + RTT_list + C / BW + 0.5 µs·P + 0.2 µs·N_out
-           + ⌈(n + 32) / 32⌉ · L_get + replay(n) + L
+           + ⌈(n + 32) / 32⌉ · L_get + replay(n) + L + RTT_list
 ```
+
+- The fence witness (#9 PR 3) adds one LIST and one round trip to every open, after the fence lands: $0.000005 on Standard, $0.0000011 on Express, and one `RTT_list` (about 35 ms on Standard). The measured counts and timings (§12.3) predate it; the cost table below includes it, and so does `cost_estimate`.
 
 - BW ≈ 90 MB/s on Standard and 145 MB/s on Express, from the AWS 1 M-path checkpoint GETs.
 - **Check against the AWS cold-start table** (Standard, 1 M paths, 100-segment tail): 35 + 336 + 543 + ⌈133/32⌉ × 20 + 28 ≈ 1,040 ms against 1,079 measured. On Express the tail term predicts 5 × 5 = 25 ms; 25.0 ms was measured.
@@ -334,8 +337,8 @@ Cost per open:
 
 | | Standard | Express |
 |---|---|---|
-| tail 100, C = 2.8 MB | $0.000074 | $0.000010 |
-| tail 1,000 | $0.00043 | $0.000054 (+ C × $0.0006/GB) |
+| tail 100, C = 2.8 MB | $0.000079 | $0.000011 |
+| tail 1,000 | $0.00044 | $0.000055 (+ C × $0.0006/GB) |
 
 - **When opens matter.** An open costs about 15 segment PUTs at a 100-segment tail and 86 at a 1,000-segment tail on Standard. Opens become a top cost when they happen more often than about once per 100 commits: an open per request (serverless), a reopen per batch job, or crash loops. 1 open/s with a 1,000-segment tail is $1,140/month on Standard.
 - **Opens leave permanent objects.** Each open writes `epoch/<e>` and a fence segment, and #9 never deletes either (kept fences and epochs). So `List epoch/` costs ⌈opens_ever/1,000⌉ pages and grows without bound: after 1 M opens every open lists 1,000 pages, $0.005 and about 30 s. Bounding this needs leases (#15). Until then, keep namespaces open rather than reopening them, and say so in the docs.

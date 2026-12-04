@@ -835,6 +835,14 @@ pub fn check_invariants(
             CloseReason::StoragePermanent(m) => {
                 return fail(10, format!("an owner closed StoragePermanent: {m}"))
             }
+            // No profile deletes a log slot yet, so no summary witnesses a deleted slot: a
+            // restart finds the owner's own fence checkpointed and loads it.
+            CloseReason::HistoryTrimmed => {
+                return fail(
+                    2,
+                    "an owner closed HistoryTrimmed, but no log slot was deleted".into(),
+                )
+            }
         }
     }
     // A compactor is never fenced: any close is a bug or a permanent storage error.

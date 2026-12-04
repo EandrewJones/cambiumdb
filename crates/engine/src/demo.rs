@@ -674,7 +674,7 @@ async fn cold_start(
     .map_err(w)?;
 
     // 4. Timed cold opens.
-    let mut rows: Vec<[Option<Duration>; 6]> = vec![];
+    let mut rows: Vec<[Option<Duration>; 7]> = vec![];
     let mut notes = vec![];
     let mut failure = None;
     for r in 0..a.repeats {
@@ -708,6 +708,7 @@ async fn cold_start(
             Some(load.in_handle),
             Some(probe.wall),
             wall("write_fence"),
+            wall("check_fence"),
             Some(open),
         ]);
         notes.push(format!(
@@ -737,22 +738,22 @@ async fn cold_start(
     // 5. Report.
     writeln!(
         out,
-        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | open total (ms) |\n|---|---|---|---|---|---|---|"
+        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | check_fence (ms) | open total (ms) |\n|---|---|---|---|---|---|---|---|"
     )
     .map_err(w)?;
-    let line = |label: &str, row: &[Option<Duration>; 6]| {
+    let line = |label: &str, row: &[Option<Duration>; 7]| {
         let cells: Vec<String> = row.iter().map(|d| ms(*d)).collect();
         format!("| {label} | {} |", cells.join(" | "))
     };
     for (r, row) in rows.iter().enumerate() {
         writeln!(out, "{}", line(&(r + 1).to_string(), row)).map_err(w)?;
     }
-    let med: [Option<Duration>; 6] =
+    let med: [Option<Duration>; 7] =
         std::array::from_fn(|c| median(rows.iter().filter_map(|row| row[c]).collect()));
     writeln!(out, "{}", line("median", &med)).map_err(w)?;
     writeln!(
         out,
-        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build).\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
+        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build); check_fence is the fence witness's List of ckpt/.\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
     )
     .map_err(w)?;
     for n in notes {

@@ -56,16 +56,18 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 
 ## Results
 
-All bounds have 2 owners, 3 slots and 2 ops + 1 resubmit; 4 threads, depth-first, `sweep` profile (debug assertions on), measured 2026-12-04 with the compactor actions. Every PR runs the first two searches (with `thinning_at_two_checkpoints` and `catches_planted_bug`, about 4 min in all locally); the weekly `model-check-full` workflow (`.github/workflows/model-check-full.yml`) runs the third, which combines them, with `--ignored`.
+All bounds have 2 owners, 3 slots and 2 ops + 1 resubmit; 4 threads, depth-first, `sweep` profile (debug assertions on), measured 2026-12-04 with the compactor actions. Every PR runs the first two searches (with `thinning_at_two_checkpoints` and `catches_planted_bug`, about 8 min in all locally since the fence witness); the weekly `model-check-full` workflow (`.github/workflows/model-check-full.yml`) runs the third, which combines them, with `--ignored`.
 
 | Bounds | Test | Unique states | Total | Max depth | Wall time | Peak memory |
 |---|---|---|---|---|---|---|
-| `ci()`: 1 crash, 1 fault, 0 checkpoints | `exhaustive_at_ci_bounds` (every PR) | 18,940,996 | 52,369,209 | 37 | 166 s | |
-| `ci_checkpoints()`: 1 crash, 0 faults, 1 checkpoint | `exhaustive_at_checkpoint_bounds` (every PR) | 7,823,964 | 23,640,359 | 35 | 75 s | |
+| `ci()`: 1 crash, 1 fault, 0 checkpoints | `exhaustive_at_ci_bounds` (every PR) | 27,144,246 | 76,359,109 | 39 | 241 s | |
+| `ci_checkpoints()`: 1 crash, 0 faults, 1 checkpoint | `exhaustive_at_checkpoint_bounds` (every PR) | 21,332,400 | 62,799,303 | 42 | 224 s | |
 | `full()`: 1 crash, 1 fault, 1 checkpoint | `exhaustive_at_full_bounds` (weekly) | 132,325,872 | 428,489,339 | 39 | up to 1,547 s (contended) | 2.44 GB |
-| 1 owner, 0 crashes, 0 faults, 2 checkpoints | `thinning_at_two_checkpoints` (every PR) | 505 | | | under 1 s | |
+| 1 owner, 0 crashes, 0 faults, 2 checkpoints | `thinning_at_two_checkpoints` (every PR) | 1,715 | | | under 1 s | |
 
 The five safety properties and both self-checks hold in each. Every reachability check that a row's bounds allow finds an example there (with no checkpoint, the checkpoint checks pass trivially; the thinning check needs the fourth row's two checkpoints). The whole per-PR test run took 242 s with a peak of 352,796 KiB (about 0.36 GB) resident (re-run 2026-12-04 beside the full search: 326.5 s, 351,552 KiB; the time is inflated by the contention) (`/usr/bin/time`, maximum resident set size); the full search, re-measured on 2026-12-04 with the "an owner loads a checkpoint" flag in the state (4 threads, `prlimit` 4 GB, other tests running beside it, so its time is an upper bound), took 1,546.6 s and peaked at 2,387,024 KiB (about 2.44 GB). The flag raised the full bounds from 110,938,736 to 132,325,872 unique states (+19%), as it raised the checkpoint bounds from 6,658,436 to 7,823,964.
+
+The fence witness (#9 PR 3, Task 25) raised the per-PR counts: `ci()` from 18,940,996 to 27,144,246 unique states (+43%, depth 37 to 39, 166 s to 241 s), the checkpoint bounds from 7,823,964 to 21,332,400 (x2.7, depth 35 to 42, 75 s to 224 s) and the thinning row from 505 to 1,715. Every recovery now lists `ckpt/` once more after its fence lands, and that List interleaves with every other response; with a checkpoint, the compactor can also checkpoint (and summarise) a recovering owner's fence before the witness answers, which adds the `sum/` List and the T27 restart. The per-PR run took 465 s (7.8 min, peak 369,528 KiB resident). The full bounds (weekly) were not re-measured; they will grow by a similar factor.
 
 `ci()` fell from 43,967,668 states to 18,940,996 because owners stopped checkpointing in Task 16, when the compactor took over (first re-measured in Task 19): their checkpoint puts, lists and thinning deletes no longer interleave with every other response. The compactor's checkpoint, which restarted owners then load, multiplies the space about sixfold, hence the split.
 

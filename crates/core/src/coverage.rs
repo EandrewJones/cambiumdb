@@ -9,7 +9,8 @@
 //!
 //! # Transitions
 //!
-//! The names are those of the slice 1 walkthrough's state machine, with the hardening's T26.
+//! The names are those of the slice 1 walkthrough's state machine, with the hardening's T26
+//! and retention's T27 (the fence witness).
 //! `ResolvingSlot`, `Batching`, `WritingBlobs`, `SegmentInFlight` and `AbsorbZombie` are not
 //! `Phase`s of their own: they are the serving and fence phases' sub-states.
 //!
@@ -21,7 +22,7 @@
 //! | T4 | ProbeTail -> ProbeTail | a tail segment replayed (epoch <= ours, CRC and hash link ok) |
 //! | T5 | ProbeTail -> WriteFence | Get of the next slot -> None: end of log; put the fence |
 //! | T6 | ProbeTail -> Closed | replayed segment has a higher epoch (Fenced), or CRC/hash link fails (Corrupt) |
-//! | T7 | WriteFence -> Idle | fence put -> Created (or slot rule finds ours) |
+//! | T7 | WriteFence -> Idle | fence put -> Created (or slot rule finds ours), and the witness shows none |
 //! | T8 | WriteFence -> ResolvingSlot | fence put -> AlreadyExists / Ambiguous / Transient |
 //! | T9 | Idle -> Batching | first submit |
 //! | T10 | Batching -> Batching | further submit |
@@ -38,9 +39,10 @@
 //! | T21 | ResolvingSlot -> AbsorbZombie | slot Get -> older epoch while writing our fence |
 //! | T22 | AbsorbZombie -> WriteFence | older segment replayed; retry fence one slot later |
 //! | T23 | ResolvingSlot -> Closed | newer epoch (Fenced); our epoch other nonce, or older epoch while serving (Corrupt) |
-//! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), or any other close that is neither T6 nor T23 |
+//! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), `HistoryTrimmed`, or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
+//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint is at or above our fence slot; restart |
 //!
 //! # Compactor transitions
 //!
@@ -90,8 +92,16 @@
 //!   like any `Transient` retry, is not a transition.
 //! - **T3** is not recorded when the last listed checkpoint was bad and recovery falls back to
 //!   an empty index: that occurrence is T26 alone.
-//! - **T7** counts both a fence put answered `Created` and the slot rule finding our fence.
-//!   **T20** is only for a batch found by the slot rule; it replaces T15/T25 for that batch.
+//! - **T7** counts both a fence put answered `Created` and the slot rule finding our fence, once
+//!   the fence witness lets it stand (`CheckFence` is the `WriteFence -> Idle` edge's last
+//!   step, not a transition of its own). **T20** is only for a batch found by the slot rule; it
+//!   replaces T15/T25 for that batch.
+//! - **T27** is recorded when the witness restarts recovery: its `ckpt/` List showed a
+//!   checkpoint at or above our fence slot and its `sum/` List a summary there (an unsummarised
+//!   checkpoint lets the fence stand, T7). A restart that re-lists because every checkpoint at
+//!   or above the abandoned fence was bad (each one T26) records nothing more, like a retry,
+//!   though it counts toward `max_recovery_restarts`. The `HistoryTrimmed` close once they are
+//!   used up is T24.
 //! - **T15 / T25** are decided after the batch is acked: T15 when the building batch or the
 //!   submission queue holds ops, T25 otherwise.
 //! - **T9 / T10 / T16** are recorded when an op is added to the building batch (a submission
@@ -102,12 +112,12 @@
 //! - **T18** counts the slot rule's re-put for the fence as well as for a batch.
 //! - **T19** is a slot Get answered `Transient` or `Ambiguous`; a `Permanent` one is T24.
 //! - **T24** is recorded by `close` for every close that is not T6 or T23: a `Permanent`
-//!   storage error in any phase, a response of the wrong kind, and the remaining `Corrupt` or
-//!   `Fenced` closes (a checkpoint whose epoch is ours or newer, a hash-chain failure applying
-//!   our own fence, batch or an absorbed predecessor, an exhausted epoch counter, the
-//!   `CloseOnBadCheckpoint` mutation). The current code has no separate checkpoint `last_seq`
-//!   check: a checkpoint whose `last_seq` disagrees with the tail fails the chain check when
-//!   the tail is replayed, which is T6.
+//!   storage error in any phase, a response of the wrong kind, `HistoryTrimmed`, and the
+//!   remaining `Corrupt` or `Fenced` closes (a checkpoint whose epoch is ours or newer, a
+//!   hash-chain failure applying our own fence, batch or an absorbed predecessor, an exhausted
+//!   epoch counter, the `CloseOnBadCheckpoint` mutation). The current code has no separate
+//!   checkpoint `last_seq` check: a checkpoint whose `last_seq` disagrees with the tail fails
+//!   the chain check when the tail is replayed, which is T6.
 //!
 //! # Slot cases
 //!
@@ -156,14 +166,15 @@ pub enum Transition {
     T24,
     T25,
     T26,
+    T27,
 }
 
 impl Transition {
-    pub const ALL: [Transition; 26] = {
+    pub const ALL: [Transition; 27] = {
         use Transition::*;
         [
             T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19,
-            T20, T21, T22, T23, T24, T25, T26,
+            T20, T21, T22, T23, T24, T25, T26, T27,
         ]
     };
 
@@ -177,7 +188,7 @@ impl Transition {
             T4 => "a tail segment replayed (epoch <= ours, CRC and hash link ok)",
             T5 => "Get of the next slot -> None: end of log; put the fence",
             T6 => "replayed segment has a higher epoch (Fenced), or CRC/hash link fails (Corrupt)",
-            T7 => "fence put -> Created (or slot rule finds ours)",
+            T7 => "fence put -> Created (or slot rule finds ours), and the witness shows none",
             T8 => "fence put -> AlreadyExists / Ambiguous / Transient",
             T9 => "first submit",
             T10 => "further submit",
@@ -206,6 +217,7 @@ impl Transition {
                 "a listed checkpoint is bad (missing, CRC, decode); fall back to an older one \
                  or an empty index (Notice::CheckpointSkipped)"
             }
+            T27 => "a listed checkpoint is at or above our fence slot; restart",
         }
     }
 }

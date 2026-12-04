@@ -329,8 +329,12 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     // and steps (notices, grants, ticks) joined the run, and its draws from the shared random
     // stream moved the owners' timing. With the compactor left out, this seed's owner trace is
     // byte-identical to the one before.
-    assert_eq!(run.report.steps, 502);
-    assert_eq!(run.report.trace_len, 188);
+    // The fence witness then added a `List ckpt/` after each fence ("steps 353, trace 99"):
+    // its latency draw moved the shared random stream, and this seed now starts 2 owners,
+    // not 4, and ends at 31 s, not 71 s. With the witness skipped (`SkipFenceWitness`) the
+    // run is the one before.
+    assert_eq!(run.report.steps, 353);
+    assert_eq!(run.report.trace_len, 99);
 }
 
 mod storage_model_delete {

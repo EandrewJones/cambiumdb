@@ -24,8 +24,9 @@ const SEGMENT_HEADER_BYTES: f64 = 70.0;
 /// Checkpoint bytes per path and per remembered op id (§2).
 const CHECKPOINT_BYTES_PER_PATH: f64 = 30.0;
 const CHECKPOINT_BYTES_PER_OUTCOME: f64 = 20.0;
-/// PUT-class requests per open: LIST `epoch/`, PUT `epoch/`, LIST `ckpt/`, PUT fence (§8).
-const OPEN_PUT_CLASS_REQUESTS: f64 = 4.0;
+/// PUT-class requests per open: LIST `epoch/`, PUT `epoch/`, LIST `ckpt/`, PUT fence, and
+/// the fence witness's LIST `ckpt/` (§8).
+const OPEN_PUT_CLASS_REQUESTS: f64 = 5.0;
 /// Euler–Mascheroni constant, for H_k.
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 

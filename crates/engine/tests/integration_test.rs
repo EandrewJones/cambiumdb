@@ -247,7 +247,7 @@ async fn cold_start_reports_phase_split_and_median() {
         .map(str::trim)
         .skip(1)
         .collect();
-    assert_eq!(cells.len(), 6, "{median}");
+    assert_eq!(cells.len(), 7, "{median}");
     for c in cells {
         assert!(
             c.parse::<f64>().is_ok(),

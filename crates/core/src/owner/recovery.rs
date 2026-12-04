@@ -1,5 +1,32 @@
 //! Recovery, S1-S4 (spec section 5.5): claim an epoch, load the latest checkpoint, probe and
-//! replay the log tail, then write a fence segment.
+//! replay the log tail, then write a fence segment and witness it.
+//!
+//! **The fence witness** (retention spec section 3.2, rule 2). Log retention deletes slots at
+//! or below a checkpoint, so a probe can meet a hole where history was, and our fence then
+//! lands `Created` in deleted history. After the fence lands the owner lists `ckpt/`. GC
+//! deletes a log slot only below an eligible floor (a checkpoint with its summary), and keeps
+//! the newest eligible checkpoint and its summary, so a fence at slot P that landed in a hole
+//! always finds an eligible checkpoint at segment `>= P`. With no checkpoint at or above P
+//! listed, the owner applies the fence and serves (T7).
+//!
+//! A checkpoint at or above P is not proof on its own: a compactor may have checkpointed our
+//! own fence before the witness List ran. So the owner then lists `sum/` and restarts at
+//! `LoadCheckpoint` (T27) only if a summary at or above P exists. A checkpoint without one
+//! cannot have been a floor yet, and P now holds our fence, a kept fence, so no later floor
+//! deletes it. Without this check, a compactor's checkpoint of our fence that was damaged on
+//! its put (never summarised, never loadable) restarts recovery until it closes
+//! `HistoryTrimmed` on a namespace that lost nothing.
+//!
+//! A summary at or above P may still be of our own fence. After a restart the owner therefore:
+//!
+//! - tries only checkpoints at or above the abandoned fence's slot, never older ones, whose
+//!   tail would lead back into the deleted range (and to our own junk fence);
+//! - loads a checkpoint of our own epoch only when it ends at the abandoned fence, by segment
+//!   and hash: then it is history ending at that fence, which was not junk after all;
+//! - when none of those loads, re-lists, as one more restart.
+//!
+//! Every restart counts; once `max_recovery_restarts` have been taken, the next closes
+//! `CloseReason::HistoryTrimmed`.
 use super::state::{FenceState, LoadState, Phase, Purpose, ServingState};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
 use crate::coverage::Transition;
@@ -71,22 +98,11 @@ impl Owner {
             }
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
-                    let mut found: Vec<(SegNo, Seq)> =
-                        keys.iter().filter_map(keys::parse_ckpt).collect();
-                    found.sort_unstable();
-                    found.dedup();
-                    if found.is_empty() {
+                    let found = self.listed_checkpoints(&keys);
+                    if found.is_empty() && self.abandoned.is_none() {
                         self.coverage.record(Transition::T3);
                     }
-                    if let Some((newest, _)) = found.last() {
-                        self.recovered.newest_listed = newest.0;
-                    }
-                    let Phase::LoadCheckpoint(l) = &mut self.phase else {
-                        debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
-                        return;
-                    };
-                    l.remaining = found;
-                    self.try_next_checkpoint();
+                    self.load_from(found);
                 }
             }
             (Purpose::GetCheckpoint(s, seq), StorageResponse::Get(r)) => {
@@ -124,6 +140,16 @@ impl Owner {
             (Purpose::Probe(s), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     self.on_probe(s.0, got);
+                }
+            }
+            (Purpose::ListWitness, StorageResponse::List(r)) => {
+                if let Some(keys) = self.take_read(purpose, request, r) {
+                    self.on_witness(&keys);
+                }
+            }
+            (Purpose::ListWitnessSummaries, StorageResponse::List(r)) => {
+                if let Some(keys) = self.take_read(purpose, request, r) {
+                    self.on_witness_summaries(&keys);
                 }
             }
             // PutSegment and GetSlot go to the slot rule (resolve.rs) before this dispatch.
@@ -200,13 +226,40 @@ impl Owner {
 
     // ---- S2: load the latest checkpoint ---------------------------------------------------
 
-    /// Gets the newest checkpoint not yet tried; with none left, replays from `log/1`.
+    /// The checkpoints a `ckpt/` listing names, ascending and without duplicates, after
+    /// noting the newest for the compactor's seed.
+    fn listed_checkpoints(&mut self, listed: &[crate::storage::Key]) -> Vec<(SegNo, Seq)> {
+        let mut found: Vec<(SegNo, Seq)> = listed.iter().filter_map(keys::parse_ckpt).collect();
+        found.sort_unstable();
+        found.dedup();
+        if let Some((newest, _)) = found.last() {
+            self.recovered.newest_listed = self.recovered.newest_listed.max(newest.0);
+        }
+        found
+    }
+
+    /// Starts loading from `found` (ascending), dropping those below an abandoned fence.
+    fn load_from(&mut self, mut found: Vec<(SegNo, Seq)>) {
+        if let Some((floor, _)) = self.abandoned {
+            found.retain(|&(s, _)| s >= floor);
+        }
+        let Phase::LoadCheckpoint(l) = &mut self.phase else {
+            debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
+            return;
+        };
+        l.remaining = found;
+        self.try_next_checkpoint();
+    }
+
+    /// Gets the newest checkpoint not yet tried. With none left, replays from `log/1`; after a
+    /// restart, when that would lead back into deleted history, restarts again instead.
     fn try_next_checkpoint(&mut self) {
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
             debug_assert!(false, "try_next_checkpoint outside LoadCheckpoint");
             return;
         };
         match l.remaining.pop() {
+            None if self.abandoned.is_some() => self.restart(false),
             None => self.start_probe(Index::empty()),
             Some((s, seq)) => self.send(
                 Purpose::GetCheckpoint(s, seq),
@@ -228,7 +281,11 @@ impl Owner {
         };
         let ck = classify_checkpoint(&self.ns, s, seq, got.as_deref())
             .map_err(|reason| CkptError::Bad(kind, reason))?;
-        self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
+        // History ending at the fence a restart abandoned: a compactor checkpointed it.
+        let our_fence = self.abandoned == Some((ck.segment, ck.last_hash));
+        if !(our_fence && ck.epoch == self.epoch) {
+            self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
+        }
         Ok(Index::from_checkpoint(&ck))
     }
 
@@ -377,9 +434,92 @@ impl Owner {
         self.send(Purpose::PutSegment(f.slot), request);
     }
 
-    /// Our fence is durable: apply it and start serving.
+    /// Our fence is durable: witness it before serving (see the module docs).
     pub(super) fn fence_landed(&mut self) {
         let Phase::WriteFence(f) = &self.phase else {
+            return;
+        };
+        let f = f.clone();
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::SkipFenceWitness) {
+            self.enter(Phase::CheckFence(f));
+            return self.serve_on_fence();
+        }
+        self.enter(Phase::CheckFence(f));
+        self.send(
+            Purpose::ListWitness,
+            StorageRequest::List {
+                prefix: keys::ckpt_prefix(&self.ns),
+            },
+        );
+    }
+
+    /// The witness's `ckpt/` listing. No checkpoint at or above our fence's slot: the fence
+    /// stands. Otherwise ask whether one of those is eligible (summarised).
+    fn on_witness(&mut self, listed: &[crate::storage::Key]) {
+        let Phase::CheckFence(f) = &self.phase else {
+            return;
+        };
+        let slot = f.slot;
+        let found = self.listed_checkpoints(listed);
+        if found.iter().any(|&(s, _)| s >= slot) {
+            self.send(
+                Purpose::ListWitnessSummaries,
+                StorageRequest::List {
+                    prefix: keys::sum_prefix(&self.ns),
+                },
+            );
+        } else {
+            self.serve_on_fence();
+        }
+    }
+
+    /// The witness's `sum/` listing: a summary at or above our fence's slot means history may
+    /// have been deleted there, so recovery restarts (T27); none lets the fence stand.
+    fn on_witness_summaries(&mut self, listed: &[crate::storage::Key]) {
+        let Phase::CheckFence(f) = &self.phase else {
+            return;
+        };
+        let (slot, hash) = (f.slot, f.hash);
+        if listed
+            .iter()
+            .filter_map(keys::parse_sum)
+            .any(|(s, _)| s >= slot)
+        {
+            self.abandoned = Some((slot, hash));
+            self.restart(true);
+        } else {
+            self.serve_on_fence();
+        }
+    }
+
+    /// Restarts recovery at `LoadCheckpoint` with a fresh List (`witnessed`: on the witness's
+    /// word, T27; otherwise after the checkpoints at or above the abandoned fence all failed);
+    /// or, with `max_recovery_restarts` taken, closes `HistoryTrimmed`.
+    fn restart(&mut self, witnessed: bool) {
+        if self.restarts >= self.config.max_recovery_restarts {
+            return self.close(CloseReason::HistoryTrimmed);
+        }
+        self.restarts += 1;
+        if witnessed {
+            self.coverage.record(Transition::T27);
+        }
+        // The compactor's seed describes the final pass only.
+        self.recovered.checkpoint = 0;
+        self.recovered.checkpoint_bytes = 0;
+        self.recovered.tail_bytes = 0;
+        self.enter(Phase::LoadCheckpoint(LoadState::default()));
+        self.send(
+            Purpose::ListCheckpoints,
+            StorageRequest::List {
+                prefix: keys::ckpt_prefix(&self.ns),
+            },
+        );
+    }
+
+    /// The witness shows no checkpoint at or above our fence: apply it and start serving.
+    fn serve_on_fence(&mut self) {
+        let Phase::CheckFence(f) = &self.phase else {
             return;
         };
         let (slot, segment, hash, bytes) = (f.slot, f.segment.clone(), f.hash, f.bytes.clone());

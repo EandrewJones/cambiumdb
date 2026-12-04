@@ -20,11 +20,12 @@ pub const DEFAULT_STALL_US: u64 = 31_000_000;
 pub const MAX_DELAY_US: u64 = 86_400_000_000;
 
 /// The phase names a trigger may wait for.
-pub const PHASES: [&str; 6] = [
+pub const PHASES: [&str; 7] = [
     "claim_epoch",
     "load_checkpoint",
     "probe_tail",
     "write_fence",
+    "check_fence",
     "serving",
     "closed",
 ];

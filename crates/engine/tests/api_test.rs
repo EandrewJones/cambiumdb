@@ -868,7 +868,8 @@ async fn recovery_timings_cover_each_recovery_phase() {
             "claim_epoch",
             "load_checkpoint",
             "probe_tail",
-            "write_fence"
+            "write_fence",
+            "check_fence"
         ]
     );
     for span in &timings.phases {
@@ -911,7 +912,8 @@ async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
             "claim_epoch",
             "load_checkpoint",
             "probe_tail",
-            "write_fence"
+            "write_fence",
+            "check_fence"
         ]
     );
     assert_eq!(

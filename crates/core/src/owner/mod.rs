@@ -50,6 +50,9 @@ pub enum CloseReason {
     Fenced,
     Corrupt(String),
     StoragePermanent(String),
+    /// Recovery restarted `max_recovery_restarts` times and still found no readable checkpoint
+    /// covering the log history that retention deleted (spec section 3.2, rule 2).
+    HistoryTrimmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -153,6 +156,13 @@ pub struct Owner {
     coverage: Coverage,
     /// What recovery loaded and read, for [`Owner::compactor_seed`].
     recovered: Recovered,
+    /// Recovery restarts so far (T27 and the re-lists after it); at `max_recovery_restarts`
+    /// the next one closes `HistoryTrimmed` instead.
+    restarts: u32,
+    /// The slot and hash of the fence the last restart abandoned. Recovery after a restart
+    /// tries only checkpoints at or above that slot, and a checkpoint of our epoch is history
+    /// only when it ends at exactly this fence.
+    abandoned: Option<(SegNo, [u8; 32])>,
 }
 
 /// What recovery loaded and read: the seed of the compactor started beside the owner. It never
@@ -253,6 +263,8 @@ impl Owner {
             pacing: Pacing::default(),
             coverage: Coverage::default(),
             recovered: Recovered::default(),
+            restarts: 0,
+            abandoned: None,
         }
     }
 
@@ -271,7 +283,8 @@ impl Owner {
         }
     }
 
-    /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `serving` or `closed`.
+    /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `check_fence`, `serving`
+    /// or `closed`.
     pub fn phase_name(&self) -> &'static str {
         self.phase.name()
     }

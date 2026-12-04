@@ -43,6 +43,9 @@ pub enum Mutation {
     /// GC eligibility counts every listed checkpoint, summarised or not, so a checkpoint
     /// whose pins are unknown can become the floor.
     GcUsesUnsummarisedFloor,
+    /// The owner serves as soon as its fence lands, without the fence witness's `ckpt/` List,
+    /// so a fence put into a hole that log retention made is served as history.
+    SkipFenceWitness,
 }
 
 thread_local! {

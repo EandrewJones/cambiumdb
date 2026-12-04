@@ -195,8 +195,8 @@ fn idle_namespace_costs_its_fallback_poll() {
     }
 }
 
-/// Cost model §8: one open with a 100-segment tail costs about $0.000074 on Standard (2 LIST,
-/// 2 PUT, and 134 GETs). The estimate takes the mean tail, half the segments between
+/// Cost model §8: one open with a 100-segment tail costs about $0.000079 on Standard (3 LIST,
+/// the fence witness's included, 2 PUT, and 134 GETs). The estimate takes the mean tail, half the segments between
 /// checkpoints, so a 200-segment trigger gives a 100-segment tail. Opens are additive, and
 /// each namespace pays its own.
 #[test]
@@ -206,7 +206,7 @@ fn opens_cost_their_requests() {
     i.checkpoint.max_segments = 200;
     i.opens_per_month = 1.0;
     let one = cost_estimate(&i).opens;
-    assert_within_5pct("one open", one, 0.000074);
+    assert_within_5pct("one open", one, 0.000079);
     i.opens_per_month = 10.0;
     i.namespaces = 3;
     assert!((cost_estimate(&i).opens - 30.0 * one).abs() < 1e-12);

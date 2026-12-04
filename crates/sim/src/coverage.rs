@@ -21,7 +21,9 @@ use std::fmt::Write;
 /// (2026-12-04), so the gate size stands: the rarest is still about 7. With compactors writing
 /// the checkpoints (a replacement's checkpoint is now the compactor's), the same seeds reach
 /// T24 17, 65 and 9 times; the rarest compactor item, C8 (a load after a racing checkpoint),
-/// 16, 5498 and 20 times (2026-12-04).
+/// 16, 5498 and 20 times (2026-12-04). With the fence witness, T27 (reached without log
+/// retention when a compactor checkpoints and summarises a recovering owner's fence before its
+/// witness List runs) is reached 19, 64 and 26 times, and T24 19, 109 and 29 (2026-12-04).
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.

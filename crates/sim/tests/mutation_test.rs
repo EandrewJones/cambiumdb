@@ -288,6 +288,45 @@ fn wrote_a_checkpoint(run: &real::RealRun) -> bool {
     has_ever(run, "/ckpt/")
 }
 
+/// Some compactor put a checkpoint whose previous request on `ckpt/` or `sum/` (by start
+/// time, as invariant 5 orders them) was not a `List ckpt/`: the mutation changed what the
+/// compactor sent.
+fn checkpoint_put_without_list(run: &real::RealRun) -> bool {
+    use cambiumdb_core::storage::StorageRequest;
+    use cambiumdb_sim::scheduler::Actor;
+    let request_key = |r: &StorageRequest| match r {
+        StorageRequest::PutIfAbsent { key, .. }
+        | StorageRequest::Get { key, .. }
+        | StorageRequest::Delete { key } => key.clone(),
+        StorageRequest::List { prefix } => prefix.clone(),
+    };
+    let mut by: std::collections::BTreeMap<usize, Vec<&cambiumdb_core::conformance::TraceEvent>> =
+        Default::default();
+    for (e, a) in run.sim.trace().iter().zip(run.sim.trace_actors()) {
+        let key = request_key(&e.req);
+        let k = key.as_str();
+        if let Actor::Compactor(c) = a {
+            if k.contains("/ckpt/") || k.contains("/sum/") {
+                by.entry(*c).or_default().push(e);
+            }
+        }
+    }
+    by.into_values().any(|mut events| {
+        events.sort_by_key(|e| e.start);
+        events.iter().enumerate().any(|(i, e)| {
+            let StorageRequest::PutIfAbsent { key, .. } = &e.req else {
+                return false;
+            };
+            key.as_str().contains("/ckpt/")
+                && !events[..i]
+                    .iter()
+                    .rev()
+                    .find(|p| !matches!(&p.req, StorageRequest::PutIfAbsent { key: k, .. } if k == key))
+                    .is_some_and(|p| matches!(&p.req, StorageRequest::List { prefix } if prefix.as_str().ends_with("/ckpt/")))
+        })
+    })
+}
+
 fn has_ever(run: &real::RealRun, kind: &str) -> bool {
     run.sim
         .storage()
@@ -301,15 +340,18 @@ fn catches_compactor_skips_list_before_checkpoint() {
     // Two compactors race on the one namespace, with checkpoint damage. Without step 3's List
     // a compactor puts its checkpoint without looking for one at or above it, which the
     // protocol check of invariant 5 reports: each checkpoint put must follow, in its
-    // compactor's own requests, a `List ckpt/` that showed nothing at or above it.
-    // Measured: 100/100.
+    // compactor's own requests, a `List ckpt/` that showed nothing at or above it. A put
+    // straight after the load's own List (nothing read in between) is the same request
+    // pattern with or without the mutation, so only a put after some other request can bite
+    // (seed 12 has only the former since the fence witness moved its timing).
+    // Measured: 99/99.
     let c = run_mutated_with(
         Mutation::CompactorSkipsListBeforeCheckpoint,
         0..100,
         false,
         FaultProfile::CheckpointDamage,
         |cfg| cfg.compactors.count = 2,
-        |clean, _| wrote_a_checkpoint(clean),
+        |clean, mutated| wrote_a_checkpoint(clean) && checkpoint_put_without_list(mutated),
     );
     assert!(c.eligible >= 90, "eligible {}", c.eligible);
     assert_eq!(c.caught, c.eligible);

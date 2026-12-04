@@ -1,7 +1,8 @@
 //! The owner's phases and the bookkeeping each one carries.
 //!
-//! Recovery walks `ClaimEpoch -> LoadCheckpoint -> ProbeTail -> WriteFence -> Serving`; any phase
-//! may end in `Closed`, which is terminal. Entering a phase forgets every outstanding request and
+//! Recovery walks `ClaimEpoch -> LoadCheckpoint -> ProbeTail -> WriteFence -> CheckFence ->
+//! Serving`, and `CheckFence` may restart it at `LoadCheckpoint` (T27); any phase may end in
+//! `Closed`, which is terminal. Entering a phase forgets every outstanding request and
 //! retry timer of the previous one, so a late response to an abandoned request is ignored.
 use crate::storage::StorageRequest;
 use crate::tail::TailReader;
@@ -20,6 +21,10 @@ pub(crate) enum Phase {
     ProbeTail(TailReader),
     /// S4: put our empty fence segment at the next slot.
     WriteFence(FenceState),
+    /// The fence witness: our fence landed; list `ckpt/` (and, if that shows a checkpoint at or
+    /// above the fence, `sum/`) before applying it. A summarised checkpoint at or above its
+    /// slot means the history we read may have been deleted under us (spec section 3.2).
+    CheckFence(FenceState),
     /// S5-S8: group commit (see `commit`).
     Serving(Box<ServingState>),
     Closed,
@@ -32,6 +37,7 @@ impl Phase {
             Phase::LoadCheckpoint(_) => "load_checkpoint",
             Phase::ProbeTail(_) => "probe_tail",
             Phase::WriteFence(_) => "write_fence",
+            Phase::CheckFence(_) => "check_fence",
             Phase::Serving(_) => "serving",
             Phase::Closed => "closed",
         }
@@ -61,6 +67,11 @@ pub(crate) enum Purpose {
     PutBlob([u8; 32]),
     /// The slot rule's Get after a non-`Created` segment put.
     GetSlot(SegNo),
+    /// The fence witness's List of `ckpt/`.
+    ListWitness,
+    /// The fence witness's List of `sum/`, after `ckpt/` showed a checkpoint at or above the
+    /// fence.
+    ListWitnessSummaries,
 }
 
 /// A request to (re)issue once `due` has passed.
