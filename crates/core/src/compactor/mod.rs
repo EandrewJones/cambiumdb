@@ -129,6 +129,23 @@ impl Default for CompactorConfig {
     }
 }
 
+/// What the namespace's owner learnt in recovery, so a compactor started beside it begins
+/// counting from there ([`Compactor::new_seeded`]) instead of building at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompactorSeed {
+    /// The checkpoint recovery loaded (`SegNo(0)` for none).
+    pub checkpoint: SegNo,
+    /// C: its encoded size (0 for none).
+    pub checkpoint_bytes: u64,
+    /// The newest checkpoint recovery listed, loaded or not (it may have been bad).
+    pub newest_listed: SegNo,
+    /// The highest slot known to have landed: the owner's last segment.
+    pub head: SegNo,
+    /// Encoded bytes of the slots after `checkpoint` that recovery read. A lower bound: an
+    /// undercount only delays a checkpoint.
+    pub tail_bytes: u64,
+}
+
 /// Estimated memory of a resident index, measured (cost model section 5): per path and per
 /// remembered op id.
 const BYTES_PER_PATH: u64 = 207;
@@ -174,10 +191,36 @@ impl Compactor {
         ns: Namespace,
         now: Instant,
     ) -> (Compactor, Vec<CompactorOutput>) {
-        let mut c = Compactor {
+        let mut c = Compactor::blank(config, ns, now, Phase::Waiting);
+        c.coverage.record_compactor(C1);
+        (c, vec![CompactorOutput::WantGrant])
+    }
+
+    /// Creates a compactor that starts idle from `seed`, what the owner's recovery found: it
+    /// counts the tail since the loaded checkpoint and asks for a grant only when the trigger
+    /// is due (at once if it already is). Its first build loads from storage as usual.
+    pub fn new_seeded(
+        config: CompactorConfig,
+        ns: Namespace,
+        now: Instant,
+        seed: CompactorSeed,
+    ) -> (Compactor, Vec<CompactorOutput>) {
+        let mut c = Compactor::blank(config, ns, now, Phase::Idle);
+        c.tail.reset(seed.checkpoint.0, seed.checkpoint_bytes);
+        c.tail.landed(seed.head.0, Some(seed.tail_bytes));
+        c.newest_checkpoint = seed.checkpoint.0.max(seed.newest_listed.0);
+        c.restart_poll_timer();
+        c.maybe_want_grant();
+        c.arm();
+        let initial = c.outbox.drain(..).collect();
+        (c, initial)
+    }
+
+    fn blank(config: CompactorConfig, ns: Namespace, now: Instant, phase: Phase) -> Compactor {
+        Compactor {
             config,
             ns,
-            phase: Phase::Waiting,
+            phase,
             now,
             index: None,
             ahead: Ahead::default(),
@@ -192,9 +235,7 @@ impl Compactor {
             armed: None,
             backoff: Backoff::new(),
             coverage: Coverage::default(),
-        };
-        c.coverage.record_compactor(C1);
-        (c, vec![CompactorOutput::WantGrant])
+        }
     }
 
     /// The estimated memory kept between grants: the resident index (207 B per path plus 78 B

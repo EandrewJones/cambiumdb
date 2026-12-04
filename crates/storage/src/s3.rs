@@ -81,10 +81,13 @@ impl S3Config {
 
 pub struct S3Storage {
     store: AmazonS3,
+    /// Kept to build an independent client (`Storage::independent_client`).
+    cfg: S3Config,
 }
 
 impl S3Storage {
     pub fn new(cfg: S3Config) -> Result<Self, StorageError> {
+        let kept = cfg.clone();
         let express = cfg.express || is_directory_bucket(&cfg.bucket);
         let mut b = AmazonS3Builder::new()
             .with_bucket_name(cfg.bucket)
@@ -117,7 +120,7 @@ impl S3Storage {
         let store = b
             .build()
             .map_err(|e| StorageError::Permanent(e.to_string()))?;
-        Ok(S3Storage { store })
+        Ok(S3Storage { store, cfg: kept })
     }
 }
 
@@ -271,6 +274,12 @@ impl S3Storage {
 
 #[async_trait::async_trait]
 impl Storage for S3Storage {
+    /// A second `S3Storage` from the same config: its own HTTP client and connection pool.
+    fn independent_client(&self) -> Option<std::sync::Arc<dyn Storage>> {
+        let s = S3Storage::new(self.cfg.clone()).ok()?;
+        Some(std::sync::Arc::new(s))
+    }
+
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
         match req {
             StorageRequest::PutIfAbsent { key, bytes } => {
@@ -304,6 +313,24 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn independent_client_is_a_second_client() {
+        let s = S3Storage::new(S3Config {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            endpoint: Some("http://127.0.0.1:1".into()),
+            allow_http: true,
+            access_key: Some("k".into()),
+            secret_key: Some("s".into()),
+            session_token: None,
+            express: false,
+            request_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert!(s.independent_client().is_some());
+        assert!(crate::MemoryStorage::new().independent_client().is_none());
     }
 
     #[test]

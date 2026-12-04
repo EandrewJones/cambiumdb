@@ -6,7 +6,7 @@
 //! which the owner's driver feeds every committed segment. Reads take the entry from the owner's index and fetch its bytes from
 //! storage through the engine's shared content cache. Every object the cache holds is written
 //! once (put-if-absent), so cached bytes never go stale.
-use crate::compaction::CompactionPool;
+use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
@@ -493,9 +493,11 @@ pub struct EngineConfig {
     /// Default: `Some(CompactorConfig::default())`.
     pub compactor: Option<CompactorConfig>,
     /// Compaction worker threads, each running a current-thread tokio runtime; at most this
-    /// many checkpoint builds run at once. 0 runs the compactors as tasks on the runtime that
-    /// opens the namespace, one build at a time (for tests with a paused clock, or an
-    /// application that wants no extra threads).
+    /// many checkpoint builds run at once.
+    ///
+    /// 0 is for tests and embedding only: the compactors then run as tasks on the runtime that
+    /// opens the namespace, one build at a time, so a build's CPU work runs beside the owners
+    /// (tests use it with tokio's paused clock).
     ///
     /// Unit: threads. Default: 1. Safe range: 1 to cores/2.
     ///
@@ -543,16 +545,33 @@ impl Default for EngineConfig {
 /// Assumed host memory when it cannot be read (`/proc/meminfo` is Linux-only).
 const FALLBACK_HOST_MEMORY_BYTES: u64 = 8 << 30;
 
-/// The host's total memory from `/proc/meminfo`; [`FALLBACK_HOST_MEMORY_BYTES`] elsewhere.
+/// The memory this process may use: the host's total from `/proc/meminfo`, capped by the
+/// cgroup v2 limit (`/sys/fs/cgroup/memory.max`) when that is a number (a container);
+/// [`FALLBACK_HOST_MEMORY_BYTES`] where neither can be read.
 fn host_memory_bytes() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
+    let total = std::fs::read_to_string("/proc/meminfo")
         .ok()
-        .and_then(|s| {
-            let line = s.lines().find(|l| l.starts_with("MemTotal:"))?;
-            let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-            Some(kib * 1024)
-        })
-        .unwrap_or(FALLBACK_HOST_MEMORY_BYTES)
+        .and_then(|s| mem_total_bytes(&s));
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| cgroup_limit_bytes(&s));
+    match (total, limit) {
+        (Some(t), Some(l)) => t.min(l),
+        (Some(m), None) | (None, Some(m)) => m,
+        (None, None) => FALLBACK_HOST_MEMORY_BYTES,
+    }
+}
+
+/// `MemTotal` of a `/proc/meminfo` text, in bytes.
+fn mem_total_bytes(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// A cgroup v2 `memory.max`: a byte count, or `max` (no limit, `None`).
+fn cgroup_limit_bytes(memory_max: &str) -> Option<u64> {
+    memory_max.trim().parse().ok()
 }
 
 impl EngineConfig {
@@ -593,28 +612,38 @@ impl Opener {
         }
     }
 
-    /// Starts an owner, and its compactor, and waits for recovery to finish.
+    /// Starts an owner and waits for recovery to finish, then starts its compactor seeded
+    /// from what recovery found, so the open costs no second recovery.
     async fn start(&self, ns: &Namespace) -> Result<Live, OpenError> {
         let clock = Arc::new(SystemClock::new());
         let instance = InstanceId(rand::random());
         let (owner, initial) = Owner::new(self.owner.clone(), ns.clone(), instance, clock.now());
         let storage = self.storage.clone();
         // The driver owns the compactor's handle: when the owner stops, so does its compactor.
-        let driver = match (&self.pool, self.compactor) {
-            (Some(pool), Some(config)) => Driver::spawn_with_sink(
-                owner,
-                initial,
-                storage,
-                clock,
-                Owner::phase_name,
-                Box::new(pool.start(ns.clone(), config)),
+        // Segments committed before the compactor starts (the fence) wait in the handle.
+        let (driver, inbox) = match (&self.pool, self.compactor) {
+            (Some(_), Some(_)) => {
+                let (handle, inbox) = CompactorHandle::new();
+                let driver = Driver::spawn_with_sink(
+                    owner,
+                    initial,
+                    storage,
+                    clock,
+                    Owner::phase_name,
+                    Box::new(handle),
+                );
+                (driver, Some(inbox))
+            }
+            _ => (
+                Driver::spawn_with_phases(owner, initial, storage, clock, Owner::phase_name),
+                None,
             ),
-            _ => Driver::spawn_with_phases(owner, initial, storage, clock, Owner::phase_name),
         };
         let mut delay = OPEN_POLL_START;
-        loop {
-            match driver.query(|o| o.phase_name()).await {
-                Ok("serving") => break,
+        let seed = loop {
+            let probe = driver.query(|o| (o.phase_name(), o.compactor_seed())).await;
+            match probe {
+                Ok(("serving", seed)) => break seed,
                 // Recovering, or closed with the driver not yet stopped: look again.
                 Ok(_) => {
                     tokio::time::sleep(delay).await;
@@ -622,6 +651,9 @@ impl Opener {
                 }
                 Err(e) => return Err(open_error(query_closed(e).reason)),
             }
+        };
+        if let (Some(pool), Some(config), Some(inbox)) = (&self.pool, self.compactor, inbox) {
+            pool.start(ns.clone(), config, Some(seed), inbox);
         }
         Ok(Live { driver })
     }
@@ -1195,6 +1227,15 @@ mod tests {
 
     fn key(n: u8) -> CacheKey {
         (Key::new(format!("k{n}")).unwrap(), None)
+    }
+
+    #[test]
+    fn memory_from_meminfo_and_cgroup() {
+        let meminfo = "MemTotal:       16384000 kB\nMemFree:         1000 kB\n";
+        assert_eq!(mem_total_bytes(meminfo), Some(16_384_000 * 1024));
+        assert_eq!(mem_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(cgroup_limit_bytes("4294967296\n"), Some(4 << 30));
+        assert_eq!(cgroup_limit_bytes("max\n"), None);
     }
 
     #[test]

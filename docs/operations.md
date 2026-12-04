@@ -21,7 +21,7 @@ let engine = Engine::with_config(storage, config);
 | `Balanced` (the default) | The defaults in the table below. |
 | `CostFirst` | Window 500 ms. Checkpoint ratio 1 with at most 50,000 segments between checkpoints. Op window 10 min. Keep 1 checkpoint. Fallback poll 1 h. |
 
-`EngineConfig::preset` sizes latency-first's `compactor_memory_bytes` (RAM/8) from the host's total memory as `/proc/meminfo` reports it, taking 8 GiB where it cannot be read. Every preset runs one compaction worker.
+`EngineConfig::preset` sizes latency-first's `compactor_memory_bytes` (RAM/8) from the host's total memory as `/proc/meminfo` reports it, capped by a cgroup v2 `memory.max` limit, taking 8 GiB where neither can be read. Every preset runs one compaction worker.
 
 Predicted request cost per preset, bucket kind and load is in cost model §10. To price your own workload and settings, call `cambiumdb_core::cost::cost_estimate` with a `CostInputs` and a `Prices` table (`Prices::us_list_2026_12(BucketKind)`). It is a pure function that implements the cost model's formulas and reproduces its preset table within 5%.
 
@@ -83,7 +83,9 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 | `idle_close_after` | duration | none | at least 10 × the open time | memory of idle namespaces against open cost (the next call reopens) |
 | `cache_bytes` | B | 256 MiB | workload-dependent | memory against read GETs (each miss is one GET) |
 
-`compactor_workers: 0` runs the compactors as tasks on the runtime that opens the namespace, one build at a time, instead of on worker threads (tests use it with tokio's paused clock).
+`compactor_workers: 0` is for tests and embedding only: the compactors then run as tasks on the runtime that opens the namespace, one build at a time, so builds share the owners' threads (tests use it with tokio's paused clock).
+
+A compactor starts once its owner serves, seeded from the owner's recovery, so an open does not rebuild the index a second time: the compactor asks for a build only when its checkpoint trigger is due. On S3 the compaction workers use their own client and connection pool.
 
 ### Coming later
 

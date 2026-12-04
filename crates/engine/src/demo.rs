@@ -19,10 +19,10 @@
 //! `cold-start` reproduces the storage spike's M4: it seeds `--paths` paths, waits until a
 //! checkpoint covering them is confirmed in storage, writes a tail of `--tail-segments`
 //! segments of about `--tail-bytes` each, then opens the namespace `--repeats` times with a
-//! fresh engine and reports the open time split by recovery phase, with the median. Only the
-//! confirming step runs a compactor (checkpointing every segment); seeding, the tail and the
-//! timed opens run none, so the checkpoint is the one confirmed and the opens' requests are
-//! the owner's alone.
+//! fresh engine and reports the open time split by recovery phase, with the median. Seeding and
+//! the tail run no compactor, so the confirmed checkpoint (written by a compactor that
+//! checkpoints every segment) is the newest; the timed opens run the preset's compactor, as a
+//! real open does. Its requests are counted with the owner's, as of when `open` returns.
 //!
 //! `<B>` is `memory`, `localfs:<dir>` or `s3:<bucket>`. The S3 backend reads its settings from
 //! the environment:
@@ -666,7 +666,7 @@ async fn cold_start(
             ckpt_gets: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
         });
-        let engine = engine_of(counting.clone(), no_compactor(&base));
+        let engine = engine_of(counting.clone(), base.clone());
         let t = Instant::now();
         let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
         let open = t.elapsed();

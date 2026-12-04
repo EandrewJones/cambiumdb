@@ -20,6 +20,9 @@ struct Seen {
     kind: &'static str,
     key: String,
     thread: String,
+    /// Which client sent it: "" for the one the engine was given, "independent" for the one
+    /// `Split::independent_client` hands out.
+    client: &'static str,
 }
 
 /// MemoryStorage that counts every request and records each one's kind, key and thread.
@@ -61,9 +64,8 @@ impl Recording {
     }
 }
 
-#[async_trait::async_trait]
-impl Storage for Recording {
-    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+impl Recording {
+    async fn execute_as(&self, client: &'static str, req: StorageRequest) -> StorageResponse {
         let (kind, key) = match &req {
             StorageRequest::Get { key, .. } => ("get", key.as_str()),
             StorageRequest::PutIfAbsent { key, .. } => ("put", key.as_str()),
@@ -75,8 +77,36 @@ impl Storage for Recording {
             kind,
             key: key.to_string(),
             thread: std::thread::current().name().unwrap_or("").to_string(),
+            client,
         });
         self.inner.execute(req).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for Recording {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        self.execute_as("", req).await
+    }
+}
+
+/// A client over one `Recording` that hands out an independent second client, like S3.
+struct Split {
+    rec: Arc<Recording>,
+    name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl Storage for Split {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        self.rec.execute_as(self.name, req).await
+    }
+
+    fn independent_client(&self) -> Option<Arc<dyn Storage>> {
+        Some(Arc::new(Split {
+            rec: self.rec.clone(),
+            name: "independent",
+        }))
     }
 }
 
@@ -355,10 +385,12 @@ async fn zero_budget_evicts_every_release() {
     let engine = Engine::with_config(
         storage.clone(),
         EngineConfig {
+            compactor: Some(every_segment(2)),
             compactor_workers: 0,
             ..EngineConfig::default()
         },
     );
+    // Its fence makes the tail 1 segment: due at once, so it builds an index of 0 bytes.
     let _h = engine.open("empty").await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
     let s = engine.compaction_stats().unwrap();
@@ -449,4 +481,94 @@ async fn idle_close_after_closes_and_reopens() {
     let h2 = engine.open("sleepy").await.unwrap();
     assert!(h2.read("b").await.unwrap().is_some());
     assert_eq!(storage.keys(keys::epoch_prefix(&name)).await.len(), 2);
+}
+
+/// The workers use the storage's independent client (a second connection pool on S3); the
+/// owner keeps the one the engine was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workers_use_an_independent_client() {
+    let rec = Arc::new(Recording::default());
+    let engine = Engine::with_config(
+        Arc::new(Split {
+            rec: rec.clone(),
+            name: "",
+        }),
+        EngineConfig {
+            compactor: Some(every_segment(2)),
+            ..EngineConfig::default()
+        },
+    );
+    let h = engine.open("split").await.unwrap();
+    for i in 0..3 {
+        h.submit(put("a", &i.to_string())).await.unwrap();
+    }
+    let name = ns("split");
+    wait_for(30, "a checkpoint", async || {
+        !rec.keys(keys::sum_prefix(&name)).await.is_empty()
+    })
+    .await;
+    let seen = rec.seen();
+    assert!(!seen.is_empty());
+    for s in &seen {
+        let by_worker = s.thread.starts_with("cambiumdb-compactor");
+        assert_eq!(by_worker, s.client == "independent", "{s:?}");
+    }
+}
+
+/// Opening a namespace whose tail is below the trigger costs one recovery, not two: the
+/// compactor, seeded from the owner's recovery, sends nothing (no List or Get of `ckpt/`, no
+/// tail reads) through the open, a commit and the close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_below_the_trigger_issues_no_compactor_request() {
+    let storage = Arc::new(Recording::default());
+    // A history with a checkpoint: three commits, each checkpointed.
+    {
+        let engine = Engine::with_config(
+            storage.clone(),
+            EngineConfig {
+                compactor: Some(every_segment(2)),
+                ..EngineConfig::default()
+            },
+        );
+        let h = engine.open("seeded").await.unwrap();
+        for i in 0..3 {
+            h.submit(put("a", &i.to_string())).await.unwrap();
+        }
+        let name = ns("seeded");
+        let last = storage.keys(keys::log_prefix(&name)).await.len() as u64;
+        let want = keys::ckpt(&name, SegNo(last)).as_str().to_string();
+        wait_for(30, "the newest checkpoint", async || {
+            storage.keys(keys::ckpt_prefix(&name)).await.contains(&want)
+        })
+        .await;
+        wait_for(30, "the pool idle", async || {
+            let s = engine.compaction_stats().unwrap();
+            s.granted == 0 && s.queued == 0
+        })
+        .await;
+    }
+    let before = storage.seen().len();
+
+    // The default trigger (100 segments) is far away.
+    let engine = Engine::new(storage.clone());
+    let h = engine.open("seeded").await.unwrap();
+    h.submit(put("b", "1")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stats = engine.compaction_stats().unwrap();
+    assert_eq!((stats.compactors, stats.grants), (1, 0), "{stats:?}");
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let after: Vec<Seen> = storage.seen()[before..].to_vec();
+    let by_compactor: Vec<&Seen> = after
+        .iter()
+        .filter(|s| s.thread.starts_with("cambiumdb-compactor"))
+        .collect();
+    assert!(by_compactor.is_empty(), "{by_compactor:?}");
+    let ckpt_gets = after
+        .iter()
+        .filter(|s| s.kind == "get" && s.key.contains("/ckpt/"))
+        .count();
+    assert_eq!(ckpt_gets, 1, "the owner's recovery only: {after:?}");
+    assert_eq!(engine.compaction_stats().unwrap().compactors, 0);
 }

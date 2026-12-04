@@ -155,6 +155,18 @@ fn recovers_index_from_checkpoint_plus_tail() {
     assert_eq!(fence.header.prev_hash, log[4].hash);
     assert_eq!(fence.header.first_seq, Seq(want.last_seq().0 + 1));
     assert_eq!(fence.header.last_seq, want.last_seq());
+
+    // The seed of the compactor started beside it: ckpt/3, the tail 4..=5 and the fence.
+    let fence_bytes = s.objects[&keys::log(&ns(), SegNo(6))].len() as u64;
+    let seed = owner.compactor_seed();
+    assert_eq!(seed.checkpoint, SegNo(3));
+    assert_eq!(seed.checkpoint_bytes, encode_checkpoint(&ck3).len() as u64);
+    assert_eq!(seed.newest_listed, SegNo(3));
+    assert_eq!(seed.head, SegNo(6));
+    assert_eq!(
+        seed.tail_bytes,
+        log[3..].iter().map(|b| b.bytes.len() as u64).sum::<u64>() + fence_bytes
+    );
 }
 
 fn many(n: usize) -> Vec<SegSpec> {

@@ -81,6 +81,9 @@ impl Owner {
                     if found.is_empty() {
                         self.coverage.record(Transition::T3);
                     }
+                    if let Some(newest) = found.last() {
+                        self.recovered.newest_listed = newest.0;
+                    }
                     let Phase::LoadCheckpoint(l) = &mut self.phase else {
                         debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
                         return;
@@ -91,9 +94,12 @@ impl Owner {
             }
             (Purpose::GetCheckpoint(s), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
+                    let len = got.as_ref().map_or(0, |b| b.len() as u64);
                     match self.load_checkpoint(s, got) {
                         Ok(index) => {
                             self.coverage.record(Transition::T3);
+                            self.recovered.checkpoint = s.0;
+                            self.recovered.checkpoint_bytes = len;
                             self.start_probe(index)
                         }
                         #[cfg(feature = "mutation-testing")]
@@ -322,6 +328,7 @@ impl Owner {
         self.index
             .apply_chained(&seg, segment_hash(bytes))
             .map_err(|e| corrupt(e.reason))?;
+        self.recovered.tail_bytes += bytes.len() as u64;
         self.backoff.reset();
         self.coverage.record(Transition::T4);
         Ok(())
@@ -383,6 +390,7 @@ impl Owner {
             return self.close(corrupt(e.reason));
         }
         self.coverage.record(Transition::T7);
+        self.recovered.tail_bytes += bytes.len() as u64;
         self.outbox.push_back(Output::Committed {
             segment: slot,
             bytes,

@@ -56,6 +56,12 @@ impl Storage for Arc<dyn Storage> {
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
         (**self).execute(req).await
     }
+
+    // Method lookup on an `Arc<dyn Storage>` finds this impl first: forward, or the default
+    // would hide the backend's own client.
+    fn independent_client(&self) -> Option<Arc<dyn Storage>> {
+        (**self).independent_client()
+    }
 }
 
 fn key(prefix: &str, name: &str) -> Key {

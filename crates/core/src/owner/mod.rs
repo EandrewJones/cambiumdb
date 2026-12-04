@@ -17,6 +17,7 @@ mod resolve;
 mod state;
 
 use crate::backoff::Backoff;
+use crate::compactor::CompactorSeed;
 use crate::coverage::{Coverage, SlotCase, Transition};
 use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
@@ -150,6 +151,31 @@ pub struct Owner {
     pacing: Pacing,
     /// Transitions, slot cases and outcomes reached (counted with the `coverage` feature).
     coverage: Coverage,
+    /// What recovery loaded and read, for [`Owner::compactor_seed`].
+    recovered: Recovered,
+}
+
+/// What recovery loaded and read: the seed of the compactor started beside the owner. It never
+/// changes what the owner does, so it takes no part in equality or hashing (two owners that
+/// differ only here behave alike, and the model checker keeps merging them).
+#[derive(Debug, Clone, Copy, Default)]
+struct Recovered {
+    checkpoint: u64,
+    checkpoint_bytes: u64,
+    newest_listed: u64,
+    tail_bytes: u64,
+}
+
+impl PartialEq for Recovered {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Recovered {}
+
+impl std::hash::Hash for Recovered {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 impl Owner {
@@ -226,6 +252,22 @@ impl Owner {
             deadlines: VecDeque::new(),
             pacing: Pacing::default(),
             coverage: Coverage::default(),
+            recovered: Recovered::default(),
+        }
+    }
+
+    /// What recovery found, for a compactor started beside this owner
+    /// ([`Compactor::new_seeded`](crate::compactor::Compactor::new_seeded)): the checkpoint it
+    /// loaded and its size, the newest checkpoint listed, the bytes of the tail it read (and
+    /// its fence), and the last segment now. Meaningful once serving.
+    pub fn compactor_seed(&self) -> CompactorSeed {
+        let r = self.recovered;
+        CompactorSeed {
+            checkpoint: SegNo(r.checkpoint),
+            checkpoint_bytes: r.checkpoint_bytes,
+            newest_listed: SegNo(r.newest_listed),
+            head: self.index.last_segment(),
+            tail_bytes: r.tail_bytes,
         }
     }
 

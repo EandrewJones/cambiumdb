@@ -13,6 +13,13 @@
 //!   recently granted compactors holding an index until the total is within
 //!   `compactor_memory_bytes`. A budget of 0 is pure transient: the compactor that released is
 //!   always evicted, even when its index estimates 0 bytes.
+//! - **Starting.** A compactor starts once its owner serves, seeded from the owner's recovery
+//!   (`Owner::compactor_seed`), so an open costs no second recovery: it asks for a grant only
+//!   when its checkpoint trigger is due. Notices the owner commits before then wait in the
+//!   handle's channel.
+//! - **Storage.** The workers use their own client (`Storage::independent_client`, a second
+//!   S3 connection pool), so the owner's requests never ride a connection that a worker's
+//!   runtime drives while it is busy building.
 //! - **Lifetime.** A compactor stops when its handle is dropped or stopped (the owner's driver
 //!   owns the handle, so the compactor stops with the owner). A stopped or closed compactor
 //!   gives back its grant and leaves the queue.
@@ -21,7 +28,9 @@
 //! feeds the response back and sleeps until the compactor's next wake-up.
 use crate::driver::{panic_message, Clock, CommittedSink, SystemClock};
 use bytes::Bytes;
-use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput, CompactorOutput};
+use cambiumdb_core::compactor::{
+    Compactor, CompactorConfig, CompactorInput, CompactorOutput, CompactorSeed,
+};
 use cambiumdb_core::owner::{Notice, StateMachine};
 use cambiumdb_core::storage::StorageResponse;
 use cambiumdb_core::types::{Instant, Namespace, ReqId, SegNo};
@@ -55,6 +64,9 @@ pub struct CompactionStats {
     pub resident_bytes: u64,
     /// The largest `resident_bytes` seen right after a release and its evictions.
     pub max_resident_after_release: u64,
+    /// Compactors that closed on their own (a permanent storage error, a bad encoding). They
+    /// are not restarted: the namespace writes no checkpoints until it is reopened.
+    pub closed: u64,
 }
 
 enum Msg {
@@ -162,10 +174,12 @@ impl PoolState {
             sends.push((id, Msg::Evict));
         }
         while self.total_resident() > self.memory_bytes {
+            // A compactor holding a grant is building: its index is not resident, whatever
+            // it last reported.
             let Some(&victim) = self
                 .resident
                 .iter()
-                .filter(|(_, b)| **b > 0)
+                .filter(|(c, b)| **b > 0 && !self.slots.contains(&Some(**c)))
                 .map(|(c, _)| c)
                 .min_by_key(|c| self.granted_at.get(c).copied().unwrap_or(0))
             else {
@@ -254,6 +268,11 @@ impl CompactionPool {
         storage: Arc<dyn Storage>,
     ) -> CompactionPool {
         let workers: Vec<Worker> = (0..workers).map(spawn_worker).collect();
+        // Worker threads get their own client; on the caller's runtime the owner's will do.
+        let storage = match workers.is_empty() {
+            true => storage,
+            false => storage.independent_client().unwrap_or(storage),
+        };
         CompactionPool {
             shared: Arc::new(Shared {
                 state: Mutex::new(PoolState::new(workers.len(), memory_bytes)),
@@ -264,17 +283,24 @@ impl CompactionPool {
         }
     }
 
-    /// Starts `ns`'s compactor. It asks for its first grant at once. Must be called within a
+    /// Starts the compactor of `inbox`'s handle for `ns`, seeded from its owner's recovery
+    /// (`None`: it asks for a grant at once and builds from storage). Must be called within a
     /// tokio runtime when the pool has no worker threads.
-    pub(crate) fn start(&self, ns: Namespace, config: CompactorConfig) -> CompactorHandle {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(crate) fn start(
+        &self,
+        ns: Namespace,
+        config: CompactorConfig,
+        seed: Option<CompactorSeed>,
+        inbox: Inbox,
+    ) {
+        let Inbox { tx, rx } = inbox;
         let worker = {
             let mut next = self.shared.next_worker.lock().unwrap();
             let w = *next;
             *next = (w + 1) % self.shared.workers.len().max(1);
             w
         };
-        let id = self.shared.state.lock().unwrap().join(tx.clone(), worker);
+        let id = self.shared.state.lock().unwrap().join(tx, worker);
         let task = Task {
             id,
             ns: ns.clone(),
@@ -284,12 +310,11 @@ impl CompactionPool {
             in_flight: FuturesUnordered::new(),
             wake: None,
         };
-        let run = task.run(config);
+        let run = task.run(config, seed);
         match self.shared.workers.get(worker) {
             Some(w) => drop(w.handle.spawn(run)),
             None => drop(tokio::spawn(run)),
         }
-        CompactorHandle { tx }
     }
 
     pub(crate) fn stats(&self) -> CompactionStats {
@@ -324,7 +349,20 @@ pub(crate) struct CompactorHandle {
     tx: mpsc::UnboundedSender<Msg>,
 }
 
+/// The receiving end of a [`CompactorHandle`], until `CompactionPool::start` runs a compactor
+/// on it. Messages sent before then wait in the channel; dropped unstarted, they are dropped.
+pub(crate) struct Inbox {
+    tx: mpsc::UnboundedSender<Msg>,
+    rx: mpsc::UnboundedReceiver<Msg>,
+}
+
 impl CompactorHandle {
+    /// A handle whose compactor starts later, on the returned inbox.
+    pub(crate) fn new() -> (CompactorHandle, Inbox) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (CompactorHandle { tx: tx.clone() }, Inbox { tx, rx })
+    }
+
     /// Slot `segment` landed holding `bytes`.
     pub(crate) fn notify(&self, segment: SegNo, bytes: Bytes) {
         let _ = self.tx.send(Msg::Committed(segment, bytes));
@@ -379,13 +417,16 @@ enum Flow {
 }
 
 impl Task {
-    async fn run(mut self, config: CompactorConfig) {
+    async fn run(mut self, config: CompactorConfig, seed: Option<CompactorSeed>) {
         let leave = LeaveGuard {
             id: self.id,
             pool: self.pool.clone(),
         };
         let clock = SystemClock::new();
-        let (mut machine, initial) = Compactor::new(config, self.ns.clone(), clock.now());
+        let (mut machine, initial) = match seed {
+            Some(seed) => Compactor::new_seeded(config, self.ns.clone(), clock.now(), seed),
+            None => Compactor::new(config, self.ns.clone(), clock.now()),
+        };
         let mut flow = Flow::Go;
         for out in initial {
             flow = self.apply(out);
@@ -495,6 +536,10 @@ impl Task {
             CompactorOutput::Closed { reason } => {
                 // The owner goes on; this namespace writes no checkpoints until it reopens.
                 tracing::error!(ns = self.ns.as_str(), ?reason, "compactor closed");
+                self.pool.update(|s| {
+                    s.stats.closed += 1;
+                    vec![]
+                });
                 return Flow::Stop;
             }
         }
@@ -595,6 +640,20 @@ mod tests {
         p.want(b);
         assert_eq!(evicts(&p.release(b, 300)), vec![a, b]);
         assert_eq!(p.stats().max_resident_after_release, 240);
+    }
+
+    #[test]
+    fn eviction_skips_a_compactor_holding_a_grant() {
+        // a on worker 0, b on worker 1; budget 250.
+        let (mut p, ids) = pool(2, 250, &[0, 1]);
+        let (a, b) = (ids[0], ids[1]);
+        p.want(b);
+        p.release(b, 100);
+        p.want(b); // b builds again, still reported at 100 bytes
+        p.want(a);
+        // 300 > 250. b was granted longest ago but is building: a, the only idle index, goes.
+        assert_eq!(evicts(&p.release(a, 200)), vec![a]);
+        assert_eq!(p.stats().resident_bytes, 100);
     }
 
     #[test]

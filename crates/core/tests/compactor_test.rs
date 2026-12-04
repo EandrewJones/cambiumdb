@@ -4,7 +4,9 @@ mod support;
 
 use bytes::Bytes;
 use cambiumdb_core::checkpoint_policy::{CheckpointPolicy, TriggerState};
-use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput, CompactorOutput};
+use cambiumdb_core::compactor::{
+    Compactor, CompactorConfig, CompactorInput, CompactorOutput, CompactorSeed,
+};
 use cambiumdb_core::encoding::{
     decode_checkpoint, decode_summary, encode_checkpoint, encode_summary,
 };
@@ -61,6 +63,15 @@ impl Harness {
 
     fn start(&mut self, config: CompactorConfig) -> Compactor {
         let (mut c, initial) = Compactor::new(config, ns(), self.now);
+        for out in initial {
+            self.accept(out);
+        }
+        self.settle(&mut c);
+        c
+    }
+
+    fn start_seeded(&mut self, config: CompactorConfig, seed: CompactorSeed) -> Compactor {
+        let (mut c, initial) = Compactor::new_seeded(config, ns(), self.now, seed);
         for out in initial {
             self.accept(out);
         }
@@ -1406,4 +1417,88 @@ fn poll_answered_while_waiting_arms_no_past_wake() {
         .collect();
     assert!(past.is_empty(), "wake-ups in the past: {past:?}");
     assert_eq!(c.phase_name(), "waiting");
+}
+
+/// Seeded from the owner's recovery (checkpoint 2 of 1,000 bytes, head 4), a compactor with a
+/// 5-segment trigger issues no request and asks for no grant until the trigger is due; then it
+/// builds and writes as usual.
+#[test]
+fn seeded_compactor_waits_until_due() {
+    let mut h = Harness::new();
+    let log = log_of(8);
+    h.store_log(&log[..4]);
+    let ck = h.store_checkpoint(&log, 2);
+    let seed = CompactorSeed {
+        checkpoint: SegNo(2),
+        checkpoint_bytes: ck,
+        newest_listed: SegNo(2),
+        head: SegNo(4),
+        tail_bytes: bytes_of(&log[2..4]),
+    };
+    let config = CompactorConfig {
+        checkpoint: CheckpointPolicy {
+            ratio_permille: 1_000_000,
+            min_segments: 5,
+            max_segments: 5,
+            ..CheckpointPolicy::default()
+        },
+        ..config()
+    };
+    let mut c = h.start_seeded(config, seed);
+    assert_eq!(c.phase_name(), "idle");
+    assert!(h.issued.is_empty(), "{:?}", h.issued);
+    assert_eq!(h.want_grants, 0);
+    assert_eq!(
+        c.trigger_state(),
+        TriggerState {
+            tail_segments: 2,
+            tail_bytes: bytes_of(&log[2..4]),
+            last_checkpoint_bytes: ck,
+        }
+    );
+    assert_eq!(c.known_tail(), SegNo(4));
+    assert!(h.wake.is_some(), "the fallback poll is armed");
+
+    // Notices at and below the head count nothing; 5 and 6 do, short of the trigger.
+    h.store_log(&log[4..7]);
+    h.input(&mut c, committed(&log[3], true));
+    for b in &log[4..6] {
+        h.input(&mut c, committed(b, true));
+    }
+    h.settle(&mut c);
+    assert!(h.issued.is_empty(), "{:?}", h.issued);
+    assert_eq!(h.want_grants, 0);
+    assert_eq!(c.trigger_state().tail_segments, 4);
+
+    // Slot 7 makes the tail 5: it asks, builds from storage and writes ckpt/7.
+    h.input(&mut c, committed(&log[6], true));
+    h.settle(&mut c);
+    assert_eq!(h.want_grants, 1);
+    assert!(h.objects.contains_key(&ckpt_key(7)), "{:?}", h.issued);
+    assert!(h.closed.is_none());
+}
+
+/// A seed already past the trigger asks for a grant at once.
+#[test]
+fn seeded_compactor_due_at_start_asks_at_once() {
+    let log = log_of(3);
+    let seed = CompactorSeed {
+        checkpoint: SegNo(0),
+        checkpoint_bytes: 0,
+        newest_listed: SegNo(0),
+        head: SegNo(3),
+        tail_bytes: bytes_of(&log),
+    };
+    let (_, initial) = Compactor::new_seeded(every(1), ns(), Instant(0), seed);
+    assert!(initial.contains(&CompactorOutput::WantGrant), "{initial:?}");
+    // Below a listed checkpoint nothing is due, whatever the tail.
+    let seed = CompactorSeed {
+        newest_listed: SegNo(5),
+        ..seed
+    };
+    let (_, initial) = Compactor::new_seeded(every(1), ns(), Instant(0), seed);
+    assert!(
+        !initial.contains(&CompactorOutput::WantGrant),
+        "{initial:?}"
+    );
 }
