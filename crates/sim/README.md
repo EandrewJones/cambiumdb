@@ -26,59 +26,59 @@ Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standar
 
 The pause rate (0.03 per step, in `real::sim_config`) is set high enough that pauses during recovery and just before a fence reach T6, T21, T22 and T24 without `--zombie`; at 0.005 none of them occurred in 2000 seeds.
 
-Counts for seeds 0..10000, `s3-standard` (2026-12-04; 23 s, 33 s and 24 s wall on 2 jobs, release speed):
+Counts for seeds 0..10000, `s3-standard` (2026-12-04; 22 s, 30 s and 22 s wall on 2 jobs, release speed):
 
 | Item | standard | --zombie | --faults checkpoint-damage |
 |---|---:|---:|---:|
-| T1 | 5903 | 22718 | 5583 |
-| T2 | 46616 | 109151 | 46070 |
-| T3 | 46152 | 108132 | 44454 |
-| T4 | 344202 | 1055109 | 293372 |
-| T5 | 44789 | 104686 | 44273 |
-| T6 | 132 | 576 | 175 |
-| T7 | 42872 | 96792 | 42441 |
-| T8 | 6608 | 86728 | 6341 |
-| T9 | 22709 | 56089 | 23157 |
-| T10 | 755557 | 1105428 | 766006 |
-| T11 | 14226 | 15187 | 14176 |
-| T12 | 113215 | 153163 | 112842 |
-| T13 | 1013 | 1144 | 1007 |
-| T14 | 13886 | 14885 | 13842 |
-| T15 | 102742 | 110104 | 101893 |
-| T16 | 1174944 | 904487 | 1164464 |
-| T17 | 14578 | 36429 | 14671 |
-| T18 | 6495 | 9014 | 6412 |
-| T19 | 410 | 2498 | 396 |
-| T20 | 2415 | 2947 | 2396 |
-| T21 | 2557 | 74624 | 2428 |
-| T22 | 2557 | 74624 | 2428 |
-| T23 | 8667 | 33973 | 8713 |
-| T24 | 7 | 39 | 5 |
-| T25 | 12070 | 24483 | 12300 |
-| T26 | 0 (unreachable) | 0 (unreachable) | 26801 |
-| slot:Ours | 3306 | 4912 | 3305 |
-| slot:Empty | 6495 | 9014 | 6412 |
-| slot:Newer | 8667 | 33973 | 8713 |
-| slot:OlderWhileFencing | 2557 | 74624 | 2428 |
+| T1 | 560 | 3776 | 497 |
+| T2 | 38977 | 84561 | 38472 |
+| T3 | 38587 | 83733 | 37205 |
+| T4 | 107848 | 289632 | 72412 |
+| T5 | 37399 | 80807 | 36955 |
+| T6 | 45 | 215 | 57 |
+| T7 | 36761 | 77276 | 36314 |
+| T8 | 2914 | 74037 | 2763 |
+| T9 | 41010 | 122961 | 39749 |
+| T10 | 796390 | 1256374 | 804045 |
+| T11 | 14717 | 17216 | 14731 |
+| T12 | 139548 | 246077 | 137069 |
+| T13 | 1043 | 1302 | 1044 |
+| T14 | 14377 | 16902 | 14396 |
+| T15 | 111181 | 137831 | 110003 |
+| T16 | 1191733 | 961712 | 1180425 |
+| T17 | 21333 | 61940 | 20610 |
+| T18 | 7214 | 11496 | 7058 |
+| T19 | 478 | 2678 | 468 |
+| T20 | 2815 | 4477 | 2789 |
+| T21 | 491 | 67289 | 381 |
+| T22 | 491 | 67289 | 381 |
+| T23 | 12807 | 50477 | 12215 |
+| T24 | 7 | 62 | 9 |
+| T25 | 24543 | 68863 | 23770 |
+| T26 | 0 (unreachable) | 0 (unreachable) | 18768 |
+| slot:Ours | 3582 | 6052 | 3557 |
+| slot:Empty | 7214 | 11496 | 7058 |
+| slot:Newer | 12807 | 50477 | 12215 |
+| slot:OlderWhileFencing | 491 | 67289 | 381 |
 | slot:OlderAfterFence | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | slot:SameEpochOtherNonce | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:GetFailed | 410 | 2498 | 396 |
-| outcome:Committed | 612462 | 611112 | 612778 |
-| outcome:Conflict | 1385331 | 1384189 | 1386147 |
-| outcome:NotCommitted | 42802 | 276011 | 42924 |
-| outcome:Unknown | 32336 | 51464 | 29201 |
-| outcome:Expired | 142708 | 515732 | 136736 |
-| distinct pairs | 74 | 74 | 78 |
+| slot:GetFailed | 478 | 2678 | 468 |
+| outcome:Committed | 626372 | 658413 | 626048 |
+| outcome:Conflict | 1419666 | 1501967 | 1418438 |
+| outcome:NotCommitted | 71907 | 395003 | 69270 |
+| outcome:Unknown | 33570 | 56450 | 30053 |
+| outcome:Expired | 36811 | 163185 | 33709 |
+| distinct pairs | 74 | 75 | 79 |
 
 Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`), and T26 without `--faults checkpoint-damage` (nothing else damages a checkpoint). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
 
-T24 fell to 7, 39 and 5 (from 13, 68 and 10) because `Expired` answers need no storage, so owners go idle sooner and the random pauses (`MAX_RANDOM_PAUSES`, 32 per run) are spent on other transitions; the gate still passes, with a thinner margin for `--faults checkpoint-damage` than the sizing note above promises.
+T24, the rarest item, is reached 7, 62 and 9 times (the parent commit: 9, 74 and 9); the gate size stands.
 
 ## Clocks and expiry
 
 Every owner reads a wall clock and every client stamps its op ids with its own clock: simulated time plus a fixed offset in `-2 s..=2 s` drawn from the seed (`faults::skew_ms`, `FaultRates::clock_skew_ms`, so it draws nothing from the run's random stream). Before each `Submit` and `Tick` the scheduler sends the owner `Input::WallClock`. The standard owner keeps op ids for 20 s (`op_retention_ms`), `max_outcomes` is 200 and `window_us` is pinned at 10 ms. Invariant 11 (checked as each ack happens): an `Expired` ack is sent only when the op id's time is below the acking owner's frozen cutoff. The checker's model also tracks the cutoff: a header whose cutoff is below the segment before it, or a logged op whose id time is below the cutoff in force before its segment, is invariant 2 (this is what catches the `ExpiryCutoffNotMonotone` and `ExpiryIgnoredOnAdmit` mutations).
 
-A pause cascade is a branching process close to critical (each pause starts a replacement, and the resumed owner's traffic gives other owners more steps in which to be paused). Left alone, about one seed in a hundred never ended and used gigabytes, so random pauses stop after 32 per run (the largest in 300 seeds before the cap was 13).
+A run that starts more than 400 owner slots, or queues more than 200,000 events, is a runaway and fails invariant 9 at once (`MAX_OWNER_SLOTS`, `MAX_QUEUED_EVENTS`), so a feedback loop of owners or timers cannot use memory until the process dies. A resumed owner's "fresh" ops are stamped with their client's clock when sent, like any op, so they are neither expired nor from the future and force a write.
 
 ## Stepping and scenarios
 

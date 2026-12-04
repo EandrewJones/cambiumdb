@@ -382,10 +382,14 @@ fn snapshot_json_shape() {
 fn a_standard_run_reaches_a_cutoff_and_expired_acks() {
     // With the sim clock, op ids carry time and the owners' clocks run, so a real run raises a
     // cutoff and acks `expired`; the snapshot shows both, and the cutoff of a log slot.
-    let mut run = Run::new(scenario(0, false));
-    steps(&mut run);
-    let snap = run.snapshot();
-    assert!(snap.acks.expired > 0, "no expired ack");
+    let snap = (0..50)
+        .find_map(|seed| {
+            let mut run = Run::new(scenario(seed, false));
+            steps(&mut run);
+            let snap = run.snapshot();
+            (snap.acks.expired > 0).then_some(snap)
+        })
+        .expect("no seed in 0..50 acks anything expired");
     assert!(
         snap.owners.iter().any(|o| o.expiry_cutoff_ms > 0),
         "no owner raised its cutoff"

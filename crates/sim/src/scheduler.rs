@@ -213,6 +213,8 @@ pub struct Sim<M: StateMachine> {
     /// The seed and skew bound that fix every owner's clock; see [`Sim::wall_ms`].
     seed: u64,
     clock_skew_ms: u64,
+    /// The client index behind each `Op::origin` the workload uses.
+    client_of_origin: BTreeMap<String, u32>,
     storage: StorageModel,
     acks: Vec<(ClientTag, Outcome, Instant)>,
     /// The slot that emitted each entry of `acks`.
@@ -249,12 +251,11 @@ const RESUBMIT_SPREAD_US: u64 = 49_000;
 /// A pause lasts uniformly 5-60 s.
 const PAUSE_MIN_US: u64 = 5_000_000;
 const PAUSE_SPREAD_US: u64 = 55_000_000;
-/// Random pauses stop after this many in a run. Each pause starts a replacement and, when the
-/// owner resumes, sends it traffic that gives the other owners more steps in which to be paused,
-/// so the pauses are a branching process close to critical: most runs have under 14 and a rare
-/// one never ends (hundreds of owners, gigabytes). Past the cap a run is left to finish. The
-/// count includes forced pauses (scenarios), which the cap does not stop.
-const MAX_RANDOM_PAUSES: u32 = 32;
+/// A run that starts more owner slots than this, or queues more events, is a runaway (a
+/// feedback loop of owners, or of timers): it fails invariant 9 at once instead of using memory
+/// until the process dies. Far above any run the sweeps make.
+const MAX_OWNER_SLOTS: usize = 400;
+const MAX_QUEUED_EVENTS: usize = 200_000;
 /// A resumed owner is sent this many ops, 1 ms apart.
 const RESUME_TRAFFIC: u64 = 8;
 
@@ -301,6 +302,9 @@ impl<M: StateMachine> Sim<M> {
             max_resubmits: cfg.max_resubmits,
             seed: cfg.seed,
             clock_skew_ms: cfg.faults.clock_skew_ms,
+            client_of_origin: (0..cfg.clients.max(1))
+                .map(|c| (format!("client-{c}"), c))
+                .collect(),
             storage: StorageModel::new(cfg.latency, cfg.faults),
             acks: Vec::new(),
             ack_owners: Vec::new(),
@@ -727,6 +731,15 @@ impl<M: StateMachine> Sim<M> {
         if self.violation.is_some() || self.steps >= self.max_steps || !self.step() {
             return false;
         }
+        if self.machines.len() > MAX_OWNER_SLOTS || self.queue.len() > MAX_QUEUED_EVENTS {
+            let detail = format!(
+                "runaway: {} owner slots, {} queued events",
+                self.machines.len(),
+                self.queue.len()
+            );
+            self.observe(Err(InvariantViolation { id: 9, detail }));
+            return false;
+        }
         // No draw when a fault is off, so runs without it keep their random stream.
         if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
             self.crash_and_restart();
@@ -773,9 +786,6 @@ impl<M: StateMachine> Sim<M> {
     /// Freezes an idle owner (nothing in flight, nothing open) and starts a replacement, as
     /// if the owner had died; it comes back later on its stale state.
     fn pause_and_replace(&mut self) {
-        if self.pauses >= MAX_RANDOM_PAUSES {
-            return;
-        }
         let idle: Vec<usize> = (0..self.machines.len())
             .filter(|&i| {
                 let s = &self.machines[i];
@@ -821,17 +831,19 @@ impl<M: StateMachine> Sim<M> {
         for i in 0..RESUME_TRAFFIC {
             let tag = tags[(self.rng.next_u64() % tags.len() as u64) as usize];
             let mut op = self.submissions[&tag].clone();
+            let at = Instant(self.now.0 + 1_000 * (i + 1));
             if i % 2 == 1 {
-                // A fresh op (new op_id), which the resumed owner can only answer by writing.
-                // Only the random part changes: the time stays the original's, so the id is
-                // neither expired nor in the future, and the op can commit.
+                // A fresh op (new op_id), which the resumed owner can only answer by writing:
+                // stamped by its client's clock when it is sent, so it is neither expired nor
+                // from the future.
                 let mut fresh = [0u8; 16];
                 self.rng.fill_bytes(&mut fresh);
-                op.op_id.0[6..].copy_from_slice(&fresh[6..]);
+                let client = self.client_of_origin.get(&op.origin).copied().unwrap_or(0);
+                let ms = clock_ms(self.seed, Clock::Client(client), self.clock_skew_ms, at.0);
+                op.op_id = OpId::new(ms, fresh[6..].try_into().expect("10 bytes"));
             }
             let new_tag = ClientTag(self.next_tag);
             self.resubmit_tags.insert(new_tag);
-            let at = Instant(self.now.0 + 1_000 * (i + 1));
             self.submit(owner, at, new_tag, op);
         }
     }

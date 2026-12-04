@@ -73,11 +73,13 @@ fn seeds_0_to_200_pass_all_invariants() {
 
 #[test]
 fn memory_stays_bounded_on_the_seeds_that_once_ran_away() {
-    // Seed 0 once ran away because a resumed owner's fresh ops got ids with random times (far
-    // in the future, so `NotCommitted` for ever, retried 1000 times each, with a pause
-    // replacement per round); the others because a pause cascade, which expiry makes more
-    // likely (an `Expired` answer needs no storage, so owners go idle sooner), never ended.
-    // Each took gigabytes. Now every run ends, with a bounded number of owners and steps.
+    // These seeds once ran away, each using gigabytes. A resumed owner's fresh ops were first
+    // given random id times (far future: `NotCommitted` for ever, a pause per round), then the
+    // original's time (stale: answered `Expired` with no write, so the owner went idle and was
+    // paused again, a near-critical cascade). Two ticks per tick did the same to timers. The
+    // scheduler now fails such a run at once with invariant 9 ("runaway") when it passes 400
+    // owner slots or 200,000 queued events, so a regression fails here, fast, instead of
+    // exhausting memory; and every run must end well inside the bounds below.
     for seed in [0, 5, 103, 180, 203] {
         let run = simulate(standard(seed, false));
         run.check()

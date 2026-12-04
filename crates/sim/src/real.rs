@@ -24,7 +24,8 @@ pub const CLOCK_SKEW_MS: u64 = 2_000;
 /// every 8 segments so recovery from checkpoints is exercised (runs are tens of segments), the
 /// batch window is pinned (so a change to the default does not move the seeds), and op ids are
 /// remembered for 20 s, short enough that a run (with its stalls and pauses) expires some.
-/// `max_outcomes` is the workload's op count, so the count term never fires.
+/// `max_outcomes` is the workload's op count, so the count term rarely fires (the traffic a
+/// resumed owner is sent adds a few ids beyond it).
 pub fn owner_config() -> OwnerConfig {
     OwnerConfig {
         checkpoint_every_segments: 8,

@@ -307,12 +307,12 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
         FaultProfile::Standard,
     );
     let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
-    // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 345, trace 102") once
-    // the standard run keeps op ids for 20 s (`op_retention_ms`) and three resubmits are acked
-    // `Expired`. With unlimited retention the run is still "steps 315, trace 72", with or
-    // without the wall clock and its skew. It was "steps 247, trace 30" before the
+    // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 315, trace 72") after
+    // the format-v3 change (time-embedded op ids shift the workload's ids and the encoded
+    // sizes). The wall clock, skew and 20 s retention leave this seed's run as it was (no
+    // resubmit of it is acked `Expired`). It was "steps 247, trace 30" before the
     // corrupt-checkpoint fault existed; what this test guards is that the fault stays off in
     // the standard profile, not the exact numbers.
-    assert_eq!(run.report.steps, 345);
-    assert_eq!(run.report.trace_len, 102);
+    assert_eq!(run.report.steps, 315);
+    assert_eq!(run.report.trace_len, 72);
 }

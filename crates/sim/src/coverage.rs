@@ -15,7 +15,9 @@ use std::fmt::Write;
 /// a newer epoch, met when an owner is paused during a backoff in recovery while its
 /// replacement writes a checkpoint): about 0.9 per 1000 seeds with `--faults
 /// checkpoint-damage`, 1.25 per 1000 standard, 7 per 1000 with `--zombie` (measured over seeds
-/// 0..40000, 2026-12-02). Four disjoint 10000-seed windows each reached T24 6 to 16 times.
+/// 0..40000, 2026-12-02). Four disjoint 10000-seed windows each reached T24 6 to 16 times. With the
+/// sim clock and op-id expiry, seeds 0..10000 reach it 7 (standard), 62 (`--zombie`) and 9
+/// (checkpoint-damage) times (2026-12-04), so the gate size stands: the rarest is still about 7.
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.

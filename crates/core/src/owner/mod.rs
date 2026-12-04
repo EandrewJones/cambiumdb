@@ -412,7 +412,9 @@ impl StateMachine for Owner {
             Input::Submit { op, tag } => self.on_submit(op, tag),
             // Only the tick that was armed ends the arming. A `WallClock` handled just before it
             // may already have re-armed for a later time, and clearing that would emit the
-            // same `WakeAt` twice, each tick then arming two more.
+            // same `WakeAt` twice, each tick then arming two more. So a `Tick` must not be
+            // delivered before the time of the last `WakeAt`: an early one emits nothing and
+            // the wake would be lost until the next input.
             Input::Tick => {
                 if self.armed.is_some_and(|t| t <= self.now) {
                     self.armed = None;
