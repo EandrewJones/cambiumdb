@@ -42,7 +42,7 @@
 //! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), `HistoryTrimmed`, or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
-//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint at or above our fence slot, confirmed by a listed summary at or above it; restart |
+//! | T27 | CheckFence or CheckBreak -> LoadCheckpoint | a listed checkpoint at or above our fence slot, confirmed by a listed summary at or above it; or a summary at or above a slot where replay's hash chain broke; restart |
 //!
 //! # Compactor transitions
 //!
@@ -107,7 +107,9 @@
 //!   checkpoint lets the fence stand, T7). A restart that re-lists because every checkpoint at
 //!   or above the abandoned fence was bad (each one T26) records nothing more, like a retry,
 //!   though it counts toward `max_recovery_restarts`. The `HistoryTrimmed` close once they are
-//!   used up is T24.
+//!   used up is T24. The break witness's restart (a `prev_hash` break in replay, and a summary
+//!   at or above the broken slot) is T27 too; a break with no such summary closes `Corrupt`,
+//!   counted T6 in the probe and T24 in the slot rule's absorb, as before.
 //! - **T15 / T25** are decided after the batch is acked: T15 when the building batch or the
 //!   submission queue holds ops, T25 otherwise.
 //! - **T9 / T10 / T16** are recorded when an op is added to the building batch (a submission
@@ -225,7 +227,7 @@ impl Transition {
             }
             T27 => {
                 "a listed checkpoint at or above our fence slot, confirmed by a listed summary \
-                 at or above it; restart"
+                 at or above it, or a summary at or above a broken hash chain; restart"
             }
         }
     }

@@ -99,6 +99,31 @@ fn is_log(ns: &Namespace, key: &Key) -> bool {
     key.as_str().starts_with(keys::log_prefix(ns).as_str())
 }
 
+/// The owner slots that read a junk fence: a Get of a log key answered with a version that
+/// landed after a `Delete` and is not the segment first landed there.
+pub fn junk_readers(
+    storage: &StorageModel,
+    trace: &[TraceEvent],
+    actors: &[Actor],
+    ns: &Namespace,
+) -> BTreeSet<usize> {
+    trace
+        .iter()
+        .zip(actors)
+        .filter_map(|(e, a)| match (a, &e.req, &e.resp) {
+            (
+                Actor::Owner(o),
+                StorageRequest::Get { key, .. },
+                StorageResponse::Get(Ok(Some(b))),
+            ) if is_log(ns, key) => {
+                let v = storage.history().get(key)?;
+                (v.len() > 1 && v[0] != *b && v[1..].contains(b)).then_some(*o)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// 12 over the finished run; see the module doc.
 pub(super) fn check_refills(
     storage: &StorageModel,

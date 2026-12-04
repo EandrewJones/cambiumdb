@@ -178,6 +178,11 @@ pub struct Owner {
     /// tries only checkpoints at or above that slot, and a checkpoint of our epoch is history
     /// only when it ends at exactly this fence.
     abandoned: Option<(SegNo, [u8; 32])>,
+    /// After a restart, the lowest segment a checkpoint must reach to be tried: the abandoned
+    /// fence's slot, or the slot of a hash break a summary witnessed, whichever is higher.
+    /// With none at or above it loadable, recovery restarts again instead of replaying from
+    /// older history.
+    restart_floor: Option<SegNo>,
 }
 
 /// What recovery loaded and read: the seed of the compactor started beside the owner. It never
@@ -280,6 +285,7 @@ impl Owner {
             recovered: Recovered::default(),
             restarts: 0,
             abandoned: None,
+            restart_floor: None,
         }
     }
 

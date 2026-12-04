@@ -51,6 +51,7 @@ use checkpoints::{
     check_checkpoints_match_log, check_list_before_checkpoint_put, check_newest_checkpoint_present,
     check_skip_notices,
 };
+pub use trim::junk_readers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvariantViolation {

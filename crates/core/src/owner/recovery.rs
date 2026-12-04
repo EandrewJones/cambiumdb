@@ -27,7 +27,15 @@
 //!
 //! Every restart counts; once `max_recovery_restarts` have been taken, the next closes
 //! `CloseReason::HistoryTrimmed`.
-use super::state::{FenceState, LoadState, Phase, Purpose, ServingState};
+//!
+//! **The break witness** (ruling R39). A stale owner's junk fence in a hole is read as history
+//! by another owner whose replay passes through the hole (its tail probe, or the slot rule
+//! absorbing it while fencing). The floor's own slot is never deleted, so the next real slot
+//! does not chain onto the junk: a `prev_hash` break. Before closing `Corrupt` on such a
+//! break, the owner lists `sum/`. A summary at or above the broken slot means a GC floor may
+//! stand there, so recovery restarts (T27, counted like the fence witness's), trying only
+//! checkpoints at or above that slot. Without one, the log itself is broken: `Corrupt`.
+use super::state::{BreakState, FenceState, LoadState, Phase, Purpose, ServingState};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
 use crate::coverage::Transition;
 use crate::encoding::{classify_checkpoint, decode_segment_at, encode_segment, segment_hash};
@@ -48,6 +56,19 @@ fn epoch_record(instance: InstanceId) -> Bytes {
     b.push(EPOCH_VERSION);
     b.extend_from_slice(&instance.0);
     Bytes::from(b)
+}
+
+/// Why tail replay stopped short.
+enum Stop {
+    Close(CloseReason),
+    /// A segment at this slot does not chain onto the one before: see `check_break`.
+    Break(SegNo, String),
+}
+
+impl From<CloseReason> for Stop {
+    fn from(r: CloseReason) -> Stop {
+        Stop::Close(r)
+    }
 }
 
 /// Why a listed checkpoint was not loaded.
@@ -99,7 +120,7 @@ impl Owner {
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
                     let found = self.listed_checkpoints(&keys);
-                    if found.is_empty() && self.abandoned.is_none() {
+                    if found.is_empty() && self.restart_floor.is_none() {
                         self.coverage.record(Transition::T3);
                     }
                     self.load_from(found);
@@ -150,6 +171,11 @@ impl Owner {
             (Purpose::ListWitnessSummaries, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
                     self.on_witness_summaries(&keys);
+                }
+            }
+            (Purpose::ListBreakWitness, StorageResponse::List(r)) => {
+                if let Some(keys) = self.take_read(purpose, request, r) {
+                    self.on_break_witness(&keys);
                 }
             }
             // PutSegment and GetSlot go to the slot rule (resolve.rs) before this dispatch.
@@ -238,9 +264,9 @@ impl Owner {
         found
     }
 
-    /// Starts loading from `found` (ascending), dropping those below an abandoned fence.
+    /// Starts loading from `found` (ascending), dropping those below the restart floor.
     fn load_from(&mut self, mut found: Vec<(SegNo, Seq)>) {
-        if let Some((floor, _)) = self.abandoned {
+        if let Some(floor) = self.restart_floor {
             found.retain(|&(s, _)| s >= floor);
         }
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
@@ -259,7 +285,7 @@ impl Owner {
             return;
         };
         match l.remaining.pop() {
-            None if self.abandoned.is_some() => self.restart(false),
+            None if self.restart_floor.is_some() => self.restart(false),
             None => self.start_probe(Index::empty()),
             Some((s, seq)) => self.send(
                 Purpose::GetCheckpoint(s, seq),
@@ -341,8 +367,12 @@ impl Owner {
             return;
         };
         p.arrived(slot, next_replay, budget, got);
-        if let Err(reason) = self.drain_probe_buffer() {
-            return self.close_as(Transition::T6, reason);
+        match self.drain_probe_buffer() {
+            Ok(()) => {}
+            Err(Stop::Close(reason)) => return self.close_as(Transition::T6, reason),
+            Err(Stop::Break(slot, reason)) => {
+                return self.check_break(slot, reason, Transition::T6)
+            }
         }
         let next_replay = self.next_replay();
         let Phase::ProbeTail(p) = &self.phase else {
@@ -357,7 +387,7 @@ impl Owner {
     }
 
     /// Replays arrived slots while the next one is present.
-    fn drain_probe_buffer(&mut self) -> Result<(), CloseReason> {
+    fn drain_probe_buffer(&mut self) -> Result<(), Stop> {
         loop {
             let slot = self.next_replay();
             let Phase::ProbeTail(p) = &mut self.phase else {
@@ -376,9 +406,13 @@ impl Owner {
     }
 
     /// Applies the segment at `next_replay` to the index, checking epoch order and the chain.
-    fn replay_slot(&mut self, slot: u64, bytes: &[u8]) -> Result<(), CloseReason> {
+    /// A segment that does not chain onto the last one replayed is a `Stop::Break`.
+    fn replay_slot(&mut self, slot: u64, bytes: &[u8]) -> Result<(), Stop> {
         let seg = self.decode_slot(slot, bytes)?;
         self.check_epoch(seg.header.epoch)?;
+        if let Some(reason) = self.hash_break(&seg) {
+            return Err(Stop::Break(SegNo(slot), reason));
+        }
         self.index
             .apply_chained(&seg, segment_hash(bytes))
             .map_err(|e| corrupt(e.reason))?;
@@ -487,6 +521,7 @@ impl Owner {
             .any(|(s, _)| s >= slot)
         {
             self.abandoned = Some((slot, hash));
+            self.raise_restart_floor(slot);
             self.restart(true);
         } else {
             self.serve_on_fence();
@@ -515,6 +550,58 @@ impl Owner {
                 prefix: keys::ckpt_prefix(&self.ns),
             },
         );
+    }
+
+    /// Why `seg` does not chain onto what was replayed, if it does not.
+    pub(super) fn hash_break(&self, seg: &Segment) -> Option<String> {
+        (seg.header.prev_hash != self.index.last_hash())
+            .then(|| format!("prev_hash mismatch at segment {}", seg.header.segment.0))
+    }
+
+    /// Replay met a broken hash chain at `slot`. Before closing `Corrupt` (counted as `t`),
+    /// list `sum/`: see [`Phase::CheckBreak`] and the module docs.
+    pub(super) fn check_break(&mut self, slot: SegNo, reason: String, t: Transition) {
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::BreakClosesCorrupt) {
+            return self.close_as(t, corrupt(reason));
+        }
+        self.enter(Phase::CheckBreak(BreakState {
+            slot,
+            reason,
+            close_as: t,
+        }));
+        self.send(
+            Purpose::ListBreakWitness,
+            StorageRequest::List {
+                prefix: keys::sum_prefix(&self.ns),
+            },
+        );
+    }
+
+    /// The break witness's `sum/` listing. A summary at or above the broken slot: a GC floor
+    /// may stand there, so the segments replayed before the break may include a stale owner's
+    /// junk fence in a hole below it; restart and try only checkpoints at or above the slot
+    /// (T27, counted against `max_recovery_restarts`). None: the log itself is broken, and
+    /// the owner closes `Corrupt` as it always did.
+    fn on_break_witness(&mut self, listed: &[crate::storage::Key]) {
+        let Phase::CheckBreak(b) = &self.phase else {
+            return;
+        };
+        let (slot, reason, t) = (b.slot, b.reason.clone(), b.close_as);
+        if listed
+            .iter()
+            .filter_map(keys::parse_sum)
+            .any(|(s, _)| s >= slot)
+        {
+            self.raise_restart_floor(slot);
+            self.restart(true);
+        } else {
+            self.close_as(t, corrupt(reason));
+        }
+    }
+
+    fn raise_restart_floor(&mut self, slot: SegNo) {
+        self.restart_floor = Some(self.restart_floor.map_or(slot, |f| f.max(slot)));
     }
 
     /// The witness shows no checkpoint at or above our fence: apply it and start serving.

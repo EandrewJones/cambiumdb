@@ -295,6 +295,8 @@ pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     resubmits_of: BTreeMap<OpId, u32>,
     next_tag: u64,
     dead: Vec<M>,
+    /// The slot each of `dead` had, parallel to it.
+    dead_slots: Vec<usize>,
     crashes: u32,
     pauses: u32,
     resubmits: u32,
@@ -399,6 +401,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             resubmits_of: BTreeMap::new(),
             next_tag: 0,
             dead: Vec::new(),
+            dead_slots: Vec::new(),
             crashes: 0,
             pauses: 0,
             resubmits: 0,
@@ -510,6 +513,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         slot.generation += 1;
         let open = std::mem::take(&mut slot.open);
         self.dead.push(machine);
+        self.dead_slots.push(owner);
         self.crashes += 1;
         self.emit(|| Event::Crashed { owner, forced });
         for tag in open {
@@ -564,6 +568,11 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     /// The machines dropped by `crash`, in crash order, as they were when they died.
     pub fn dead_machines(&self) -> &[M] {
         &self.dead
+    }
+
+    /// The slot each of [`Sim::dead_machines`] had, parallel to it.
+    pub fn dead_machine_slots(&self) -> &[usize] {
+        &self.dead_slots
     }
 
     /// Who issued each event of [`Sim::trace`], parallel to it.

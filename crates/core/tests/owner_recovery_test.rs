@@ -1539,3 +1539,83 @@ fn skip_fence_witness_serves_the_junk_fence() {
     assert_eq!(committed_slots(&s), vec![SegNo(2)]);
     assert_eq!((ckpt_lists(&s), sum_lists(&s)), (1, 0), "no witness");
 }
+
+/// The fixture's log with a stale owner's junk fence (epoch 2) at slot 2, which GC had
+/// deleted, and our epoch 3. With `witnessed`, a compactor's `ckpt/3` and its summary appear
+/// once the first `ckpt/` List has run (so replay starts from `log/1`): GC deleted slot 2
+/// below that floor.
+fn junk_in_hole(witnessed: bool) -> (Vec<Built>, ScriptedStorage) {
+    let CkptFixture {
+        log, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.insert_epochs(&ns(), &[1, 2]);
+    let junk = build_next(&ns(), 2, 2, log[0].hash, &SegSpec::puts(2, vec![]), 9);
+    s.insert(keys::log(&ns(), SegNo(2)), junk.bytes);
+    if witnessed {
+        let (k3, b3) = (ckpt_key(3), encode_checkpoint(&ck3));
+        let l1 = keys::log(&ns(), SegNo(1));
+        s.on(
+            move |r| is_get_of(r, &l1),
+            Action::Before(Box::new(move |objs| {
+                summarise(objs, &k3);
+                objs.insert(k3, b3);
+            })),
+        );
+    }
+    (log, s)
+}
+
+#[test]
+fn hash_break_below_a_witnessed_floor_restarts() {
+    // Replay from log/1 reads the junk fence at 2 as history; log/3 does not chain onto it.
+    // sum/3 witnesses a floor at the break, so recovery restarts from ckpt/3 instead of
+    // closing Corrupt, and serves the real history.
+    let (log, s) = junk_in_hole(true);
+    let mut s = s;
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(fence_at(&s, 6).header.prev_hash, log[4].hash);
+    assert_eq!(committed_slots(&s), vec![SegNo(6)]);
+    // The first List, the restart's and the fence witness's; one summary List, at the break.
+    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (3, 1));
+    assert_eq!(
+        log_gets(&s, 2),
+        1,
+        "the junk is read once, before the restart"
+    );
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(3));
+}
+
+#[test]
+fn hash_break_with_no_witnessed_floor_closes_corrupt() {
+    // The same break with no summary at or above it: the log itself is broken.
+    let (_, mut s) = junk_in_hole(false);
+    let owner = s.start(cfg(), &ns(), US);
+    assert_eq!(
+        s.closed,
+        Some(CloseReason::Corrupt(
+            "prev_hash mismatch at segment 3".into()
+        ))
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert_eq!(sum_lists(&s), 1, "the break witness asked first");
+    assert!(s.committed.is_empty());
+}
+
+/// Non-vacuity: without the break witness, the witnessed break closes Corrupt.
+#[cfg(feature = "mutation-testing")]
+#[test]
+fn break_closes_corrupt_is_caught() {
+    use cambiumdb_core::mutation::{self, Mutation};
+    let (_, mut s) = junk_in_hole(true);
+    mutation::set(Some(Mutation::BreakClosesCorrupt));
+    let owner = s.start(cfg(), &ns(), US);
+    mutation::set(None);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert_eq!(sum_lists(&s), 0);
+}

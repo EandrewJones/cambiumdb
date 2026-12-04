@@ -328,6 +328,7 @@ time     ≈ RTT_list + L + RTT_list + C / BW + 0.5 µs·P + 0.2 µs·N_out
            + ⌈(n + 32) / 32⌉ · L_get + replay(n) + L + RTT_list
 ```
 
+- The break witness (#9 PR 3, ruling R39) adds one `LIST sum/` only when replay meets a broken hash chain: a stale owner reading another's junk fence in a GC hole, or a damaged log. It is not on any normal open's path and costs nothing in the table below.
 - The fence witness (#9 PR 3) adds one LIST and one round trip to every open, after the fence lands: $0.000005 on Standard, $0.0000011 on Express, and one `RTT_list` (about 35 ms on Standard). The measured counts and timings (§12.3) predate it; the cost table below includes it, and so does `cost_estimate`.
 
 - BW ≈ 90 MB/s on Standard and 145 MB/s on Express, from the AWS 1 M-path checkpoint GETs.

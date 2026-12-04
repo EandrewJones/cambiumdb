@@ -197,6 +197,9 @@ impl Owner {
     /// A predecessor won our fence's slot: replay its segment as history (progress; entering
     /// the new fence phase resets the backoff), then freeze a new fence at the next slot.
     fn absorb(&mut self, slot: SegNo, seg: Box<Segment>, bytes: Bytes, hash: [u8; 32]) {
+        if let Some(reason) = self.hash_break(&seg) {
+            return self.check_break(slot, reason, Transition::T24);
+        }
         if let Err(e) = self.index.apply_chained(&seg, hash) {
             return self.close(corrupt(e.reason));
         }

@@ -2,7 +2,8 @@
 //! crashes and zombies, then a final recovery on the finished log and the invariant check.
 use crate::faults::FaultRates;
 use crate::invariants::{
-    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, RunContext,
+    check_invariants, checkpoints_at_start, junk_readers, FinalOwner, InvariantViolation,
+    RunContext,
 };
 use crate::scenario::Scenario;
 use crate::scheduler::{Actor, CompactorSetup, Sim, SimConfig, SimReport};
@@ -14,7 +15,7 @@ use cambiumdb_core::cost::{BucketKind, Preset};
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
 use cambiumdb_core::retention::LogRetention;
-use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
+use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, Outcome, OwnerConfig};
 use std::collections::BTreeMap;
 
 /// The namespace every simulated owner serves.
@@ -353,8 +354,36 @@ pub(crate) fn check_parts(
     final_owner: usize,
     final_start: Instant,
 ) -> Result<(), InvariantViolation> {
-    let mut owner_indexes: Vec<_> = sim.dead_machines().iter().map(|m| m.index()).collect();
-    owner_indexes.extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
+    // Invariant 5 compares every owner's index with the log, except an owner that replayed a
+    // stale owner's junk fence in a GC hole and never served: its recovery was cut short
+    // (a crash, or a pause until the end) before the break witness restarted it.
+    let junk = junk_readers(sim.storage(), sim.trace(), sim.trace_actors(), &namespace());
+    let excused = |slot: usize, m: &Owner| {
+        junk.contains(&slot)
+            && m.phase_name() != "serving"
+            && !report
+                .acks
+                .iter()
+                .zip(sim.ack_owners())
+                .any(|((_, o, _), a)| {
+                    *a == slot
+                        && matches!(
+                            o,
+                            Outcome::Committed { .. } | Outcome::Conflict { .. } | Outcome::Expired
+                        )
+                })
+    };
+    let mut owner_indexes: Vec<_> = sim
+        .dead_machines()
+        .iter()
+        .zip(sim.dead_machine_slots())
+        .filter(|(m, slot)| !excused(**slot, m))
+        .map(|(m, _)| m.index())
+        .collect();
+    owner_indexes.extend(
+        (0..sim.owner_count())
+            .filter_map(|i| sim.machine(i).filter(|m| !excused(i, m)).map(|m| m.index())),
+    );
     let mut compactor_indexes: Vec<_> = sim
         .dead_compactors()
         .iter()

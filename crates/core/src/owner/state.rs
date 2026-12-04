@@ -25,6 +25,11 @@ pub(crate) enum Phase {
     /// above the fence, `sum/`) before applying it. A summarised checkpoint at or above its
     /// slot means the history we read may have been deleted under us (spec section 3.2).
     CheckFence(FenceState),
+    /// The break witness: replay met a segment whose `prev_hash` is not our last hash; list
+    /// `sum/` before closing. A summary at or above the broken slot means log retention
+    /// deleted history there and what we replayed before the break may be a stale owner's
+    /// junk fence in the hole, so recovery restarts (T27) instead of closing `Corrupt`.
+    CheckBreak(BreakState),
     /// S5-S8: group commit (see `commit`).
     Serving(Box<ServingState>),
     Closed,
@@ -38,6 +43,7 @@ impl Phase {
             Phase::ProbeTail(_) => "probe_tail",
             Phase::WriteFence(_) => "write_fence",
             Phase::CheckFence(_) => "check_fence",
+            Phase::CheckBreak(_) => "check_break",
             Phase::Serving(_) => "serving",
             Phase::Closed => "closed",
         }
@@ -72,6 +78,19 @@ pub(crate) enum Purpose {
     /// The fence witness's List of `sum/`, after `ckpt/` showed a checkpoint at or above the
     /// fence.
     ListWitnessSummaries,
+    /// The break witness's List of `sum/`, after replay met a broken hash chain.
+    ListBreakWitness,
+}
+
+/// A hash break met in recovery, while its witness List runs.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BreakState {
+    /// The slot whose segment does not chain onto what was replayed before it.
+    pub(crate) slot: SegNo,
+    /// The close if no summary witnesses a floor at or above `slot`, and how it is counted
+    /// (T6 from the tail probe, T24 from the slot rule's absorb).
+    pub(crate) reason: String,
+    pub(crate) close_as: crate::coverage::Transition,
 }
 
 /// A request to (re)issue once `due` has passed.
