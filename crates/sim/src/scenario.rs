@@ -167,6 +167,8 @@ struct FaultRatesJson {
     transient: f64,
     stall: f64,
     corrupt_checkpoint: f64,
+    /// Optional: the profile's rate when left out.
+    notice_loss: Option<f64>,
 }
 
 impl RunJson {
@@ -242,6 +244,10 @@ impl RunJson {
                 transient: p("transient", f.transient)?,
                 stall: p("stall", f.stall)?,
                 corrupt_checkpoint: p("corrupt_checkpoint", f.corrupt_checkpoint)?,
+                notice_loss: match f.notice_loss {
+                    Some(v) => p("notice_loss", v)?,
+                    None => cfg.faults.notice_loss,
+                },
                 clock_skew_ms: cfg.faults.clock_skew_ms,
             };
         }

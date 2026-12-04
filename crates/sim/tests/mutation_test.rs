@@ -5,7 +5,7 @@ use cambiumdb_core::mutation::{self, Mutation};
 use cambiumdb_core::owner::{CloseReason, Notice};
 use cambiumdb_core::types::Outcome;
 use cambiumdb_sim::real::{self, FaultProfile};
-use cambiumdb_sim::LatencyProfile;
+use cambiumdb_sim::{LatencyProfile, SimConfig};
 
 /// The outcome of running some seeds with a mutation on.
 struct Caught {
@@ -36,7 +36,23 @@ fn run_mutated_when(
     profile: FaultProfile,
     eligible: impl Fn(&real::RealRun, &real::RealRun) -> bool,
 ) -> Caught {
-    let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie, profile);
+    run_mutated_with(m, seeds, zombie, profile, |_| {}, eligible)
+}
+
+/// [`run_mutated_when`] with `tweak` applied to each seed's configuration.
+fn run_mutated_with(
+    m: Mutation,
+    seeds: std::ops::Range<u64>,
+    zombie: bool,
+    profile: FaultProfile,
+    tweak: impl Fn(&mut SimConfig),
+    eligible: impl Fn(&real::RealRun, &real::RealRun) -> bool,
+) -> Caught {
+    let cfg = |seed| {
+        let mut c = real::sim_config(seed, LatencyProfile::s3_standard(), zombie, profile);
+        tweak(&mut c);
+        c
+    };
     let mut c = Caught {
         eligible: 0,
         caught: 0,
@@ -107,7 +123,9 @@ fn ack_before_durable_is_caught() {
 
 #[test]
 fn checkpoint_without_outcomes_is_caught() {
-    // Measured: 97/97 seeds that write a checkpoint (82/82 at pause rate 0.005).
+    // Measured: 99/100 seeds that write a checkpoint, now the compactor's (97/97 when owners
+    // wrote them). A recovery from a checkpoint without outcomes re-answers ops, which
+    // invariants 5, 7 and 9 report.
     let c = run_mutated(
         Mutation::CheckpointOmitsOutcomes,
         0..100,
@@ -263,6 +281,62 @@ fn catches_thinning_deletes_newest() {
     assert!(c.eligible >= 60, "eligible {}", c.eligible);
     assert_eq!(c.caught, c.eligible);
     assert_eq!(c.ids, vec![13]);
+}
+
+/// Some checkpoint put by a compactor answered `Created` in the clean run.
+fn wrote_a_checkpoint(run: &real::RealRun) -> bool {
+    has_ever(run, "/ckpt/")
+}
+
+fn has_ever(run: &real::RealRun, kind: &str) -> bool {
+    run.sim
+        .storage()
+        .history()
+        .keys()
+        .any(|k| k.as_str().contains(kind))
+}
+
+#[test]
+fn catches_compactor_skips_list_before_checkpoint() {
+    // Two compactors race on the one namespace, with checkpoint damage. Without step 3's List
+    // a compactor puts its checkpoint without looking for one at or above it, which the
+    // protocol check of invariant 5 reports: each checkpoint put must follow, in its
+    // compactor's own requests, a `List ckpt/` that showed nothing at or above it.
+    // Measured: 100/100.
+    let c = run_mutated_with(
+        Mutation::CompactorSkipsListBeforeCheckpoint,
+        0..100,
+        false,
+        FaultProfile::CheckpointDamage,
+        |cfg| cfg.compactors.count = 2,
+        |clean, _| wrote_a_checkpoint(clean),
+    );
+    assert!(c.eligible >= 90, "eligible {}", c.eligible);
+    assert_eq!(c.caught, c.eligible);
+    assert_eq!(c.ids, vec![5]);
+}
+
+#[test]
+fn catches_summary_before_read_back() {
+    // Eligible: the clean run stored a damaged checkpoint (the fault model's corrupt-on-landing
+    // put), so a summary put before the read-back vouches for bytes that are not stored, which
+    // `checkpoint_matches_log` (invariant 5) reports. The mutated run may diverge before the
+    // damage. Measured: 89/94.
+    let c = run_mutated_when(
+        Mutation::SummaryBeforeReadBack,
+        0..100,
+        false,
+        FaultProfile::CheckpointDamage,
+        |clean, _| !clean.sim.storage().corrupted().is_empty(),
+    );
+    assert!(c.eligible >= 30, "eligible {}", c.eligible);
+    assert!(
+        c.caught * 100 >= c.eligible * 80,
+        "caught {}/{}",
+        c.caught,
+        c.eligible
+    );
+    assert!(c.ids.contains(&5));
 }
 
 #[test]

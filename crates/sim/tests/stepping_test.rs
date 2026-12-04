@@ -4,8 +4,8 @@ use cambiumdb_core::mutation::{self, Mutation};
 use cambiumdb_sim::real::{self, simulate, FaultProfile};
 use cambiumdb_sim::scenario::Scenario;
 use cambiumdb_sim::stepping::{
-    CheckPoint, EndCheck, Event, OverrideState, OverrideStatus, OwnerStatus, QuiesceReason, Run,
-    Stage, StartCause, Step,
+    CheckPoint, EndCheck, Event, OverrideState, OverrideStatus, OwnerStatus, QuiesceReason, ReqOp,
+    Run, Stage, StartCause, Step,
 };
 use cambiumdb_sim::storage_model::LatencyProfile;
 
@@ -422,4 +422,58 @@ fn a_standard_run_reaches_a_cutoff_and_expired_acks() {
         "no segment recorded a cutoff"
     );
     assert!(snap.owners.iter().any(|o| o.clock_skew_ms != 0));
+}
+
+#[test]
+fn compactor_events_and_views() {
+    // The compactor's work shows up as its own event kinds, and as `compactors` in the
+    // snapshot; the owner events keep their meaning (no owner puts or deletes a checkpoint
+    // or summary; owners still list and read checkpoints in recovery).
+    let mut run = Run::new(scenario(42, false));
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut owner_ckpt_puts = 0;
+    let mut saw_granted_view = false;
+    while let Some(step) = run.step() {
+        for e in &step.events {
+            kinds.insert(e.kind());
+            if let Event::RequestSent { key, op, .. } = e {
+                let writes = matches!(op, ReqOp::Put | ReqOp::Delete);
+                if writes && (key.contains("/ckpt/") || key.contains("/sum/")) {
+                    owner_ckpt_puts += 1;
+                }
+            }
+        }
+        saw_granted_view |= run.snapshot().compactors.iter().any(|c| c.granted);
+    }
+    for k in [
+        "compactor_started",
+        "compactor_request_sent",
+        "compactor_reply",
+        "notice_sent",
+        "granted",
+        "released",
+        "compactor_phase_changed",
+    ] {
+        assert!(kinds.contains(k), "no {k} event");
+    }
+    assert_eq!(owner_ckpt_puts, 0, "an owner wrote a checkpoint or summary");
+    assert!(
+        saw_granted_view,
+        "no snapshot showed a compactor holding the grant"
+    );
+    let snap = run.snapshot();
+    assert!(
+        snap.compactors
+            .iter()
+            .enumerate()
+            .all(|(i, c)| c.compactor == i),
+        "compactor views are by slot"
+    );
+    assert!(
+        !snap.checkpoints.is_empty(),
+        "compactor checkpoints reach the snapshot"
+    );
+    let json: serde_json::Value = serde_json::from_str(&snap.to_json()).unwrap();
+    assert_eq!(json["compactors"][0]["compactor"], 0);
+    assert_eq!(json["compactors"][0]["status"]["state"], "live");
 }

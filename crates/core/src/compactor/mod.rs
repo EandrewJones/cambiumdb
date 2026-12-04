@@ -221,6 +221,12 @@ impl Compactor {
         self.index.as_ref()
     }
 
+    /// The highest log slot this compactor knows to have landed (from notices, polls and
+    /// builds); 0 before it knows of any.
+    pub fn known_tail(&self) -> SegNo {
+        SegNo(self.tail.last())
+    }
+
     /// The tail past the last checkpoint loaded, as the checkpoint trigger sees it.
     pub fn trigger_state(&self) -> TriggerState {
         self.tail.trigger()
@@ -463,7 +469,11 @@ impl Compactor {
                 }
                 self.poll_next();
             }
-            None => self.restart_poll_timer(),
+            // Only an idle compactor polls: one that asked for a grant meanwhile restarts the
+            // timer when it goes idle again (a timer left due in the past would be re-armed
+            // after every tick while it waits).
+            None if matches!(self.phase, Phase::Idle) => self.restart_poll_timer(),
+            None => {}
         }
     }
 

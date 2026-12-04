@@ -36,10 +36,12 @@ console.log(snapshot.acks); // { committed, conflict, not_committed, unknown, ex
 
 - Step 1 also reports what building the run did: the first owner's `owner_started` and its
   first `request_sent`, with step 1's `now_us`. A `snapshot()` taken before the first step
-  can already list those requests in `inflight`.
+  can already list those requests in `inflight`. It also carries each compactor's
+  `compactor_started`, `granted` and first `compactor_request_sent`.
 - A step's `phase_changed` events come after the scheduler step's other events, its random
   crashes and pauses included, so a `phase_changed` can follow a `crashed` or
   `owner_started` of the same step. An owner crashed in that step reports no phase change.
+  `compactor_phase_changed` events follow them, the same way.
 - A reply to a paused owner is a `reply` with `delivered: true`, then a `held`. If the
   owner is crashed before it resumes, the held reply is dropped without an event.
 

@@ -1,11 +1,11 @@
-//! Which owner transitions, slot cases and ack outcomes a configuration is expected to reach,
-//! the coverage table `run` prints, and the sweep gate.
+//! Which owner transitions, slot cases, ack outcomes and compactor transitions a configuration
+//! is expected to reach, the coverage table `run` prints, and the sweep gate.
 //!
 //! An item is expected unless [`unreachable`] lists it for the configuration, with the reason
 //! it cannot occur there. A sweep of at least [`GATE_MIN_SEEDS`] seeds fails when an expected
 //! item was never reached.
 use crate::real::FaultProfile;
-use cambiumdb_core::coverage::{Coverage, Item, SlotCase, Transition};
+use cambiumdb_core::coverage::{CompactorTransition, Coverage, Item, SlotCase, Transition};
 use std::fmt::Write;
 
 /// The fewest seeds for which `run` applies the gate. Smaller sweeps print the table only.
@@ -18,7 +18,10 @@ use std::fmt::Write;
 /// 0..40000, 2026-12-02). Four disjoint 10000-seed windows each reached T24 6 to 16 times. With the
 /// sim clock and op-id expiry, and the ratio checkpoint trigger (the sim's 4 to 8 segment policy),
 /// seeds 0..10000 reach it 8 (standard), 58 (`--zombie`) and 10 (checkpoint-damage) times
-/// (2026-12-04), so the gate size stands: the rarest is still about 7.
+/// (2026-12-04), so the gate size stands: the rarest is still about 7. With compactors writing
+/// the checkpoints (a replacement's checkpoint is now the compactor's), the same seeds reach
+/// T24 17, 65 and 9 times; the rarest compactor item, C8 (a load after a racing checkpoint),
+/// 16, 5498 and 20 times (2026-12-04).
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.
@@ -27,11 +30,13 @@ pub const GATE_MIN_SEEDS: u64 = 10_000;
 /// counts are in the crate README.
 pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static str)> {
     // No item depends on `zombie`: pauses give a non-zombie run an older owner racing a newer
-    // one, which is everything the second owner adds (T6, T21, T22, T24, OlderWhileFencing).
-    // None depends on `faults` since thinning: a recovery that lists a checkpoint a live owner
-    // then deletes finds it missing, which reaches T26 without any damage.
-    let _ = (zombie, faults);
-    vec![
+    // one, which is everything the second owner adds (T6, T21, T22, T24, OlderWhileFencing),
+    // and a compactor crash leaves a dead compactor's checkpoint landing under its
+    // replacement, which reaches C8 without a second compactor. Only C4 depends on `faults`;
+    // an owner's recovery, unlike a compactor's load, reaches T26 without damage, since a
+    // recovery that lists a checkpoint the compactor then thins finds it missing.
+    let _ = zombie;
+    let mut out = vec![
         (
             Item::SlotCase(SlotCase::SameEpochOtherNonce),
             "two instances never hold one epoch: the epoch claim is put-if-absent and an \
@@ -42,7 +47,28 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
             "an older owner puts slot n+1 only after slot n is durably its own, so our landed \
              fence stops it at the fence slot; only a corrupt store reaches a slot above it",
         ),
-    ]
+        (
+            Item::Compactor(CompactorTransition::C9),
+            "the log is always one hash chain (a slot is put if absent, after the slot below \
+             it), notices carry the bytes that landed, and nothing deletes a log slot before \
+             PR 3; only a damaged segment or notice reaches it",
+        ),
+        (
+            Item::Compactor(CompactorTransition::C11),
+            "the storage model injects no Permanent error, and a compactor's other close (an \
+             encoding that does not decode to itself) is a bug the invariants report",
+        ),
+    ];
+    if faults != FaultProfile::CheckpointDamage {
+        out.push((
+            Item::Compactor(CompactorTransition::C4),
+            "with no damage a load skips only a checkpoint deleted between its List and its \
+             Get; it Gets the newest listed first, and thinning deletes only below the newest \
+             2 eligible ones, so two more checkpoints would have to be written within that one \
+             round trip",
+        ));
+    }
+    out
 }
 
 /// The expected items (all but [`unreachable`]) that `cov` never reached.

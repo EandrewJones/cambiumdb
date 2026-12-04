@@ -8,8 +8,8 @@ pub use event::{
     StartCause, Step, SCHEMA_VERSION,
 };
 pub use snapshot::{
-    AckSummary, CheckpointView, EndCheck, InflightView, InvariantStatus, LogSlot, OverrideState,
-    OverrideStatus, OwnerStatus, OwnerView, Snapshot, Stage, Violation,
+    AckSummary, CheckpointView, CompactorView, EndCheck, InflightView, InvariantStatus, LogSlot,
+    OverrideState, OverrideStatus, OwnerStatus, OwnerView, Snapshot, Stage, Violation,
 };
 
 use crate::invariants::LogChecker;
@@ -38,6 +38,8 @@ pub struct Run {
     /// Each slot's `(phase_name, epoch)` when last seen, for `phase_changed`; `None` for a
     /// slot that crashed before it was seen.
     phases: Vec<Option<(&'static str, u64)>>,
+    /// Each compactor slot's phase when last seen, as `phases` is for owners.
+    compactor_phases: Vec<Option<&'static str>>,
     final_owner: usize,
     final_start: Instant,
     report: Option<SimReport>,
@@ -48,7 +50,7 @@ pub struct Run {
 }
 
 /// The `kind` tag of every [`Event`] variant, as serialised.
-const EVENT_KINDS: [&str; 19] = [
+const EVENT_KINDS: [&str; 31] = [
     "owner_started",
     "submitted",
     "lost",
@@ -68,6 +70,18 @@ const EVENT_KINDS: [&str; 19] = [
     "invariant_broken",
     "quiesced",
     "finished",
+    "compactor_started",
+    "compactor_request_sent",
+    "compactor_reply",
+    "notice_sent",
+    "granted",
+    "released",
+    "evicted",
+    "compactor_checkpoint_skipped",
+    "compactor_reloaded",
+    "compactor_phase_changed",
+    "compactor_crashed",
+    "compactor_closed",
 ];
 
 /// Where [`Run::run_until`] stops.
@@ -184,6 +198,7 @@ impl Run {
             n: 0,
             recording,
             phases: Vec::new(),
+            compactor_phases: Vec::new(),
             final_owner: 0,
             final_start: Instant(0),
             report: None,
@@ -379,7 +394,8 @@ impl Run {
         }
     }
 
-    /// `phase_changed` for each live slot whose phase or epoch moved since it was last seen.
+    /// `phase_changed` for each live slot whose phase or epoch moved since it was last seen,
+    /// then `compactor_phase_changed` likewise for each live compactor.
     /// A slot is first seen at the end of the step that started it, in the phase it started
     /// in (starting an owner feeds it no input). Crashed slots keep their last phase.
     fn phase_changes(&mut self) -> Vec<Event> {
@@ -400,6 +416,26 @@ impl Run {
                         from: was.0.to_owned(),
                         to: now.0.to_owned(),
                         epoch: now.1,
+                    });
+                    *was = now;
+                }
+                Some(_) => {}
+                None => *seen = Some(now),
+            }
+        }
+        self.compactor_phases
+            .resize(self.sim.compactor_count(), None);
+        for (compactor, seen) in self.compactor_phases.iter_mut().enumerate() {
+            let Some(m) = self.sim.compactor(compactor) else {
+                continue;
+            };
+            let now = m.phase_name();
+            match seen {
+                Some(was) if *was != now => {
+                    events.push(Event::CompactorPhaseChanged {
+                        compactor,
+                        from: was.to_owned(),
+                        to: now.to_owned(),
                     });
                     *was = now;
                 }
@@ -507,6 +543,62 @@ mod tests {
                 ok: true,
                 hit_step_cap: false,
             },
+            Event::CompactorStarted {
+                compactor: 0,
+                cause,
+            },
+            Event::CompactorRequestSent {
+                compactor: 0,
+                req: 0,
+                op: ReqOp::List,
+                class: KeyClass::Ckpt,
+                number: None,
+                key: String::new(),
+                bytes: 0,
+                due_us: 0,
+                planned_fault: FaultName::None,
+                forced: false,
+            },
+            Event::CompactorReply {
+                compactor: 0,
+                req: 0,
+                key: String::new(),
+                result: ReplyResult::Listed { keys: vec![] },
+                created: false,
+                delivered: true,
+            },
+            Event::NoticeSent {
+                owner: 0,
+                compactor: 0,
+                segment: 1,
+                lost: false,
+                due_us: 0,
+            },
+            Event::Granted { compactor: 0 },
+            Event::Released {
+                compactor: 0,
+                resident_bytes: 0,
+            },
+            Event::Evicted { compactor: 0 },
+            Event::CompactorCheckpointSkipped {
+                compactor: 0,
+                segment: 0,
+                reason: String::new(),
+            },
+            Event::CompactorReloaded {
+                compactor: 0,
+                reason: String::new(),
+            },
+            Event::CompactorPhaseChanged {
+                compactor: 0,
+                from: String::new(),
+                to: String::new(),
+            },
+            Event::CompactorCrashed { compactor: 0 },
+            Event::CompactorClosed {
+                compactor: 0,
+                reason: String::new(),
+            },
         ];
         for e in &events {
             match e {
@@ -528,7 +620,19 @@ mod tests {
                 | Event::OverrideApplied { .. }
                 | Event::InvariantBroken { .. }
                 | Event::Quiesced { .. }
-                | Event::Finished { .. } => {}
+                | Event::Finished { .. }
+                | Event::CompactorStarted { .. }
+                | Event::CompactorRequestSent { .. }
+                | Event::CompactorReply { .. }
+                | Event::NoticeSent { .. }
+                | Event::Granted { .. }
+                | Event::Released { .. }
+                | Event::Evicted { .. }
+                | Event::CompactorCheckpointSkipped { .. }
+                | Event::CompactorReloaded { .. }
+                | Event::CompactorPhaseChanged { .. }
+                | Event::CompactorCrashed { .. }
+                | Event::CompactorClosed { .. } => {}
             }
         }
         events

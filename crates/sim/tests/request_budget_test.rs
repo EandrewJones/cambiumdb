@@ -5,7 +5,7 @@
 //! deliberately with `UPDATE_BUDGETS=1 cargo test -p cambiumdb-sim --test request_budget_test`.
 use cambiumdb_core::checkpoint_policy::{checkpoint_due, TriggerState};
 use cambiumdb_core::cost::{cost_estimate, BucketKind, CostInputs, Preset, Prices};
-use cambiumdb_sim::real::{budget_run, RequestCounts, BUDGET_OPS};
+use cambiumdb_sim::real::{budget_run, RequestCounts, BUDGET_IDLE_US, BUDGET_OPS};
 use cambiumdb_sim::stepping::ReqOp;
 use std::fmt::Write;
 
@@ -114,6 +114,19 @@ fn rows() -> Vec<Row> {
                 formula,
             });
         }
+        // Spec section 1.5: once notices exist, a caught-up compactor reads nothing while the
+        // namespace is idle, but for its fallback polls (one GET each). The run ends with
+        // `BUDGET_IDLE_US` of idle; its `log/` GETs are counted apart, and budgeted at the
+        // polls that fit in it: 0 at Balanced (5 min) and CostFirst (1 h), 1 at LatencyFirst
+        // (60 s).
+        let polls = BUDGET_IDLE_US / preset.fallback_poll_us();
+        out.push(Row {
+            preset: name,
+            op: ReqOp::Get,
+            prefix: "log-while-idle",
+            per_1000: run.idle_log_gets as f64 * 1000.0 / f64::from(BUDGET_OPS),
+            formula: Some(polls as f64 * 1000.0 / f64::from(BUDGET_OPS)),
+        });
         // A prefix with a formula budget and no requests is a count of 0, which the table
         // must still show.
         for (op, prefix) in [(ReqOp::Put, "log"), (ReqOp::Put, "ckpt")] {
@@ -143,6 +156,8 @@ fn table(rows: &[Row]) -> String {
         "# preset request prefix count_per_1000_ops budget_per_1000_ops\n\
          # budget: PUT log = 1.1 * 1000 / k_model, rounded up to whole segments per run;\n\
          # PUT ckpt = 1.1 * the trigger's prediction;\n\
+         # GET log-while-idle = the fallback polls in the run's final 60 s of idle (0, but 1\n\
+         #   at latency-first's 60 s poll): a caught-up compactor reads nothing else;\n\
          # others = their own count (a ratchet). Rewrite with UPDATE_BUDGETS=1.\n",
     );
     for r in rows {

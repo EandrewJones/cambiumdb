@@ -5,10 +5,11 @@ use crate::invariants::{
     check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, RunContext,
 };
 use crate::scenario::Scenario;
-use crate::scheduler::{Sim, SimConfig, SimReport};
+use crate::scheduler::{CompactorSetup, Sim, SimConfig, SimReport};
 use crate::stepping::{OverrideStatus, ReqOp, Run};
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
+use cambiumdb_core::compactor::CompactorConfig;
 use cambiumdb_core::cost::{BucketKind, Preset};
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
@@ -37,9 +38,13 @@ pub fn owner_config() -> OwnerConfig {
     }
 }
 
+/// The share of `Committed` notices the standard runs drop (see [`FaultRates::notice_loss`]).
+pub const NOTICE_LOSS: f64 = 0.02;
+
 /// The fault mix of a standard run: 2% each of a landed-but-ambiguous put, an ambiguous put
 /// that did not land, and a transient error on any request, plus 0.2% of requests stalling
-/// for 31 s, past the op deadline, so that deadline `Unknown`s occur. No checkpoint damage.
+/// for 31 s, past the op deadline, so that deadline `Unknown`s occur; and 2% of the owners'
+/// notices to compactors lost. No checkpoint damage.
 pub fn standard_faults() -> FaultRates {
     FaultRates {
         put_lands_but_ambiguous: 0.02,
@@ -47,6 +52,7 @@ pub fn standard_faults() -> FaultRates {
         transient: 0.02,
         stall: 0.002,
         corrupt_checkpoint: 0.0,
+        notice_loss: NOTICE_LOSS,
         clock_skew_ms: CLOCK_SKEW_MS,
     }
 }
@@ -90,11 +96,9 @@ impl FaultProfile {
         owner_config()
     }
 
-    /// Kept for the simulator's compactors (Task 18 of issue #9), which nothing runs yet.
-    ///
-    /// When checkpoints are written: within 4 to 8 segments, so recovery from checkpoints is
-    /// exercised (runs are tens of segments); with checkpoint damage every 2 segments, so many
-    /// are written.
+    /// When the compactors write checkpoints: within 4 to 8 segments, so recovery from
+    /// checkpoints is exercised (runs are tens of segments); with checkpoint damage every 1 to
+    /// 2 segments, so many are written. Thinning keeps the default 2.
     pub fn checkpoint_policy(self) -> CheckpointPolicy {
         let (min_segments, max_segments) = match self {
             FaultProfile::Standard => (4, 8),
@@ -108,6 +112,26 @@ impl FaultProfile {
     }
 }
 
+/// The sim compactors' fallback poll: 2 s, so a lost notice is recovered within a run (the
+/// default 5 min is longer than most runs).
+pub const SIM_FALLBACK_POLL_US: u64 = 2_000_000;
+
+/// The pool's memory budget in the sim: 16 KiB. A standard run's index estimate is 207 B per
+/// path and 78 B per remembered op id (16 paths, up to 200 ids), so early in a run the index
+/// stays resident between grants (C3) and later it is evicted after each one (C2): both kinds
+/// of build, and `Evict`, occur in most runs.
+pub const SIM_COMPACTOR_MEMORY_BYTES: u64 = 16 << 10;
+
+/// The compactor config of a run under `profile`: the profile's checkpoint policy, a 2 s
+/// fallback poll, and the defaults otherwise.
+pub fn compactor_config(profile: FaultProfile) -> CompactorConfig {
+    CompactorConfig {
+        checkpoint: profile.checkpoint_policy(),
+        fallback_poll_us: SIM_FALLBACK_POLL_US,
+        ..CompactorConfig::default()
+    }
+}
+
 /// A standard run: 4 clients, 200 ops over 16 paths, the profile's faults, a crash every 500
 /// steps and a pause attempt every 33 steps on average, and clients that retry until they get a
 /// definitive answer.
@@ -117,6 +141,9 @@ impl FaultProfile {
 /// lands while an owner waits out a backoff during recovery lets its replacement overtake it
 /// (T6, T24), and one that lands just before the replacement's fence lets the paused owner's
 /// next segment race that fence (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
+///
+/// One compactor runs ([`compactor_config`], [`SIM_COMPACTOR_MEMORY_BYTES`]); with `zombie`,
+/// two race on the namespace, as the second owner races the first.
 pub fn sim_config(
     seed: u64,
     latency: LatencyProfile,
@@ -135,6 +162,12 @@ pub fn sim_config(
         pause_rate: 0.03,
         max_resubmits: 1_000,
         max_steps: 2_000_000,
+        compactors: CompactorSetup {
+            count: if zombie { 2 } else { 1 },
+            config: compactor_config(profile),
+            memory_bytes: SIM_COMPACTOR_MEMORY_BYTES,
+        },
+        idle_tail_us: 0,
     }
 }
 
@@ -154,7 +187,8 @@ pub struct RealRun {
 
 impl RealRun {
     /// A 64-bit FNV-1a hash of everything observable about the run: the report's fields, the
-    /// storage trace, who acked what, the owner instance ids and the final owner. Stable
+    /// storage trace and who issued each request, who acked what, the owner instance ids, the
+    /// final owner, and the compactors' notices, closes, crashes and lost notices. Stable
     /// across refactors; any change means the run changed. It hashes explicit fields, not
     /// the `Debug` of [`SimReport`], so fields added to the report later do not move it.
     pub fn fingerprint(&self) -> u64 {
@@ -183,6 +217,12 @@ impl RealRun {
         feed(&mut h, &self.final_owner);
         feed(&mut h, &self.final_start);
         feed(&mut h, &self.sim.owner_count());
+        feed(&mut h, &r.compactor_notices);
+        feed(&mut h, &r.compactor_closed);
+        feed(&mut h, &r.compactor_crashes);
+        feed(&mut h, &r.notices_lost);
+        feed(&mut h, &self.sim.trace_actors());
+        feed(&mut h, &self.sim.compactor_count());
         h
     }
 
@@ -197,7 +237,8 @@ impl RealRun {
         )
     }
 
-    /// Coverage summed over every owner of the run: crashed, live, paused and closed.
+    /// Coverage summed over every owner and compactor of the run: crashed, live, paused and
+    /// closed.
     pub fn coverage(&self) -> Coverage {
         let mut total = Coverage::default();
         for m in self.sim.dead_machines() {
@@ -205,6 +246,14 @@ impl RealRun {
         }
         for i in 0..self.sim.owner_count() {
             if let Some(m) = self.sim.machine(i) {
+                total.merge(m.coverage());
+            }
+        }
+        for m in self.sim.dead_compactors() {
+            total.merge(m.coverage());
+        }
+        for c in 0..self.sim.compactor_count() {
+            if let Some(m) = self.sim.compactor(c) {
                 total.merge(m.coverage());
             }
         }
@@ -249,6 +298,14 @@ pub(crate) fn check_parts(
 ) -> Result<(), InvariantViolation> {
     let mut owner_indexes: Vec<_> = sim.dead_machines().iter().map(|m| m.index()).collect();
     owner_indexes.extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
+    let mut compactor_indexes: Vec<_> = sim
+        .dead_compactors()
+        .iter()
+        .filter_map(|m| m.index())
+        .collect();
+    compactor_indexes.extend(
+        (0..sim.compactor_count()).filter_map(|c| sim.compactor(c).and_then(|m| m.index())),
+    );
     let final_machine = sim.machine(final_owner);
     let slot_outcome = |slot: usize, id: &_| sim.machine(slot).map(|m: &Owner| m.outcome(id));
     let outcome = |id: &_| final_machine.and_then(|m| m.outcome(id));
@@ -259,6 +316,10 @@ pub(crate) fn check_parts(
         instances,
         lost: &report.lost,
         owner_indexes,
+        compactor_indexes,
+        compactor_notices: &report.compactor_notices,
+        compactor_closed: &report.compactor_closed,
+        trace_actors: sim.trace_actors(),
         final_owner: final_machine.map(|m| FinalOwner {
             phase: m.phase_name(),
             index: m.index(),
@@ -293,6 +354,9 @@ pub const BUDGET_OPS: u32 = 10_000;
 /// mean of 10 ms (`workload::MAX_GAP_US` / 2), so 10 clients offer 1,000 ops/s.
 pub const BUDGET_CLIENTS: u32 = 10;
 
+/// The idle the [`budget_run`] ends with, after its last write: 60 s.
+pub const BUDGET_IDLE_US: u64 = 60_000_000;
+
 /// What [`budget_run`] measured.
 #[derive(Debug, Clone)]
 pub struct RequestCounts {
@@ -306,6 +370,9 @@ pub struct RequestCounts {
     pub mean_segment_bytes: u64,
     /// The encoded size of the newest checkpoint, 0 if none was written.
     pub last_checkpoint_bytes: u64,
+    /// GETs of `log/` started during the run's final [`BUDGET_IDLE_US`] of idle, with every
+    /// compactor caught up.
+    pub idle_log_gets: u64,
 }
 
 impl RequestCounts {
@@ -322,7 +389,9 @@ impl RequestCounts {
 /// The request-budget workload (spec section 1.5): [`BUDGET_OPS`] ops at about 1,000/s, no
 /// faults, no crashes or pauses, the S3 Standard latency profile, under `preset`'s own owner
 /// configuration on a Standard bucket (not the sim's pinned `window_us`: the budget is per
-/// preset). Returns what the storage model counted.
+/// preset), and one compactor with the preset's checkpoint policy, fallback poll and memory
+/// budget (on an 8 GiB host). The run ends with [`BUDGET_IDLE_US`] of idle. Returns what the
+/// storage model counted.
 pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
     let cfg = SimConfig {
         seed,
@@ -336,6 +405,16 @@ pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
         pause_rate: 0.0,
         max_resubmits: 0,
         max_steps: 5_000_000,
+        compactors: CompactorSetup {
+            count: 1,
+            config: CompactorConfig {
+                checkpoint: preset.checkpoint_policy(),
+                fallback_poll_us: preset.fallback_poll_us(),
+                ..CompactorConfig::default()
+            },
+            memory_bytes: preset.compactor_memory_bytes(8 << 30),
+        },
+        idle_tail_us: BUDGET_IDLE_US,
     };
     let run = simulate(cfg, preset.owner_config(BucketKind::Standard));
     if let Err(v) = run.check() {
@@ -355,11 +434,26 @@ pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
         .iter()
         .rfind(|(k, _)| k.as_str().starts_with(&ckpt_prefix))
         .map_or(0, |(_, v)| v.len() as u64);
+    let idle_from = run
+        .report
+        .idle_from
+        .expect("the budget run has an idle tail");
+    let idle_log_gets = run
+        .sim
+        .trace()
+        .iter()
+        .filter(|e| e.start >= idle_from && e.start < run.final_start)
+        .filter(|e| {
+            matches!(&e.req, cambiumdb_core::storage::StorageRequest::Get { key, .. }
+                if key.as_str().starts_with(&log_prefix))
+        })
+        .count() as u64;
     RequestCounts {
         counts: run.sim.storage().request_counts_before(run.final_start),
         ops: BUDGET_OPS,
         mean_segment_bytes: logs.iter().sum::<u64>() / logs.len().max(1) as u64,
         last_checkpoint_bytes: newest_ckpt,
+        idle_log_gets,
     }
 }
 

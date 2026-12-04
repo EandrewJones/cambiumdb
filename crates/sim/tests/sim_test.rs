@@ -1,10 +1,13 @@
 //! The simulator driving the real owner, checked against spec section 5.7's invariants.
+use cambiumdb_core::coverage::{CompactorTransition, Item};
 use cambiumdb_core::encoding::{encode_segment, segment_hash};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice};
+use cambiumdb_core::storage::StorageRequest;
 use cambiumdb_core::types::{LogStatus, Outcome, Seq};
 use cambiumdb_sim::invariants::read_log;
 use cambiumdb_sim::real::{self, namespace, FaultProfile};
+use cambiumdb_sim::scheduler::Actor;
 use cambiumdb_sim::{LatencyProfile, SimConfig};
 
 fn profile() -> LatencyProfile {
@@ -302,4 +305,49 @@ fn checkpoint_damage_reaches_full_replay() {
         existed >= 1 && skipped == existed
     });
     assert!(full_replay.is_some(), "no all-bad final recovery in 0..300");
+}
+
+#[test]
+fn compactor_writes_checkpoints() {
+    // Owners write no checkpoint: every `ckpt/` and `sum/` put is a compactor's. Checkpoints
+    // and their summaries land in almost every standard run, the final recovery loads one, and the
+    // compactors write them through the whole sequence (C6, C7).
+    let (mut with_ckpt, mut with_sum, mut loaded) = (0, 0, 0);
+    let mut cov = cambiumdb_core::coverage::Coverage::default();
+    for seed in 0..20 {
+        let run = simulate(standard(seed, false));
+        run.check()
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        assert!(run.sim.compactor_count() >= 1, "seed {seed}: no compactor");
+        let trace = run.sim.trace();
+        let actors = run.sim.trace_actors();
+        assert_eq!(trace.len(), actors.len());
+        for (e, actor) in trace.iter().zip(actors) {
+            if let StorageRequest::PutIfAbsent { key, .. } = &e.req {
+                let k = key.as_str();
+                if k.contains("/ckpt/") || k.contains("/sum/") {
+                    assert!(
+                        matches!(actor, Actor::Compactor(_)),
+                        "seed {seed}: {k} put by {actor:?}"
+                    );
+                }
+            }
+        }
+        let history = run.sim.storage().history();
+        with_ckpt += usize::from(history.keys().any(|k| k.as_str().contains("/ckpt/")));
+        with_sum += usize::from(history.keys().any(|k| k.as_str().contains("/sum/")));
+        let c = run.coverage();
+        let (skipped, existed) = run.final_skips();
+        loaded += usize::from(existed > skipped);
+        cov.merge(&c);
+    }
+    assert!(with_ckpt >= 18, "runs with a checkpoint: {with_ckpt}/20");
+    assert!(with_sum >= 18, "runs with a summary: {with_sum}/20");
+    assert!(
+        loaded >= 15,
+        "final recoveries that loaded a checkpoint: {loaded}/20"
+    );
+    for c in [CompactorTransition::C6, CompactorTransition::C7] {
+        assert!(cov.count(Item::Compactor(c)) > 0, "{c:?} never reached");
+    }
 }

@@ -541,7 +541,7 @@ fn forced_crash_at_step() {
 fn inflight_at_serving(overrides: serde_json::Value) -> Scenario {
     let json = serde_json::json!({
         "schema": 1,
-        "run": {"seed": 147, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
+        "run": {"seed": 166, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
         "overrides": overrides,
     });
     parse(&json.to_string())
@@ -635,12 +635,13 @@ const FINAL_WHY: &str = "the main stage ended before it fired";
 
 #[test]
 fn action_in_final_stage_is_inapplicable() {
-    // Seed 1's main run ends before step 30, so the crash would land on the final recovery.
+    // Seed 1's main run ends before step 100 (at 64, with its compactor's steps), so the crash
+    // would land on the final recovery.
     let d = run_all(forced(
         "standard",
-        serde_json::json!([{"when": {"step": 30}, "crash": {"owner": 0}}]),
+        serde_json::json!([{"when": {"step": 100}, "crash": {"owner": 0}}]),
     ));
-    assert!(d.final_stage_step() < 30);
+    assert!(d.final_stage_step() < 100);
     assert_eq!(
         d.statuses(),
         vec![OverrideState::Inapplicable {
@@ -680,11 +681,11 @@ fn action_on_dead_owner_inapplicable() {
 #[test]
 fn crash_while_paused_does_not_resume() {
     // A forced crash of a paused owner: its resumption later finds the slot dead, and must
-    // report nothing.
+    // report nothing. The pause outlasts step 6.
     let d = run_all(forced(
         "standard",
         serde_json::json!([
-            {"when": {"step": 5}, "pause": {"owner": 0, "for_us": 1000}},
+            {"when": {"step": 5}, "pause": {"owner": 0, "for_us": 100000}},
             {"when": {"step": 6}, "crash": {"owner": 0}},
         ]),
     ));

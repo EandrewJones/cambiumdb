@@ -162,6 +162,22 @@ impl StorageModel {
         counts
     }
 
+    /// The highest `log/` slot of `ns` stored now (0 for none). Slot keys are fixed-width,
+    /// so the last key under the prefix is the highest slot.
+    pub fn last_log_slot(&self, ns: &cambiumdb_core::types::Namespace) -> u64 {
+        let prefix = cambiumdb_core::keys::log_prefix(ns);
+        // The prefix ends in '/'; every key under it sorts below the prefix with '0' there.
+        let mut end = prefix.as_str().to_owned();
+        end.pop();
+        end.push('0');
+        let end = Key::new(end).expect("a valid key");
+        self.objects
+            .range(prefix..end)
+            .next_back()
+            .and_then(|(k, _)| cambiumdb_core::keys::parse_number(k))
+            .unwrap_or(0)
+    }
+
     pub fn contains(&self, key: &Key) -> bool {
         self.objects.contains_key(key)
     }

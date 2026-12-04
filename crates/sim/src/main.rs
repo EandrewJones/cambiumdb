@@ -49,6 +49,7 @@ use cambiumdb_sim::genome::Genome;
 use cambiumdb_sim::invariants::InvariantViolation;
 use cambiumdb_sim::real::{sim_config, simulate, FaultProfile, RealRun};
 use cambiumdb_sim::scenario::Scenario;
+use cambiumdb_sim::scheduler::Actor;
 use cambiumdb_sim::search::Search;
 use cambiumdb_sim::stepping::{OverrideState, Run};
 use cambiumdb_sim::{LatencyProfile, SimConfig, SimReport};
@@ -279,6 +280,10 @@ struct Totals {
     fenced: u64,
     corrupted_checkpoints: u64,
     skipped_checkpoints: u64,
+    compactor_crashes: u64,
+    notices_lost: u64,
+    compactor_skips: u64,
+    compactor_reloads: u64,
     failures: Vec<(u64, InvariantViolation)>,
     /// Every owner's coverage, over every seed (failed ones too).
     coverage: Coverage,
@@ -298,6 +303,14 @@ impl Totals {
             .iter()
             .filter(|(_, n)| matches!(n, Notice::CheckpointSkipped { .. }))
             .count() as u64;
+        self.compactor_crashes += u64::from(r.compactor_crashes);
+        self.notices_lost += u64::from(r.notices_lost);
+        for (_, n) in &r.compactor_notices {
+            match n {
+                Notice::CheckpointSkipped { .. } => self.compactor_skips += 1,
+                Notice::CompactorReloaded { .. } => self.compactor_reloads += 1,
+            }
+        }
         for (_, o, _) in &r.acks {
             match o {
                 Outcome::Committed { .. } => self.committed += 1,
@@ -366,6 +379,11 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
         t.corrupted_checkpoints,
         t.skipped_checkpoints
     );
+    println!(
+        "  compactors: crashes {}, notices lost {}, checkpoints skipped {}, reloads {} \
+         (C rows below: their transitions)",
+        t.compactor_crashes, t.notices_lost, t.compactor_skips, t.compactor_reloads
+    );
     for (seed, v) in &t.failures {
         println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
     }
@@ -427,9 +445,19 @@ fn replay(label: &str, cfg: SimConfig, owner: OwnerConfig, args: &Args) -> ExitC
 /// verdict); true if the invariants hold.
 fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
     if args.trace {
-        for (i, e) in run.sim.trace().iter().enumerate() {
+        for (i, (e, actor)) in run
+            .sim
+            .trace()
+            .iter()
+            .zip(run.sim.trace_actors())
+            .enumerate()
+        {
+            let who = match actor {
+                Actor::Owner(o) => format!("owner {o}"),
+                Actor::Compactor(c) => format!("compactor {c}"),
+            };
             println!(
-                "{i:>6} {:>10}..{:>10}us {} -> {}",
+                "{i:>6} {:>10}..{:>10}us {who:<12} {} -> {}",
                 e.start.0,
                 e.end.0,
                 describe_request(&e.req),
@@ -457,6 +485,21 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
                 }
                 Notice::CompactorReloaded { reason } => {
                     println!("notice owner {owner}: compactor reloaded: {reason}");
+                }
+            }
+        }
+        for (c, n) in &run.report.compactor_notices {
+            match n {
+                Notice::CheckpointSkipped {
+                    segment, reason, ..
+                } => {
+                    println!(
+                        "notice compactor {c}: skipped checkpoint segment {}: {reason}",
+                        segment.0
+                    );
+                }
+                Notice::CompactorReloaded { reason } => {
+                    println!("notice compactor {c}: reloaded: {reason}");
                 }
             }
         }

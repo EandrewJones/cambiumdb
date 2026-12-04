@@ -61,6 +61,28 @@ pub struct Snapshot {
     pub invariants: InvariantStatus,
     /// Per scenario override, in list order.
     pub overrides: Vec<OverrideStatus>,
+    /// By compactor slot (issue #9, PR 2). Their requests in flight are not in `inflight`,
+    /// which lists owners' requests only.
+    pub compactors: Vec<CompactorView>,
+}
+
+/// One compactor slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompactorView {
+    pub compactor: usize,
+    /// `idle`, `waiting`, `load`, `follow`, `write` or `closed`. A crashed compactor keeps the
+    /// last phase it was seen in.
+    pub phase: String,
+    /// `live`, `crashed` or `closed { reason }` (never `paused`).
+    pub status: OwnerStatus,
+    /// Storage requests issued and not completed, stale ones included.
+    pub inflight: u32,
+    /// It holds the pool's one worker.
+    pub granted: bool,
+    /// The size of the index it kept, as it last reported it to the pool; 0 once evicted.
+    pub resident_bytes: u64,
+    /// The highest log slot it knows to have landed; 0 for a crashed compactor.
+    pub known_tail: u64,
 }
 
 /// One owner slot.
@@ -239,6 +261,8 @@ pub(super) struct Book {
     recent: VecDeque<Event>,
     /// Why each slot closed, by slot.
     closed: Vec<Option<String>>,
+    /// Why each compactor closed, by compactor slot.
+    compactor_closed: Vec<Option<String>>,
     end: Option<EndCheck>,
 }
 
@@ -258,6 +282,9 @@ impl Run {
             match e {
                 Event::Reply {
                     key, created: true, ..
+                }
+                | Event::CompactorReply {
+                    key, created: true, ..
                 } => self.observe_created(key),
                 // A delete that took effect: the reply cannot say (an ambiguous one may or may
                 // not have), so read storage, which holds what the reply left.
@@ -266,7 +293,20 @@ impl Run {
                     result: ReplyResult::Deleted | ReplyResult::Ambiguous { .. },
                     created: false,
                     ..
+                }
+                | Event::CompactorReply {
+                    key,
+                    result: ReplyResult::Deleted | ReplyResult::Ambiguous { .. },
+                    created: false,
+                    ..
                 } => self.observe_removed(key),
+                Event::CompactorClosed { compactor, reason } => {
+                    let b = &mut self.book;
+                    if b.compactor_closed.len() <= *compactor {
+                        b.compactor_closed.resize(compactor + 1, None);
+                    }
+                    b.compactor_closed[*compactor] = Some(reason.clone());
+                }
                 Event::Acked { outcome, .. } => {
                     let b = &mut self.book;
                     match outcome {
@@ -428,7 +468,46 @@ impl Run {
                 end: b.end.clone().unwrap_or(EndCheck::Pending),
             },
             overrides: self.override_status(),
+            compactors: self.compactor_views(),
         }
+    }
+
+    fn compactor_views(&self) -> Vec<CompactorView> {
+        (0..self.sim.compactor_count())
+            .map(|compactor| {
+                let slot = self.sim.compactor_view(compactor);
+                let machine = self.sim.compactor(compactor);
+                let phase = match (machine, self.compactor_phases.get(compactor)) {
+                    (Some(m), _) => m.phase_name().to_owned(),
+                    (None, Some(Some(p))) => (*p).to_owned(),
+                    _ => String::new(),
+                };
+                let status = if !slot.live_machine {
+                    OwnerStatus::Crashed
+                } else if slot.closed {
+                    OwnerStatus::Closed {
+                        reason: self
+                            .book
+                            .compactor_closed
+                            .get(compactor)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    OwnerStatus::Live
+                };
+                CompactorView {
+                    compactor,
+                    phase,
+                    status,
+                    inflight: slot.inflight,
+                    granted: slot.granted,
+                    resident_bytes: slot.resident_bytes,
+                    known_tail: machine.map_or(0, |m| m.known_tail().0),
+                }
+            })
+            .collect()
     }
 
     fn owner_views(&self) -> Vec<OwnerView> {

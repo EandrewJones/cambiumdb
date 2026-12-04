@@ -13,15 +13,21 @@
 //!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
 //!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
 //!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
-//!   resolves) and 5 (every owner's checkpoint skip is of a damaged checkpoint, the final
-//!   owner skips exactly the damaged ones newest first, and every owner's index and every
+//!   resolves) and 5 (every owner's and compactor's checkpoint skip is of a damaged
+//!   checkpoint, or of one deleted under it, the final owner skips exactly the damaged ones
+//!   newest first, every intact checkpoint equals core's replay of the log up to it and every
+//!   summary matches its checkpoint (`checkpoint_matches_log`), each compactor lists `ckpt/`
+//!   right before each checkpoint put, and every owner's and compactor's index and every
 //!   checkpoint equal the model at their segment, thinned ones read from `history`) and 13a
 //!   (the newest checkpoint that ever landed is still stored; its id is 13).
-use crate::scheduler::Monitor;
+//!
+//! Compactors write every checkpoint and summary and do all thinning. A compactor that closes
+//! fails the run like an owner closing `Corrupt` (2) or `StoragePermanent` (10).
+use crate::scheduler::{Actor, Monitor};
 use crate::storage_model::StorageModel;
 use bytes::Bytes;
 use cambiumdb_core::conformance::{self, TraceEvent};
-use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
+use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, decode_summary, segment_hash};
 use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice, SkipKind};
@@ -61,6 +67,15 @@ pub struct RunContext<'a> {
     pub lost: &'a [ClientTag],
     /// Every owner's committed state: the crashed ones as they died, and the rest at the end.
     pub owner_indexes: Vec<&'a Index>,
+    /// Every compactor's resident index: the crashed ones' as they died, and the rest at the
+    /// end. A compactor without one (evicted, or never built) adds nothing.
+    pub compactor_indexes: Vec<&'a Index>,
+    /// Every compactor notice, with the compactor slot that emitted it, in order.
+    pub compactor_notices: &'a [(usize, Notice)],
+    /// Why each compactor that closed did so.
+    pub compactor_closed: &'a [CloseReason],
+    /// Who issued each event of the trace, parallel to it.
+    pub trace_actors: &'a [Actor],
     /// `outcome()` of the machine still in a slot at the end; `None` if the slot crashed.
     pub slot_outcome: &'a dyn Fn(usize, &OpId) -> Option<Option<Outcome>>,
     /// The owner started on the finished log: its phase and index, and its `outcome()`.
@@ -812,6 +827,15 @@ pub fn check_invariants(
             }
         }
     }
+    // A compactor is never fenced: any close is a bug or a permanent storage error.
+    if let Some(c) = ctx.compactor_closed.first() {
+        match c {
+            CloseReason::StoragePermanent(m) => {
+                return fail(10, format!("a compactor closed StoragePermanent: {m}"))
+            }
+            other => return fail(2, format!("a compactor closed: {other:?}")),
+        }
+    }
     let mut checker = LogChecker::new(ctx.ns.clone());
     for op in ctx.submissions.values() {
         checker.add_op(op)?;
@@ -854,6 +878,8 @@ pub fn check_invariants(
     }
     check_resolution(acks, ctx, &checker)?;
     check_skip_notices(storage, trace, ctx)?;
+    check_checkpoints_match_log(storage, ctx.ns)?;
+    check_list_before_checkpoint_put(trace, ctx)?;
     check_newest_checkpoint_present(storage, trace, ctx.ns)?;
     match recovery {
         Some(v) => Err(v),
@@ -863,10 +889,11 @@ pub fn check_invariants(
 
 /// The `ckpt/` segments stored when the final owner started, newest first. Thinning deletes
 /// checkpoints, so the stored set at the end is not the set at the start: that set is every
-/// checkpoint now stored plus those only the final owner's own deletes removed, minus those put
-/// at or after `final_start` (the final owner's own). A checkpoint deleted before `final_start`
-/// is not counted; the run is quiet by then, so any delete from `final_start` on is the final
-/// owner's.
+/// checkpoint now stored plus those deleted from `final_start` on, minus those put from
+/// `final_start` on. The run is quiet then: nothing is in flight, and every compactor is idle
+/// and has seen the whole log. So every put or delete of a checkpoint from `final_start` on is
+/// a compactor's that followed the final owner's fence notice (or its own fallback poll, which
+/// finds nothing new before the fence), after the final owner listed and read checkpoints.
 pub fn checkpoints_at_start(
     storage: &StorageModel,
     trace: &[TraceEvent],
@@ -972,9 +999,9 @@ fn check_newest_checkpoint_present(
     }
 }
 
-/// 5: an owner skips only checkpoints the fault model damaged (or that thinning deleted under
-/// its recovery), and the final owner skips
-/// exactly the damaged ones it finds newest first, stopping at the first good one.
+/// 5: an owner or compactor skips only checkpoints the fault model damaged (or that thinning
+/// deleted under its load), and the final owner skips exactly the damaged ones it finds newest
+/// first, stopping at the first good one.
 fn check_skip_notices(
     storage: &StorageModel,
     trace: &[TraceEvent],
@@ -1020,6 +1047,29 @@ fn check_skip_notices(
             final_skips.push(*segment);
         }
     }
+    // A compactor loads like a recovering owner: a `Damaged` skip needs damage, a `Missing` one
+    // a delete of the key that started before the empty Get's answer (another compactor's
+    // thinning, or a crashed one's delete still in flight).
+    for (slot, notice) in ctx.compactor_notices {
+        let Notice::CheckpointSkipped {
+            segment,
+            kind,
+            reason,
+        } = notice
+        else {
+            continue;
+        };
+        let excused = match kind {
+            SkipKind::Damaged => damaged(*segment),
+            SkipKind::Missing => deleted_before_empty_get(*segment),
+        };
+        if !excused {
+            return fail(
+                5,
+                format!("compactor slot {slot} skipped a healthy checkpoint: {reason}"),
+            );
+        }
+    }
     let expected: Vec<SegNo> = checkpoints_at_start(storage, trace, ctx.ns, ctx.final_start)
         .into_iter()
         .take_while(|s| damaged(*s))
@@ -1051,6 +1101,12 @@ fn recovery_targets(
             .entry(idx.last_segment().0)
             .or_default()
             .push((format!("owner index #{i}"), idx.to_checkpoint(ns)));
+    }
+    for (i, idx) in ctx.compactor_indexes.iter().enumerate() {
+        wanted
+            .entry(idx.last_segment().0)
+            .or_default()
+            .push((format!("compactor index #{i}"), idx.to_checkpoint(ns)));
     }
     let ckpt_prefix = keys::ckpt_prefix(ns);
     // Every checkpoint that landed: a thinned one is read as the first object that landed
@@ -1107,6 +1163,200 @@ fn recovery_targets(
         None => return fail(5, "no final owner".into()),
     }
     Ok(wanted)
+}
+
+/// The bytes of `key` the checks read: as stored, or, once deleted, as it first landed.
+fn landed_bytes<'s>(storage: &'s StorageModel, key: &Key) -> Option<&'s Bytes> {
+    storage
+        .objects()
+        .get(key)
+        .or_else(|| storage.history().get(key).and_then(|v| v.first()))
+}
+
+/// 5 (`checkpoint_matches_log`): every checkpoint that landed intact (not damaged by the fault
+/// model) equals core's `replay` of the log's first `segment` slots, field for field; and
+/// every summary that landed decodes, names a checkpoint that landed (intact or not) under
+/// the same segment, carries the sha256 of that checkpoint's bytes and its `last_seq`, and
+/// pins exactly the replay's segments with live inline entries and its epoch starts at that
+/// segment. Thinned objects are read from `history`.
+///
+/// Invariant 5's model comparison checks checkpoints against the checker's own model; this
+/// checks them against core's replay, exactly, and is what judges summaries. A summary put
+/// for a checkpoint that did not read back intact names a sha its stored bytes do not have.
+fn check_checkpoints_match_log(
+    storage: &StorageModel,
+    ns: &Namespace,
+) -> Result<(), InvariantViolation> {
+    let ckpt_prefix = keys::ckpt_prefix(ns);
+    let sum_prefix = keys::sum_prefix(ns);
+    let landed = |prefix: &Key| -> BTreeSet<Key> {
+        storage
+            .objects()
+            .keys()
+            .chain(storage.history().keys())
+            .filter(|k| k.as_str().starts_with(prefix.as_str()))
+            .cloned()
+            .collect()
+    };
+    let checkpoints: BTreeMap<u64, Key> = landed(&ckpt_prefix)
+        .into_iter()
+        .filter_map(|k| keys::parse_number(&k).map(|n| (n, k)))
+        .collect();
+    let mut summaries: BTreeMap<u64, Vec<Key>> = BTreeMap::new();
+    for k in landed(&sum_prefix) {
+        let Some((s, _)) = keys::parse_sum(&k) else {
+            return fail(5, format!("{} is not a summary key", k.as_str()));
+        };
+        summaries.entry(s.0).or_default().push(k);
+    }
+    if checkpoints.is_empty() && summaries.is_empty() {
+        return Ok(());
+    }
+    let want: BTreeSet<u64> = checkpoints
+        .keys()
+        .chain(summaries.keys())
+        .copied()
+        .collect();
+    let last_wanted = *want.last().expect("not empty");
+    let mut index = Index::empty();
+    let mut at = 0u64;
+    let mut segments = read_log(storage, ns)?.into_iter();
+    for s in want {
+        while at < s {
+            let Some((seg, hash)) = segments.next() else {
+                return fail(
+                    5,
+                    format!("a checkpoint or summary at segment {s} is beyond the log's end {at}"),
+                );
+            };
+            index
+                .apply_chained(&seg, hash)
+                .map_err(|e| violation(2, format!("log slot {}: {}", at + 1, e.reason)))?;
+            at += 1;
+        }
+        let ckpt_bytes = checkpoints.get(&s).and_then(|k| landed_bytes(storage, k));
+        if let Some(key) = checkpoints.get(&s) {
+            if !storage.corrupted().contains(key) {
+                let bytes = ckpt_bytes.expect("a landed key has bytes");
+                let ck = decode_checkpoint(bytes).map_err(|e| {
+                    violation(5, format!("{} does not decode: {}", key.as_str(), e.reason))
+                })?;
+                if ck != index.to_checkpoint(ns) {
+                    return fail(
+                        5,
+                        format!(
+                            "checkpoint_matches_log: {} differs from the replay of the log's first {s} segments",
+                            key.as_str()
+                        ),
+                    );
+                }
+            }
+        }
+        for key in summaries.get(&s).into_iter().flatten() {
+            let what =
+                |d: &str| violation(5, format!("checkpoint_matches_log: {}: {d}", key.as_str()));
+            let bytes = landed_bytes(storage, key).expect("a landed key has bytes");
+            let sum = decode_summary(bytes).map_err(|e| what(&e.reason))?;
+            let Some(ckpt_bytes) = ckpt_bytes else {
+                return Err(what("no checkpoint ever landed at its segment"));
+            };
+            // `segment_hash` is plain SHA-256 of the bytes, as the summary's sha is.
+            let sha = segment_hash(ckpt_bytes);
+            let (_, key_seq) = keys::parse_sum(key).expect("parsed above");
+            let expected = index.summary(sha, sum.covers_from, sum.blobs_written.clone());
+            if sum.checkpoint_sha256 != sha {
+                return Err(what("its sha256 is not that of the checkpoint stored"));
+            }
+            if sum.segment.0 != s || sum.last_seq != key_seq || sum.last_seq != index.last_seq() {
+                return Err(what(&format!(
+                    "names segment {} last_seq {}, the log has last_seq {} there",
+                    sum.segment.0,
+                    sum.last_seq.0,
+                    index.last_seq().0
+                )));
+            }
+            if sum.pinned_segments != expected.pinned_segments
+                || sum.pinned_blobs != expected.pinned_blobs
+                || sum.epoch_starts != expected.epoch_starts
+            {
+                return Err(what(&format!(
+                    "pins {:?} / epoch starts {:?}, the replay has {:?} / {:?}",
+                    sum.pinned_segments,
+                    sum.epoch_starts,
+                    expected.pinned_segments,
+                    expected.epoch_starts
+                )));
+            }
+            if sum.covers_from.0 >= s {
+                return Err(what(&format!("covers from {} to {s}", sum.covers_from.0)));
+            }
+        }
+        if s == last_wanted {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 5 (the compactor's step 3): in each compactor's own requests on `ckpt/` and `sum/`, by
+/// start time, a checkpoint put follows a `List ckpt/` that answered and named no checkpoint
+/// at or above it, with nothing in between but earlier attempts of the same put. So no
+/// compactor writes behind a checkpoint it could have seen. (A checkpoint landing between
+/// that List and the put is the race the protocol allows.) Its `log/` reads are left out:
+/// a build's read-ahead may still be in flight when the List goes out.
+fn check_list_before_checkpoint_put(
+    trace: &[TraceEvent],
+    ctx: &RunContext,
+) -> Result<(), InvariantViolation> {
+    let ckpt_prefix = keys::ckpt_prefix(ctx.ns);
+    let sum_prefix = keys::sum_prefix(ctx.ns);
+    let on_checkpoints = |e: &TraceEvent| {
+        let k = crate::scheduler::request_key(&e.req).as_str();
+        k.starts_with(ckpt_prefix.as_str()) || k.starts_with(sum_prefix.as_str())
+    };
+    let mut by_compactor: BTreeMap<usize, Vec<&TraceEvent>> = BTreeMap::new();
+    for (e, actor) in trace.iter().zip(ctx.trace_actors) {
+        if let Actor::Compactor(c) = actor {
+            if on_checkpoints(e) {
+                by_compactor.entry(*c).or_default().push(e);
+            }
+        }
+    }
+    for (c, mut events) in by_compactor {
+        events.sort_by_key(|e| e.start);
+        for (i, e) in events.iter().enumerate() {
+            let StorageRequest::PutIfAbsent { key, .. } = &e.req else {
+                continue;
+            };
+            let Some(s) =
+                keys::parse_number(key).filter(|_| key.as_str().starts_with(ckpt_prefix.as_str()))
+            else {
+                continue;
+            };
+            let before = events[..i].iter().rev().find(
+                |p| !matches!(&p.req, StorageRequest::PutIfAbsent { key: k, .. } if k == key),
+            );
+            let listed_clear = match before.map(|p| (&p.req, &p.resp)) {
+                Some((StorageRequest::List { prefix }, StorageResponse::List(Ok(keys))))
+                    if *prefix == ckpt_prefix =>
+                {
+                    keys.iter().filter_map(keys::parse_number).all(|n| n < s)
+                }
+                _ => false,
+            };
+            if !listed_clear {
+                return fail(
+                    5,
+                    format!(
+                        "compactor slot {c} put {} at {}us without a List of ckpt/ right before it that showed nothing at or above it",
+                        key.as_str(),
+                        e.start.0
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 1: every `Committed{seq}` and `Conflict` ack agrees with the log; and a `NotCommitted`
@@ -1293,6 +1543,10 @@ mod tests {
             instances: &[],
             lost: &[],
             owner_indexes: Vec::new(),
+            compactor_indexes: Vec::new(),
+            compactor_notices: &[],
+            compactor_closed: &[],
+            trace_actors: &[],
             slot_outcome: &slot_outcome,
             final_owner: None,
             hit_step_cap: false,
@@ -1330,6 +1584,10 @@ mod tests {
             instances: &[],
             lost: &[],
             owner_indexes: Vec::new(),
+            compactor_indexes: Vec::new(),
+            compactor_notices: &[],
+            compactor_closed: &[],
+            trace_actors: &[],
             slot_outcome: &slot_outcome,
             final_owner: None,
             hit_step_cap: false,
@@ -1339,6 +1597,131 @@ mod tests {
             final_start: Instant(1_000),
         };
         check_skip_notices(&storage, storage.trace(), &ctx)
+    }
+
+    /// Runs `check_skip_notices` on one skip of `ckpt/4` by compactor slot 0 over a storage
+    /// that has run `calls`.
+    fn compactor_skip_of_4(
+        calls: Vec<StorageRequest>,
+        kind: SkipKind,
+    ) -> Result<(), InvariantViolation> {
+        let ns = namespace();
+        let storage = model_after(calls);
+        let compactor_notices = [(
+            0,
+            Notice::CheckpointSkipped {
+                segment: SegNo(4),
+                kind,
+                reason: "ns/check/ckpt/4: x".into(),
+            },
+        )];
+        let slot_outcome = |_: usize, _: &OpId| None;
+        let ctx = RunContext {
+            ns: &ns,
+            submissions: &BTreeMap::new(),
+            ack_owners: &[],
+            instances: &[],
+            lost: &[],
+            owner_indexes: Vec::new(),
+            compactor_indexes: Vec::new(),
+            compactor_notices: &compactor_notices,
+            compactor_closed: &[],
+            trace_actors: &[],
+            slot_outcome: &slot_outcome,
+            final_owner: None,
+            hit_step_cap: false,
+            per_step: None,
+            notices: &[],
+            final_slot: 1,
+            final_start: Instant(1_000),
+        };
+        check_skip_notices(&storage, storage.trace(), &ctx)
+    }
+
+    #[test]
+    fn a_compactor_skip_is_excused_only_by_damage_or_a_delete_under_it() {
+        // Missing, after a delete started before the Get that found nothing: excused.
+        compactor_skip_of_4(
+            vec![put_ckpt(4), del_ckpt(4), get_ckpt(4)],
+            SkipKind::Missing,
+        )
+        .expect("excused");
+        // Missing with no delete, or Damaged with no damage: caught.
+        for (calls, kind) in [
+            (vec![get_ckpt(4)], SkipKind::Missing),
+            (vec![put_ckpt(4), get_ckpt(4)], SkipKind::Damaged),
+            (
+                vec![put_ckpt(4), del_ckpt(4), get_ckpt(4)],
+                SkipKind::Damaged,
+            ),
+        ] {
+            let v = compactor_skip_of_4(calls, kind).expect_err("caught");
+            assert_eq!(v.id, 5, "{}", v.detail);
+            assert!(v.detail.contains("compactor slot 0"), "{}", v.detail);
+        }
+    }
+
+    fn list_ckpt() -> StorageRequest {
+        StorageRequest::List {
+            prefix: keys::ckpt_prefix(&namespace()),
+        }
+    }
+
+    /// `check_list_before_checkpoint_put` over `calls`, each made by the actor beside it.
+    fn list_check(calls: Vec<(Actor, StorageRequest)>) -> Result<(), InvariantViolation> {
+        let ns = namespace();
+        let (actors, calls): (Vec<Actor>, Vec<StorageRequest>) = calls.into_iter().unzip();
+        let storage = model_after(calls);
+        let slot_outcome = |_: usize, _: &OpId| None;
+        let ctx = RunContext {
+            ns: &ns,
+            submissions: &BTreeMap::new(),
+            ack_owners: &[],
+            instances: &[],
+            lost: &[],
+            owner_indexes: Vec::new(),
+            compactor_indexes: Vec::new(),
+            compactor_notices: &[],
+            compactor_closed: &[],
+            trace_actors: &actors,
+            slot_outcome: &slot_outcome,
+            final_owner: None,
+            hit_step_cap: false,
+            per_step: None,
+            notices: &[],
+            final_slot: 0,
+            final_start: Instant(0),
+        };
+        check_list_before_checkpoint_put(storage.trace(), &ctx)
+    }
+
+    #[test]
+    fn a_checkpoint_put_needs_a_clear_listing_right_before_it() {
+        let (a, b) = (Actor::Compactor(0), Actor::Compactor(1));
+        let log_get = StorageRequest::Get {
+            key: keys::log(&namespace(), SegNo(9)),
+            range: None,
+        };
+        // List (empty), a log read, a retried put: fine. Another compactor's checkpoint
+        // landing in between is the race the protocol allows.
+        list_check(vec![
+            (a, list_ckpt()),
+            (b, list_ckpt()),
+            (b, put_ckpt(5)),
+            (a, log_get.clone()),
+            (a, put_ckpt(4)),
+            (a, put_ckpt(4)),
+        ])
+        .expect("listed right before");
+        // No List right before (a summary put came between), or one that showed ckpt/4.
+        for calls in [
+            vec![(a, list_ckpt()), (a, get_ckpt(2)), (a, put_ckpt(4))],
+            vec![(b, put_ckpt(4)), (a, list_ckpt()), (a, put_ckpt(4))],
+            vec![(a, put_ckpt(4))],
+        ] {
+            let v = list_check(calls).expect_err("caught");
+            assert_eq!(v.id, 5, "{}", v.detail);
+        }
     }
 
     fn get_ckpt(n: u64) -> StorageRequest {

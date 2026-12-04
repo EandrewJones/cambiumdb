@@ -9,6 +9,8 @@ use crate::stepping::{
 };
 use crate::storage_model::{classify, FaultCounts, Issued, LatencyProfile, StorageModel};
 use crate::workload;
+use bytes::Bytes;
+use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput, CompactorOutput};
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -16,7 +18,7 @@ use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId};
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 #[derive(Debug, Clone)]
 pub struct SimConfig {
@@ -43,6 +45,51 @@ pub struct SimConfig {
     pub max_resubmits: u32,
     /// `run` stops after this many steps and sets `SimReport::hit_step_cap`.
     pub max_steps: u64,
+    /// The compactors that follow the owners' notices and write checkpoints.
+    pub compactors: CompactorSetup,
+    /// Once the run is quiet (see [`Sim::advance`]) for the first time, it stays idle this much
+    /// longer before it stops, firing only the compactors' timers. 0 stops at once.
+    pub idle_tail_us: u64,
+}
+
+/// The compactors of a run: actors beside the owners, sharing a modelled worker pool.
+///
+/// - **The pool** has one worker. `WantGrant` requests queue FIFO and a compactor re-queues
+///   behind the others after each grant, so compactors are served round-robin. After each
+///   `Released`, the least recently granted compactors with a resident index are sent `Evict`
+///   until the resident total is within `memory_bytes`; with a budget of 0, the compactor that
+///   released is always sent `Evict`.
+/// - **Notices.** Each owner's `Output::Committed` goes, with its bytes, to every live
+///   compactor after a short delay, or is lost at the run's `notice_loss` rate.
+/// - **Crashes.** At the run's `crash_rate` per step, a live compactor crashes (its requests
+///   in flight still take effect) and a replacement starts.
+#[derive(Debug, Clone, Copy)]
+pub struct CompactorSetup {
+    /// How many run at once; 0 runs none. All serve the run's one namespace, so two race.
+    pub count: u32,
+    pub config: CompactorConfig,
+    /// The pool's budget for resident indexes (the engine's `compactor_memory_bytes`).
+    pub memory_bytes: u64,
+}
+
+impl CompactorSetup {
+    /// No compactors.
+    pub fn none() -> CompactorSetup {
+        CompactorSetup {
+            count: 0,
+            config: CompactorConfig::default(),
+            memory_bytes: 0,
+        }
+    }
+}
+
+/// Who issued a storage request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    /// Owner slot `n`.
+    Owner(usize),
+    /// Compactor slot `n`.
+    Compactor(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +110,15 @@ pub struct SimReport {
     pub lost: Vec<ClientTag>,
     /// The first violation the per-step monitor reported, if any. The run stops there.
     pub violation: Option<InvariantViolation>,
+    /// Every compactor notice, with the compactor slot that emitted it, in emission order.
+    pub compactor_notices: Vec<(usize, Notice)>,
+    /// Why each compactor that closed did so.
+    pub compactor_closed: Vec<CloseReason>,
+    pub compactor_crashes: u32,
+    /// Owner notices to compactors that the `notice_loss` fault dropped.
+    pub notices_lost: u32,
+    /// When the idle tail (`SimConfig::idle_tail_us`) began, if the run had one.
+    pub idle_from: Option<Instant>,
 }
 
 /// Checks run as the simulation goes, after the step that caused each event.
@@ -116,6 +172,40 @@ enum EventKind {
     StartOwner,
     /// Ends the addressed owner's pause and sends it traffic.
     Resume,
+    /// A compactor's storage request completes. As for an owner, the effect happens even if
+    /// the compactor crashed since.
+    CompactorStorageDone {
+        compactor: usize,
+        req: ReqId,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+        forced: Option<usize>,
+    },
+    CompactorTick {
+        compactor: usize,
+    },
+    /// A notice, grant or eviction for a compactor; dropped if it crashed first.
+    ToCompactor {
+        compactor: usize,
+        input: CompactorInput,
+    },
+}
+
+impl EventKind {
+    /// A compactor's timer: the only kind of event an idle, caught-up run still queues.
+    fn is_compactor_tick(&self) -> bool {
+        matches!(self, EventKind::CompactorTick { .. })
+    }
+
+    fn is_for_compactor(&self) -> bool {
+        matches!(
+            self,
+            EventKind::CompactorStorageDone { .. }
+                | EventKind::CompactorTick { .. }
+                | EventKind::ToCompactor { .. }
+        )
+    }
 }
 
 struct Queued {
@@ -155,6 +245,103 @@ struct Slot<M> {
     inflight: u32,
     /// Frozen until then: inputs addressed to it are held back.
     paused_until: Option<Instant>,
+}
+
+/// One compactor's place in the simulation. A crashed compactor's slot keeps no machine; its
+/// replacement gets a new slot.
+struct CompactorSlot {
+    machine: Option<Compactor>,
+    closed: bool,
+    /// Storage requests issued and not yet completed, stale ones included.
+    inflight: u32,
+}
+
+/// A compactor slot's bookkeeping, as [`Sim::compactor_view`] reports it.
+pub(crate) struct CompactorSlotView {
+    pub closed: bool,
+    pub inflight: u32,
+    pub live_machine: bool,
+    /// It holds the pool's worker.
+    pub granted: bool,
+    /// The resident bytes it last reported to the pool (0 once evicted).
+    pub resident_bytes: u64,
+}
+
+/// The compactor pool: one worker, FIFO grants, an LRU budget for resident indexes.
+#[derive(Default)]
+struct Pool {
+    waiting: VecDeque<usize>,
+    holder: Option<usize>,
+    /// Resident bytes by compactor, as last reported by `Released`.
+    resident: BTreeMap<usize, u64>,
+    /// The grant number each compactor last received, for LRU eviction.
+    granted_at: BTreeMap<usize, u64>,
+    grants: u64,
+    memory_bytes: u64,
+}
+
+impl Pool {
+    fn want(&mut self, c: usize) {
+        if self.holder != Some(c) && !self.waiting.contains(&c) {
+            self.waiting.push_back(c);
+        }
+    }
+
+    /// `c` handed its grant back with `resident_bytes` kept. Returns the compactors to evict,
+    /// least recently granted first.
+    fn release(&mut self, c: usize, resident_bytes: u64) -> Vec<usize> {
+        if self.holder == Some(c) {
+            self.holder = None;
+        }
+        self.resident.insert(c, resident_bytes);
+        // A budget of 0 is pure transient: drop every index, even one that estimates 0 bytes
+        // (an empty namespace's), which the loop below would keep.
+        if self.memory_bytes == 0 {
+            self.resident.insert(c, 0);
+            return vec![c];
+        }
+        let mut evict = Vec::new();
+        let mut total: u64 = self.resident.values().sum();
+        while total > self.memory_bytes {
+            let Some(&victim) = self
+                .resident
+                .iter()
+                .filter(|(_, b)| **b > 0)
+                .map(|(c, _)| c)
+                .min_by_key(|c| self.granted_at.get(c).copied().unwrap_or(0))
+            else {
+                break;
+            };
+            total -= self.resident.insert(victim, 0).unwrap_or(0);
+            evict.push(victim);
+        }
+        evict
+    }
+
+    /// `c` crashed or closed: it holds and wants nothing.
+    fn forget(&mut self, c: usize) {
+        self.waiting.retain(|w| *w != c);
+        if self.holder == Some(c) {
+            self.holder = None;
+        }
+        self.resident.remove(&c);
+    }
+
+    /// Hands the free worker to the next waiting compactor `live` accepts.
+    fn next_grant(&mut self, live: impl Fn(usize) -> bool) -> Option<usize> {
+        if self.holder.is_some() {
+            return None;
+        }
+        while let Some(c) = self.waiting.pop_front() {
+            if live(c) {
+                self.holder = Some(c);
+                self.grants += 1;
+                self.granted_at.insert(c, self.grants);
+                return Some(c);
+            }
+        }
+        None
+    }
 }
 
 /// One slot's bookkeeping, as [`Sim::slot_view`] reports it.
@@ -239,10 +426,26 @@ pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     events: Vec<Event>,
     /// The scenario's request overrides, in list order.
     request_overrides: Vec<RequestOverride>,
-    /// Requests issued so far by `(slot, class, op)`, and by `(class, op)` over all slots.
-    /// Counted only when there are request overrides.
+    /// Requests issued so far by `(owner slot, class, op)`, and by `(class, op)` over every
+    /// owner and compactor. Counted only when there are request overrides.
     issued_by_slot: BTreeMap<(usize, KeyClass, ReqOp), u32>,
     issued_all: BTreeMap<(KeyClass, ReqOp), u32>,
+    /// Who issued each storage trace event, parallel to the trace.
+    trace_actors: Vec<Actor>,
+    compactor_setup: CompactorSetup,
+    compactors: Vec<CompactorSlot>,
+    dead_compactors: Vec<Compactor>,
+    pool: Pool,
+    compactor_notices: Vec<(usize, Notice)>,
+    compactor_closed: Vec<CloseReason>,
+    compactor_crashes: u32,
+    notice_loss: f64,
+    notices_lost: u32,
+    /// Queued events other than compactor ticks.
+    busy_events: usize,
+    idle_tail_us: u64,
+    idle_from: Option<Instant>,
+    idle_until: Option<Instant>,
 }
 
 /// Client retry delay: uniform in [1 ms, 50 ms).
@@ -258,6 +461,10 @@ const MAX_OWNER_SLOTS: usize = 400;
 const MAX_QUEUED_EVENTS: usize = 200_000;
 /// A resumed owner is sent this many ops, 1 ms apart.
 const RESUME_TRAFFIC: u64 = 8;
+/// An owner's notice reaches a compactor uniformly 0.1-1.1 ms after the segment landed (they
+/// share a process, but not a thread).
+const NOTICE_MIN_US: u64 = 100;
+const NOTICE_SPREAD_US: u64 = 1_000;
 
 impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     pub fn new(
@@ -327,6 +534,23 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             request_overrides: Vec::new(),
             issued_by_slot: BTreeMap::new(),
             issued_all: BTreeMap::new(),
+            trace_actors: Vec::new(),
+            compactor_setup: cfg.compactors,
+            compactors: Vec::new(),
+            dead_compactors: Vec::new(),
+            pool: Pool {
+                memory_bytes: cfg.compactors.memory_bytes,
+                ..Pool::default()
+            },
+            compactor_notices: Vec::new(),
+            compactor_closed: Vec::new(),
+            compactor_crashes: 0,
+            notice_loss: cfg.faults.notice_loss,
+            notices_lost: 0,
+            busy_events: 0,
+            idle_tail_us: cfg.idle_tail_us,
+            idle_from: None,
+            idle_until: None,
         };
         sim.request_overrides = request_overrides
             .into_iter()
@@ -339,6 +563,9 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             })
             .collect();
         let primary = sim.start_owner_as(Instant(0), StartCause::Initial);
+        for _ in 0..cfg.compactors.count {
+            sim.start_compactor(StartCause::Initial);
+        }
         let last_at = submissions.iter().map(|s| s.at.0).max().unwrap_or(0);
         for s in submissions {
             if cfg.zombie {
@@ -460,6 +687,38 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         &self.dead
     }
 
+    /// The number of compactor slots ever started.
+    pub fn compactor_count(&self) -> usize {
+        self.compactors.len()
+    }
+
+    /// Compactor slot `c`'s machine, or None once it has crashed.
+    pub fn compactor(&self, c: usize) -> Option<&Compactor> {
+        self.compactors[c].machine.as_ref()
+    }
+
+    /// The compactors dropped by a crash, in crash order, as they were when they died.
+    pub fn dead_compactors(&self) -> &[Compactor] {
+        &self.dead_compactors
+    }
+
+    /// Who issued each event of [`Sim::trace`], parallel to it.
+    pub fn trace_actors(&self) -> &[Actor] {
+        &self.trace_actors
+    }
+
+    /// How compactor slot `c` stands. Panics on a slot that was never started.
+    pub(crate) fn compactor_view(&self, c: usize) -> CompactorSlotView {
+        let s = &self.compactors[c];
+        CompactorSlotView {
+            closed: s.closed,
+            inflight: s.inflight,
+            live_machine: s.machine.is_some(),
+            granted: self.pool.holder == Some(c),
+            resident_bytes: self.pool.resident.get(&c).copied().unwrap_or(0),
+        }
+    }
+
     pub fn acks(&self) -> &[(ClientTag, Outcome, Instant)] {
         &self.acks
     }
@@ -487,9 +746,34 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         self.steps
     }
 
-    /// True when nothing is queued.
+    /// True when the run is quiet (see [`Sim::advance`]).
     pub(crate) fn is_drained(&self) -> bool {
-        self.queue.is_empty()
+        self.quiet()
+    }
+
+    /// Nothing is left to happen but idle compactors' timers: no request in flight, no owner
+    /// input or timer queued, the pool idle, and every live compactor idle and aware of the
+    /// whole log. Without compactors, the queue is empty.
+    fn quiet(&self) -> bool {
+        if self.busy_events > 0 || self.pool.holder.is_some() || !self.pool.waiting.is_empty() {
+            return false;
+        }
+        let live = || {
+            self.compactors
+                .iter()
+                .filter(|s| !s.closed)
+                .filter_map(|s| s.machine.as_ref())
+        };
+        if live().next().is_none() {
+            return true;
+        }
+        let last = self.storage.last_log_slot(&crate::real::namespace());
+        live().all(|m| m.phase_name() == "idle" && m.known_tail().0 >= last)
+    }
+
+    /// The time of the earliest queued event.
+    fn next_time(&self) -> Option<Instant> {
+        self.queue.peek().map(|Reverse(q)| q.time)
     }
 
     /// The first violation the monitor reported, if any.
@@ -568,13 +852,16 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             .collect()
     }
 
-    /// Counts a request just issued by `owner`, then applies the first pending override that
+    /// Counts a request just issued by `actor`, then applies the first pending override that
     /// matches it, if any, to `issued`. The draws are already made: only the outcome changes.
     /// Returns the override's scenario index when it set the fault. A forced
     /// `corrupt_checkpoint` is not yet applied then: [`Self::settle_corrupt`] decides it.
+    ///
+    /// A matcher naming an owner (`req`, or `nth` with an `owner`) matches only that owner's
+    /// requests; `nth` without one counts every owner's and compactor's requests together.
     fn force_request(
         &mut self,
-        owner: usize,
+        actor: Actor,
         req: ReqId,
         request: &StorageRequest,
         issued: &mut Issued,
@@ -584,9 +871,16 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         }
         let class = classify(request_key(request)).0;
         let op = request_op(request);
-        let by_slot = self.issued_by_slot.entry((owner, class, op)).or_insert(0);
-        let nth_slot = *by_slot;
-        *by_slot += 1;
+        let owner = match actor {
+            Actor::Owner(o) => Some(o),
+            Actor::Compactor(_) => None,
+        };
+        let nth_slot = owner.map(|o| {
+            let by_slot = self.issued_by_slot.entry((o, class, op)).or_insert(0);
+            let n = *by_slot;
+            *by_slot += 1;
+            n
+        });
         let all = self.issued_all.entry((class, op)).or_insert(0);
         let nth_all = *all;
         *all += 1;
@@ -598,7 +892,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                     RequestMatch::Req {
                         owner: want_owner,
                         req: want_req,
-                    } => (want_owner, want_req) == (owner, req.0),
+                    } => (Some(want_owner), want_req) == (owner, req.0),
                     RequestMatch::Nth {
                         owner: slot,
                         class: c,
@@ -607,7 +901,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                     } => {
                         (c, p) == (class, op)
                             && match slot {
-                                Some(s) => s == owner && nth == nth_slot,
+                                Some(s) => owner == Some(s) && Some(nth) == nth_slot,
                                 None => nth == nth_all,
                             }
                     }
@@ -713,32 +1007,65 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         }
     }
 
-    /// Processes the earliest event. Returns false when the queue is empty.
-    fn step(&mut self) -> bool {
-        let Some(Reverse(ev)) = self.queue.pop() else {
-            return false;
-        };
+    /// Processes the earliest event. Returns `None` when the queue is empty, else whether
+    /// the event was addressed to a compactor.
+    fn step(&mut self) -> Option<bool> {
+        let Reverse(ev) = self.queue.pop()?;
+        if !ev.kind.is_compactor_tick() {
+            self.busy_events -= 1;
+        }
+        let compactor = ev.kind.is_for_compactor();
         self.now = self.now.max(ev.time);
         self.steps += 1;
         self.dispatch(ev);
-        true
+        Some(compactor)
     }
 
-    /// Takes one step, then crashes and pauses owners at their rates. Returns false, doing
-    /// nothing, once the queue is empty, the step cap is reached or the monitor has reported
-    /// a violation.
+    /// Takes one step, then, after a step of an owner (or a client), crashes and pauses owners
+    /// at their rates, or, after a compactor's step, crashes a compactor at the crash rate; so
+    /// compactor activity does not change how often owners crash or pause. Returns false, doing nothing, once the run is quiet (nothing left but idle
+    /// compactors' timers, see [`Sim::is_drained`]; after the idle tail, the first time), the
+    /// step cap is reached or the monitor has reported a violation.
     pub fn advance(&mut self) -> bool {
-        if self.violation.is_some() || self.steps >= self.max_steps || !self.step() {
+        if self.violation.is_some() || self.steps >= self.max_steps {
             return false;
         }
-        if self.machines.len() > MAX_OWNER_SLOTS || self.queue.len() > MAX_QUEUED_EVENTS {
+        if self.quiet() {
+            if self.idle_tail_us > 0 && self.idle_from.is_none() {
+                self.idle_from = Some(self.now);
+                self.idle_until = Some(Instant(self.now.0.saturating_add(self.idle_tail_us)));
+            }
+            match self.idle_until {
+                Some(until) if self.next_time().is_some_and(|t| t <= until) => {}
+                Some(until) => {
+                    self.now = self.now.max(until);
+                    self.idle_until = None;
+                    return false;
+                }
+                None => return false,
+            }
+        }
+        let Some(compactor_step) = self.step() else {
+            return false;
+        };
+        if self.machines.len() > MAX_OWNER_SLOTS
+            || self.compactors.len() > MAX_OWNER_SLOTS
+            || self.queue.len() > MAX_QUEUED_EVENTS
+        {
             let detail = format!(
-                "runaway: {} owner slots, {} queued events",
+                "runaway: {} owner slots, {} compactor slots, {} queued events",
                 self.machines.len(),
+                self.compactors.len(),
                 self.queue.len()
             );
             self.observe(Err(InvariantViolation { id: 9, detail }));
             return false;
+        }
+        if compactor_step {
+            if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
+                self.crash_and_restart_compactor();
+            }
+            return true;
         }
         // No draw when a fault is off, so runs without it keep their random stream.
         if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
@@ -765,12 +1092,235 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             notices: self.notices.clone(),
             trace_len: self.storage.trace().len(),
             fault_counts: self.storage.fault_counts(),
-            hit_step_cap: self.violation.is_none() && !self.queue.is_empty(),
+            hit_step_cap: self.violation.is_none() && !self.quiet(),
             crashes: self.crashes,
             pauses: self.pauses,
             resubmits: self.resubmits,
             lost: self.lost.clone(),
             violation: self.violation.clone(),
+            compactor_notices: self.compactor_notices.clone(),
+            compactor_closed: self.compactor_closed.clone(),
+            compactor_crashes: self.compactor_crashes,
+            notices_lost: self.notices_lost,
+            idle_from: self.idle_from,
+        }
+    }
+
+    /// Starts a compactor in a fresh slot.
+    fn start_compactor(&mut self, cause: StartCause) -> usize {
+        let (machine, initial) = Compactor::new(
+            self.compactor_setup.config,
+            crate::real::namespace(),
+            self.now,
+        );
+        let compactor = self.compactors.len();
+        self.compactors.push(CompactorSlot {
+            machine: Some(machine),
+            closed: false,
+            inflight: 0,
+        });
+        self.emit(|| Event::CompactorStarted { compactor, cause });
+        self.process_compactor_outputs(compactor, initial);
+        compactor
+    }
+
+    /// Crashes a live compactor, chosen at random, and starts a replacement. Its requests in
+    /// flight still take effect; the pool forgets it.
+    fn crash_and_restart_compactor(&mut self) {
+        let live: Vec<usize> = (0..self.compactors.len())
+            .filter(|&c| self.compactor_live(c))
+            .collect();
+        let victim = match live.len() {
+            0 => return,
+            1 => live[0],
+            n => live[(self.rng.next_u64() % n as u64) as usize],
+        };
+        let machine = self.compactors[victim]
+            .machine
+            .take()
+            .expect("a live compactor has a machine");
+        self.dead_compactors.push(machine);
+        self.compactor_crashes += 1;
+        self.emit(|| Event::CompactorCrashed { compactor: victim });
+        self.pool.forget(victim);
+        self.start_compactor(StartCause::Restart);
+        self.grant_next();
+    }
+
+    fn compactor_live(&self, c: usize) -> bool {
+        let s = &self.compactors[c];
+        s.machine.is_some() && !s.closed
+    }
+
+    /// Gives the pool's free worker to the next waiting compactor.
+    fn grant_next(&mut self) {
+        let live: Vec<bool> = (0..self.compactors.len())
+            .map(|c| self.compactor_live(c))
+            .collect();
+        if let Some(c) = self.pool.next_grant(|c| live[c]) {
+            self.emit(|| Event::Granted { compactor: c });
+            let now = self.now;
+            self.schedule_compactor(
+                now,
+                EventKind::ToCompactor {
+                    compactor: c,
+                    input: CompactorInput::Grant,
+                },
+            );
+        }
+    }
+
+    /// Sends an owner's landed segment to every live compactor, after a short delay, unless
+    /// the `notice_loss` fault drops it.
+    fn notify_compactors(&mut self, owner: usize, segment: u64, bytes: &Bytes) {
+        for c in 0..self.compactors.len() {
+            if !self.compactor_live(c) {
+                continue;
+            }
+            if self.notice_loss > 0.0 && unit(&mut self.rng) < self.notice_loss {
+                self.notices_lost += 1;
+                let now = self.now.0;
+                self.emit(|| Event::NoticeSent {
+                    owner,
+                    compactor: c,
+                    segment,
+                    lost: true,
+                    due_us: now,
+                });
+                continue;
+            }
+            let at = Instant(self.now.0 + NOTICE_MIN_US + self.rng.next_u64() % NOTICE_SPREAD_US);
+            self.emit(|| Event::NoticeSent {
+                owner,
+                compactor: c,
+                segment,
+                lost: false,
+                due_us: at.0,
+            });
+            self.schedule_compactor(
+                at,
+                EventKind::ToCompactor {
+                    compactor: c,
+                    input: CompactorInput::Committed {
+                        segment: cambiumdb_core::types::SegNo(segment),
+                        bytes: Some(bytes.clone()),
+                    },
+                },
+            );
+        }
+    }
+
+    /// Hands `input` to compactor `c`, if it is still alive, and processes what it outputs.
+    fn feed_compactor(&mut self, c: usize, input: CompactorInput) {
+        let now = self.now;
+        let Some(machine) = self.compactors[c].machine.as_mut() else {
+            return;
+        };
+        machine.handle(input, now);
+        let mut outs = Vec::new();
+        while let Some(out) = machine.poll() {
+            outs.push(out);
+        }
+        self.process_compactor_outputs(c, outs);
+    }
+
+    fn process_compactor_outputs(&mut self, c: usize, outputs: Vec<CompactorOutput>) {
+        for out in outputs {
+            match out {
+                CompactorOutput::Storage { req, request } => {
+                    let mut issued = self.storage.issue(&mut self.rng, &request);
+                    let forced =
+                        self.force_request(Actor::Compactor(c), req, &request, &mut issued);
+                    let at = Instant(self.now.0 + issued.latency_us);
+                    self.compactors[c].inflight += 1;
+                    self.emit(|| {
+                        let (op, class, number, key, bytes) = request_summary(&request);
+                        Event::CompactorRequestSent {
+                            compactor: c,
+                            req: req.0,
+                            op,
+                            class,
+                            number,
+                            key,
+                            bytes,
+                            due_us: at.0,
+                            planned_fault: FaultName::from(issued.fault),
+                            forced: forced.is_some(),
+                        }
+                    });
+                    if let (Some(index), false) = (
+                        forced,
+                        matches!(issued.fault, Fault::CorruptCheckpoint { .. }),
+                    ) {
+                        self.emit(|| Event::OverrideApplied { index });
+                    }
+                    self.schedule_compactor(
+                        at,
+                        EventKind::CompactorStorageDone {
+                            compactor: c,
+                            req,
+                            request,
+                            fault: issued.fault,
+                            start: self.now,
+                            forced,
+                        },
+                    );
+                }
+                CompactorOutput::WakeAt(t) => {
+                    let at = t.max(self.now);
+                    self.schedule_compactor(at, EventKind::CompactorTick { compactor: c });
+                }
+                CompactorOutput::Notice(n) => {
+                    match &n {
+                        Notice::CheckpointSkipped {
+                            segment, reason, ..
+                        } => self.emit(|| Event::CompactorCheckpointSkipped {
+                            compactor: c,
+                            segment: segment.0,
+                            reason: reason.clone(),
+                        }),
+                        Notice::CompactorReloaded { reason } => {
+                            self.emit(|| Event::CompactorReloaded {
+                                compactor: c,
+                                reason: reason.clone(),
+                            })
+                        }
+                    }
+                    self.compactor_notices.push((c, n));
+                }
+                CompactorOutput::WantGrant => {
+                    self.pool.want(c);
+                    self.grant_next();
+                }
+                CompactorOutput::Released { resident_bytes } => {
+                    self.emit(|| Event::Released {
+                        compactor: c,
+                        resident_bytes,
+                    });
+                    for victim in self.pool.release(c, resident_bytes) {
+                        self.emit(|| Event::Evicted { compactor: victim });
+                        let now = self.now;
+                        self.schedule_compactor(
+                            now,
+                            EventKind::ToCompactor {
+                                compactor: victim,
+                                input: CompactorInput::Evict,
+                            },
+                        );
+                    }
+                    self.grant_next();
+                }
+                CompactorOutput::Closed { reason } => {
+                    self.compactors[c].closed = true;
+                    self.pool.forget(c);
+                    self.emit(|| Event::CompactorClosed {
+                        compactor: c,
+                        reason: close_reason(&reason),
+                    });
+                    self.compactor_closed.push(reason);
+                    self.grant_next();
+                }
+            }
         }
     }
 
@@ -946,49 +1496,51 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             } => {
                 // The storage effect happens whether or not the requester is still alive.
                 self.machines[owner].inflight = self.machines[owner].inflight.saturating_sub(1);
-                let corrupt = match (&request, forced, fault) {
-                    (
-                        StorageRequest::PutIfAbsent { bytes, .. },
-                        Some(index),
-                        Fault::CorruptCheckpoint { .. },
-                    ) => Some((index, bytes.is_empty())),
-                    _ => None,
-                };
-                let damaged_before = self.storage.fault_counts().corrupt_checkpoint;
-                let created = match &request {
-                    StorageRequest::PutIfAbsent { key, .. } if !self.storage.contains(key) => {
-                        Some(key.clone())
-                    }
-                    _ => None,
-                };
-                let reply_key = self
-                    .recording
-                    .then(|| request_key(&request).as_str().to_owned());
-                let resp = self.storage.complete(request, fault, start, now);
-                let created = created.filter(|k| self.storage.contains(k));
-                let damaged = self.storage.fault_counts().corrupt_checkpoint > damaged_before;
                 let delivered = current(self);
-                self.emit(|| Event::Reply {
-                    owner,
-                    req: req.0,
-                    key: reply_key.unwrap_or_default(),
-                    result: reply_result(&resp, fault),
-                    created: created.is_some(),
+                let resp = self.complete_request(
+                    Actor::Owner(owner),
+                    req,
+                    request,
+                    fault,
+                    start,
+                    forced,
                     delivered,
-                });
-                if let Some(key) = created {
-                    if let Some(m) = self.monitor.as_mut() {
-                        let r = m.on_landed(&key, &self.storage, start, now);
-                        self.observe(r);
-                    }
-                }
-                if let Some((index, empty)) = corrupt {
-                    self.settle_corrupt(index, damaged, empty);
-                }
+                );
                 if !delivered {
                     return;
                 }
                 (owner, Input::Storage { req, resp })
+            }
+            EventKind::CompactorStorageDone {
+                compactor,
+                req,
+                request,
+                fault,
+                start,
+                forced,
+            } => {
+                let slot = &mut self.compactors[compactor];
+                slot.inflight = slot.inflight.saturating_sub(1);
+                let delivered = slot.machine.is_some();
+                let resp = self.complete_request(
+                    Actor::Compactor(compactor),
+                    req,
+                    request,
+                    fault,
+                    start,
+                    forced,
+                    delivered,
+                );
+                self.feed_compactor(compactor, CompactorInput::Storage { req, resp });
+                return;
+            }
+            EventKind::CompactorTick { compactor } => {
+                self.feed_compactor(compactor, CompactorInput::Tick);
+                return;
+            }
+            EventKind::ToCompactor { compactor, input } => {
+                self.feed_compactor(compactor, input);
+                return;
             }
             EventKind::Tick => {
                 let delivered = current(self);
@@ -1063,32 +1615,97 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         self.process_outputs(owner, outs);
     }
 
+    /// Applies a completed request to storage (whether or not its requester is still alive),
+    /// records who issued it, reports the reply and what landed, and returns the response.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_request(
+        &mut self,
+        actor: Actor,
+        req: ReqId,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+        forced: Option<usize>,
+        delivered: bool,
+    ) -> StorageResponse {
+        let now = self.now;
+        let corrupt = match (&request, forced, fault) {
+            (
+                StorageRequest::PutIfAbsent { bytes, .. },
+                Some(index),
+                Fault::CorruptCheckpoint { .. },
+            ) => Some((index, bytes.is_empty())),
+            _ => None,
+        };
+        let damaged_before = self.storage.fault_counts().corrupt_checkpoint;
+        let created = match &request {
+            StorageRequest::PutIfAbsent { key, .. } if !self.storage.contains(key) => {
+                Some(key.clone())
+            }
+            _ => None,
+        };
+        let reply_key = self
+            .recording
+            .then(|| request_key(&request).as_str().to_owned());
+        let resp = self.storage.complete(request, fault, start, now);
+        self.trace_actors.push(actor);
+        let created = created.filter(|k| self.storage.contains(k));
+        let damaged = self.storage.fault_counts().corrupt_checkpoint > damaged_before;
+        self.emit(|| {
+            let (key, result, created) = (
+                reply_key.unwrap_or_default(),
+                reply_result(&resp, fault),
+                created.is_some(),
+            );
+            match actor {
+                Actor::Owner(owner) => Event::Reply {
+                    owner,
+                    req: req.0,
+                    key,
+                    result,
+                    created,
+                    delivered,
+                },
+                Actor::Compactor(compactor) => Event::CompactorReply {
+                    compactor,
+                    req: req.0,
+                    key,
+                    result,
+                    created,
+                    delivered,
+                },
+            }
+        });
+        if let Some(key) = created {
+            if let Some(m) = self.monitor.as_mut() {
+                let r = m.on_landed(&key, &self.storage, start, now);
+                self.observe(r);
+            }
+        }
+        if let Some((index, empty)) = corrupt {
+            self.settle_corrupt(index, damaged, empty);
+        }
+        resp
+    }
+
     fn process_outputs(&mut self, owner: usize, outputs: Vec<Output>) {
         for out in outputs {
             match out {
                 Output::Storage { req, request } => {
                     let mut issued = self.storage.issue(&mut self.rng, &request);
-                    let forced = self.force_request(owner, req, &request, &mut issued);
+                    let forced =
+                        self.force_request(Actor::Owner(owner), req, &request, &mut issued);
                     let at = Instant(self.now.0 + issued.latency_us);
                     self.machines[owner].inflight += 1;
                     self.emit(|| {
-                        let key = request_key(&request);
-                        let (class, number) = classify(key);
-                        let (op, bytes) = match &request {
-                            StorageRequest::PutIfAbsent { bytes, .. } => {
-                                (ReqOp::Put, u32::try_from(bytes.len()).unwrap_or(u32::MAX))
-                            }
-                            StorageRequest::Get { .. } => (ReqOp::Get, 0),
-                            StorageRequest::List { .. } => (ReqOp::List, 0),
-                            StorageRequest::Delete { .. } => (ReqOp::Delete, 0),
-                        };
+                        let (op, class, number, key, bytes) = request_summary(&request);
                         Event::RequestSent {
                             owner,
                             req: req.0,
                             op,
                             class,
                             number,
-                            key: key.as_str().to_owned(),
+                            key,
                             bytes,
                             due_us: at.0,
                             planned_fault: FaultName::from(issued.fault),
@@ -1152,21 +1769,16 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                     self.machines[owner].closed = true;
                     self.emit(|| Event::Closed {
                         owner,
-                        reason: match &reason {
-                            CloseReason::Fenced => "fenced".to_owned(),
-                            CloseReason::Corrupt(why) => format!("corrupt: {why}"),
-                            CloseReason::StoragePermanent(why) => {
-                                format!("storage_permanent: {why}")
-                            }
-                        },
+                        reason: close_reason(&reason),
                     });
                     self.closed.push(reason);
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
-                // The simulator runs no compactor, so nothing writes checkpoints.
-                Output::Committed { .. } => {}
+                Output::Committed { segment, bytes } => {
+                    self.notify_compactors(owner, segment.0, &bytes);
+                }
                 Output::Notice(n) => {
-                    // Owners emit no other notice.
+                    // Only a compactor emits `CompactorReloaded`; see `process_compactor_outputs`.
                     if let Notice::CheckpointSkipped {
                         segment, reason, ..
                     } = &n
@@ -1184,9 +1796,21 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     }
 
     fn schedule(&mut self, owner: usize, time: Instant, kind: EventKind) {
+        let generation = self.machines[owner].generation;
+        self.push(owner, generation, time, kind);
+    }
+
+    /// Queues an event addressed to a compactor; its slot is in `kind`.
+    fn schedule_compactor(&mut self, time: Instant, kind: EventKind) {
+        self.push(0, 0, time, kind);
+    }
+
+    fn push(&mut self, owner: usize, generation: u32, time: Instant, kind: EventKind) {
         let seq = self.next_seq;
         self.next_seq += 1;
-        let generation = self.machines[owner].generation;
+        if !kind.is_compactor_tick() {
+            self.busy_events += 1;
+        }
         self.queue.push(Reverse(Queued {
             time,
             seq,
@@ -1195,6 +1819,33 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             kind,
         }));
     }
+}
+
+/// How a close reason reads in events: `fenced`, `corrupt: <why>` or
+/// `storage_permanent: <why>`.
+fn close_reason(reason: &CloseReason) -> String {
+    match reason {
+        CloseReason::Fenced => "fenced".to_owned(),
+        CloseReason::Corrupt(why) => format!("corrupt: {why}"),
+        CloseReason::StoragePermanent(why) => format!("storage_permanent: {why}"),
+    }
+}
+
+/// A request as `request_sent` describes it: op, key class and number, key, payload size.
+fn request_summary(request: &StorageRequest) -> (ReqOp, KeyClass, Option<u64>, String, u32) {
+    let key = request_key(request);
+    let (class, number) = classify(key);
+    let bytes = match request {
+        StorageRequest::PutIfAbsent { bytes, .. } => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        _ => 0,
+    };
+    (
+        request_op(request),
+        class,
+        number,
+        key.as_str().to_owned(),
+        bytes,
+    )
 }
 
 /// The key a request names: a list's prefix stands in for it.

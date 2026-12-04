@@ -125,6 +125,7 @@ fn corner_genomes_finish() {
                                     transient: MAX_FAULT_RATE,
                                     stall,
                                     corrupt_checkpoint: MAX_FAULT_RATE,
+                                    notice_loss: cambiumdb_sim::real::NOTICE_LOSS,
                                     clock_skew_ms: cambiumdb_sim::real::CLOCK_SKEW_MS,
                                 },
                                 clients,

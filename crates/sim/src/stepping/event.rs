@@ -4,7 +4,10 @@
 //! Any rename, removal or change of meaning bumps [`SCHEMA_VERSION`]; adding a field does not.
 //!
 //! Owners are named by slot index (`owner`): the order they started, 0 first. It is stable for
-//! the whole run and, unlike an epoch, unique.
+//! the whole run and, unlike an epoch, unique. Compactors (issue #9, PR 2) are named the same
+//! way by their own slot index (`compactor`), counted apart from owners; every event about a
+//! compactor is a `compactor_*` kind (or `notice_sent`, `granted`, `released`, `evicted`), so
+//! the owner events keep their meaning.
 use serde::{Deserialize, Serialize};
 
 /// The version of the JSON the page sees. Appears in every snapshot. It versions the page's
@@ -12,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// file format, and the two may diverge.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Why an owner was started.
+/// Why an owner (or a compactor: `initial` or `restart`) was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartCause {
@@ -233,6 +236,83 @@ pub enum Event {
         ok: bool,
         hit_step_cap: bool,
     },
+    /// A compactor started: `initial` at time 0, `restart` replacing a crashed one.
+    CompactorStarted {
+        compactor: usize,
+        cause: StartCause,
+    },
+    /// As `request_sent`, for a compactor's request.
+    CompactorRequestSent {
+        compactor: usize,
+        req: u64,
+        op: ReqOp,
+        class: KeyClass,
+        number: Option<u64>,
+        key: String,
+        bytes: u32,
+        due_us: u64,
+        planned_fault: FaultName,
+        forced: bool,
+    },
+    /// As `reply`, for a compactor's request. `delivered` is false when the compactor crashed
+    /// first: the effect happened, the reply was dropped.
+    CompactorReply {
+        compactor: usize,
+        req: u64,
+        key: String,
+        #[serde(flatten)]
+        result: ReplyResult,
+        created: bool,
+        delivered: bool,
+    },
+    /// An owner's segment landed and its notice went to a compactor, arriving at `due_us`; or,
+    /// with `lost`, the notice-loss fault dropped it (`due_us` is then the time it was sent).
+    NoticeSent {
+        owner: usize,
+        compactor: usize,
+        segment: u64,
+        lost: bool,
+        due_us: u64,
+    },
+    /// The pool gave its worker to the compactor.
+    Granted {
+        compactor: usize,
+    },
+    /// The compactor handed the worker back, keeping an index of about `resident_bytes`.
+    Released {
+        compactor: usize,
+        resident_bytes: u64,
+    },
+    /// The pool told the compactor to drop its resident index (over the memory budget).
+    Evicted {
+        compactor: usize,
+    },
+    /// A compactor skipped a listed checkpoint while loading, as `checkpoint_skipped` does
+    /// for an owner.
+    CompactorCheckpointSkipped {
+        compactor: usize,
+        segment: u64,
+        reason: String,
+    },
+    /// A segment failed the compactor's checks: it dropped its index.
+    CompactorReloaded {
+        compactor: usize,
+        reason: String,
+    },
+    /// A compactor's phase moved (`idle`, `waiting`, `load`, `follow`, `write`, `closed`).
+    /// Computed at the end of the step, like `phase_changed`.
+    CompactorPhaseChanged {
+        compactor: usize,
+        from: String,
+        to: String,
+    },
+    CompactorCrashed {
+        compactor: usize,
+    },
+    CompactorClosed {
+        compactor: usize,
+        reason: String,
+    },
 }
 
 impl Event {
@@ -259,6 +339,18 @@ impl Event {
             Event::InvariantBroken { .. } => "invariant_broken",
             Event::Quiesced { .. } => "quiesced",
             Event::Finished { .. } => "finished",
+            Event::CompactorStarted { .. } => "compactor_started",
+            Event::CompactorRequestSent { .. } => "compactor_request_sent",
+            Event::CompactorReply { .. } => "compactor_reply",
+            Event::NoticeSent { .. } => "notice_sent",
+            Event::Granted { .. } => "granted",
+            Event::Released { .. } => "released",
+            Event::Evicted { .. } => "evicted",
+            Event::CompactorCheckpointSkipped { .. } => "compactor_checkpoint_skipped",
+            Event::CompactorReloaded { .. } => "compactor_reloaded",
+            Event::CompactorPhaseChanged { .. } => "compactor_phase_changed",
+            Event::CompactorCrashed { .. } => "compactor_crashed",
+            Event::CompactorClosed { .. } => "compactor_closed",
         }
     }
 }

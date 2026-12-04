@@ -2,6 +2,7 @@ use bytes::Bytes;
 use cambiumdb_core::owner::{Input, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId, Seq};
+use cambiumdb_sim::scheduler::CompactorSetup;
 use cambiumdb_sim::{FaultRates, LatencyProfile, Sim, SimConfig};
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -19,6 +20,8 @@ fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
         pause_rate: 0.0,
         max_resubmits: 0,
         max_steps: 1_000_000,
+        compactors: CompactorSetup::none(),
+        idle_tail_us: 0,
     }
 }
 
@@ -29,6 +32,7 @@ fn some_faults() -> FaultRates {
         transient: 0.1,
         stall: 0.0,
         corrupt_checkpoint: 0.0,
+        notice_loss: 0.0,
         clock_skew_ms: 0,
     }
 }
@@ -320,8 +324,13 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     // Checkpoint thinning then added a List and a Delete after confirmed checkpoints ("steps 295,
     // trace 70"): the trace grew by those requests, and the run's shape moved a little with the
     // timing (fewer resubmits).
-    assert_eq!(run.report.steps, 295);
-    assert_eq!(run.report.trace_len, 70);
+    // Compactors then took over checkpointing ("steps 502, trace 188"): the compactor's own
+    // requests (its loads, tail reads, fallback polls, checkpoint, read-back and summary puts)
+    // and steps (notices, grants, ticks) joined the run, and its draws from the shared random
+    // stream moved the owners' timing. With the compactor left out, this seed's owner trace is
+    // byte-identical to the one before.
+    assert_eq!(run.report.steps, 502);
+    assert_eq!(run.report.trace_len, 188);
 }
 
 mod storage_model_delete {

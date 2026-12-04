@@ -21,6 +21,8 @@ fn cfg(seed: u64, ops: u32) -> SimConfig {
         pause_rate: 0.0,
         max_resubmits: 0,
         max_steps: 1_000_000,
+        compactors: CompactorSetup::none(),
+        idle_tail_us: 0,
     }
 }
 

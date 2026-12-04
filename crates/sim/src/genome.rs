@@ -4,13 +4,13 @@
 //! corpus (`crates/sim/corpus/*.genome`) is replayed by a test. A genome maps to a
 //! [`SimConfig`] and an [`OwnerConfig`], so it alone determines a run.
 //!
-//! The knobs are the ones the simulator has: the seed, the latency profile, the five fault
-//! rates, the owner config (via the fault profile, which sets the checkpoint interval), the
+//! The knobs are the ones the simulator has: the seed, the latency profile, five of the fault
+//! rates (notice loss is always the standard [`NOTICE_LOSS`]), the owner config (via the fault profile, which sets the checkpoint interval), the
 //! workload's client, op and path counts, the zombie owner, and the crash and pause rates.
 //! The workload's op mix (deletes, blob-sized content, duplicates, ...) is fixed in
 //! [`crate::workload`], so it is not a knob here.
 use crate::faults::{unit, FaultRates};
-use crate::real::{sim_config, simulate, FaultProfile, RealRun, CLOCK_SKEW_MS};
+use crate::real::{sim_config, simulate, FaultProfile, RealRun, CLOCK_SKEW_MS, NOTICE_LOSS};
 use crate::scheduler::SimConfig;
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::types::OwnerConfig;
@@ -140,6 +140,7 @@ impl Genome {
             latency: Latency::S3Standard,
             profile: FaultProfile::Standard,
             faults: FaultRates {
+                notice_loss: NOTICE_LOSS,
                 clock_skew_ms: CLOCK_SKEW_MS,
                 ..FaultRates::none()
             },
@@ -305,6 +306,7 @@ impl Genome {
                 transient: real(11)?,
                 stall: real(12)?,
                 corrupt_checkpoint: real(13)?,
+                notice_loss: NOTICE_LOSS,
                 clock_skew_ms: CLOCK_SKEW_MS,
             },
         })

@@ -1364,3 +1364,46 @@ fn ahead_buffer_is_bounded() {
     assert!(h.notices.is_empty());
     assert!(h.closed.is_none());
 }
+
+#[test]
+fn poll_answered_while_waiting_arms_no_past_wake() {
+    // A fallback poll still in flight when the trigger asks for a grant is answered while the
+    // compactor waits for it. The poll timer must not restart then: it would be due in the
+    // past once the wait outlasts it, and the compactor would ask for a wake-up at that past
+    // instant after every tick, for as long as the grant took (the simulator spun on it).
+    let mut h = Harness::new();
+    let log = log_of(12);
+    h.store_log(&log[..6]);
+    h.store_checkpoint(&log, 4);
+    let mut c = h.start(every(4));
+    assert_eq!(c.phase_name(), "idle");
+    let poll = config().fallback_poll_us;
+    h.store_log(&log[6..8]);
+    // The poll goes out; slot 7 and 8's notices arrive while it is in flight and make the
+    // trigger due, so the compactor asks for a grant, which the pool does not give yet.
+    h.now = Instant(h.now.0 + poll);
+    h.input(&mut c, CompactorInput::Tick);
+    assert_eq!(
+        h.log_get_slots().last(),
+        Some(&7),
+        "the poll asks for slot 7"
+    );
+    h.input(&mut c, committed(&log[6], true));
+    h.input(&mut c, committed(&log[7], true));
+    assert_eq!(c.phase_name(), "waiting");
+    h.grant_due = false;
+    // The poll's answers: slot 7, then slot 9, which is empty.
+    h.answer_where(&mut c, |r| matches!(r, StorageRequest::Get { .. }));
+    h.answer_where(&mut c, |r| matches!(r, StorageRequest::Get { .. }));
+    assert!(h.outstanding.is_empty());
+    // Long after a poll period, still waiting: a tick leaves no wake-up due at or before now.
+    h.now = Instant(h.now.0 + 3 * poll);
+    let mark = h.outputs.len();
+    h.input(&mut c, CompactorInput::Tick);
+    let past: Vec<_> = h.outputs[mark..]
+        .iter()
+        .filter(|o| matches!(o, CompactorOutput::WakeAt(t) if *t <= h.now))
+        .collect();
+    assert!(past.is_empty(), "wake-ups in the past: {past:?}");
+    assert_eq!(c.phase_name(), "waiting");
+}

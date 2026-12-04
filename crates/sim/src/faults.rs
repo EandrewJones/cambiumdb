@@ -22,6 +22,10 @@ pub struct FaultRates {
     /// A checkpoint put that creates its object stores it with one byte flipped, and the
     /// response is `Ok(Created)`. Every later Get of that key sees the damaged bytes.
     pub corrupt_checkpoint: f64,
+    /// An owner's `Committed` notice to a compactor is dropped instead of delivered, so the
+    /// compactor learns of that slot only from a later notice or its fallback poll. Drawn per
+    /// notice and compactor, not per storage request.
+    pub notice_loss: f64,
     /// Each owner's wall clock, and each client's clock (which stamps its op ids), is off true
     /// time by a fixed amount drawn uniformly from `-clock_skew_ms..=clock_skew_ms`. Not a
     /// probability: 0 means every clock is exact.
@@ -40,6 +44,7 @@ impl FaultRates {
             transient: 0.0,
             stall: 0.0,
             corrupt_checkpoint: 0.0,
+            notice_loss: 0.0,
             clock_skew_ms: 0,
         }
     }
