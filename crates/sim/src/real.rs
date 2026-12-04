@@ -91,10 +91,10 @@ impl FaultProfile {
 /// definitive answer.
 ///
 /// The pause rate is set so a gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each
-/// configuration reaches every transition it can (see [`crate::coverage`]): a pause that lands while an owner waits out a backoff during
-/// recovery lets its replacement overtake it (T6, T24), and one that lands
-/// just before the replacement's fence lets the paused owner's next segment race that fence
-/// (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
+/// configuration reaches every transition it can (see [`crate::coverage`]): a pause that
+/// lands while an owner waits out a backoff during recovery lets its replacement overtake it
+/// (T6, T24), and one that lands just before the replacement's fence lets the paused owner's
+/// next segment race that fence (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
 pub fn sim_config(
     seed: u64,
     latency: LatencyProfile,

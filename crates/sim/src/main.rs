@@ -15,11 +15,17 @@
 //!
 //! `search` runs the coverage-guided genome search (`cambiumdb_sim::search`) for N seconds of
 //! wall time, writing each kept genome to `DIR/NNNN.genome` as it is found (default
-//! `crates/sim/corpus/`, numbered after the highest index already there), and prints the
-//! distinct transition pairs seen over time. Two unguided baselines print the same lines for
-//! the same time: `--random-baseline` runs fresh `Genome::random` draws from the search seed
-//! (the search's own genome space, without its corpus or mutation), and `--seed-baseline`
-//! runs plain seeds 0.. of `run`'s configuration.
+//! `target/search-corpus/`, created if missing; files are numbered after the highest index
+//! already there), and prints the distinct transition pairs seen over time. The committed
+//! corpus in `crates/sim/corpus/` is a trimmed set: refresh it by searching into a scratch
+//! directory and trimming, never by searching into it (see the crate README). Two unguided
+//! baselines print the same lines for the same time: `--random-baseline` runs fresh
+//! `Genome::random` draws from the search seed (the search's own genome space, without its
+//! corpus or mutation), and `--seed-baseline` runs plain seeds 0.. of `run`'s configuration.
+//!
+//! Flags a command would ignore are rejected: `search` takes `--profile`, `--faults` and
+//! `--zombie` only with `--seed-baseline`, and `replay --genome` takes no `--seed` or
+//! configuration flags (the genome holds its whole configuration).
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::coverage::Transition;
 use cambiumdb_core::owner::Notice;
@@ -48,12 +54,13 @@ const USAGE: &str = "usage:
   cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]
   cambiumdb-sim replay --genome FILE [--trace]
   cambiumdb-sim search --secs N [--search-seed S] [--out DIR] [--random-baseline | --seed-baseline]
-      --out DIR          where kept genomes go (default crates/sim/corpus/)
+      --out DIR          where kept genomes go (default target/search-corpus/)
       --random-baseline  run random genomes from the search seed instead, unguided
       --seed-baseline    run plain seeds 0.. (with --profile, --faults, --zombie) instead";
 
-/// Where `search` writes kept genomes unless `--out` says otherwise.
-const DEFAULT_CORPUS_DIR: &str = "crates/sim/corpus/";
+/// Where `search` writes kept genomes unless `--out` says otherwise: a scratch directory, not
+/// the committed (trimmed) corpus in `crates/sim/corpus/`.
+const DEFAULT_SEARCH_DIR: &str = "target/search-corpus/";
 
 /// `search` prints a progress line at least this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
@@ -84,6 +91,18 @@ struct Args {
     out: PathBuf,
     baseline: Option<Baseline>,
     genome: Option<PathBuf>,
+    /// Every flag given, in order, so a command can reject the ones it would ignore.
+    given: Vec<String>,
+}
+
+impl Args {
+    /// An error naming the first of `flags` that was given, if any: `what` does not take it.
+    fn reject(&self, what: &str, flags: &[&str]) -> Result<(), String> {
+        match self.given.iter().find(|f| flags.contains(&f.as_str())) {
+            Some(f) => Err(format!("{what} does not take {f}")),
+            None => Ok(()),
+        }
+    }
 }
 
 fn parse() -> Result<Args, String> {
@@ -100,11 +119,13 @@ fn parse() -> Result<Args, String> {
         jobs: DEFAULT_JOBS,
         secs: None,
         search_seed: 0,
-        out: PathBuf::from(DEFAULT_CORPUS_DIR),
+        out: PathBuf::from(DEFAULT_SEARCH_DIR),
+        given: Vec::new(),
         baseline: None,
         genome: None,
     };
     while let Some(flag) = it.next() {
+        a.given.push(flag.clone());
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--seeds" => {
@@ -141,6 +162,14 @@ fn parse() -> Result<Args, String> {
             "--trace" => a.trace = true,
             f => return Err(format!("unknown flag {f}")),
         }
+    }
+    if a.cmd == "replay" && a.genome.is_some() {
+        let what = "replay --genome (the genome holds its whole configuration)";
+        a.reject(what, &["--seed", "--profile", "--faults", "--zombie"])?;
+    }
+    if a.cmd == "search" && !matches!(a.baseline, Some(Baseline::Seeds)) {
+        let what = "search (only --seed-baseline runs a fixed configuration)";
+        a.reject(what, &["--profile", "--faults", "--zombie"])?;
     }
     Ok(a)
 }

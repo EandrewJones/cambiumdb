@@ -77,12 +77,13 @@ pub struct Genome {
 /// recovery and the paused owner's traffic when it resumes are more steps in which to pause
 /// again. Past a threshold this feeds itself: owners pile up and the run never settles, a
 /// liveness failure of the configuration rather than of the owner. The pause rate decides it:
-/// over 300 seeds of the runaway genome the first long search found (pause 0.037, crash 0.0038),
-/// 68 hit the step cap, none with pause 0, and still 20 with crash 0. The worst corner measured is every rate at
-/// its bound except `stall` at 0 (a stalled request keeps its owner busy, so it cannot be
-/// paused), one client and 400 ops: there, 100 seeds per latency gave at pause 0.04 a cap hit
-/// in 87 (seaweedfs-local), 64 (s3-express) and 23 (s3-standard); at 0.03 none, but up to
-/// 47862 steps; at 0.025 up to 22924; and at 0.02 at most 7701 steps. `tests/genome_test.rs`
+/// over 300 seeds of the runaway genome the first long search found (pause 0.037, crash
+/// 0.0038), 68 hit the step cap, none with pause 0, and still 20 with crash 0. The worst
+/// corner measured is every rate at its bound except `stall` at 0 (a stalled request keeps its
+/// owner busy, so it cannot be paused), one client and 400 ops: there, 100 seeds per latency
+/// gave at pause 0.04 a cap hit in 87 (seaweedfs-local), 64 (s3-express) and 23
+/// (s3-standard); at 0.03 none, but up to 47862 steps; at 0.025 up to 22924; and at 0.02 at
+/// most 7701 steps. `tests/genome_test.rs`
 /// (`corner_genomes_finish`) keeps the corners within [`MAX_STEPS`].
 pub const MAX_CLIENTS: u32 = 8;
 pub const MAX_OPS: u32 = 400;
