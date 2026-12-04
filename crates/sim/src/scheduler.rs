@@ -394,15 +394,27 @@ impl<M: StateMachine> Sim<M> {
         self.now
     }
 
+    /// Scheduler steps taken so far.
+    pub(crate) fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// True when nothing is queued.
+    pub(crate) fn is_drained(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// The first violation the monitor reported, if any.
+    pub(crate) fn violation(&self) -> Option<&InvariantViolation> {
+        self.violation.as_ref()
+    }
+
     /// Turns event recording on or off. Off, no event is built.
-    // Used by `Run` (next task) and the scheduler's tests until then.
-    #[allow(dead_code)]
     pub(crate) fn set_recording(&mut self, on: bool) {
         self.recording = on;
     }
 
     /// The events recorded since the last call.
-    #[allow(dead_code)]
     pub(crate) fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }

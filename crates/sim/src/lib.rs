@@ -7,6 +7,7 @@ pub mod faults;
 pub mod genome;
 pub mod invariants;
 pub mod real;
+pub mod scenario;
 pub mod scheduler;
 pub mod search;
 pub mod stepping;

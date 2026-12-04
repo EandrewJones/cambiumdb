@@ -1,7 +1,7 @@
 //! The events a run emits. These types and their field names are the contract with the page:
 //! all JSON field names are snake_case, `Event` is tagged with `"kind"`, and the helper enums
-//! are lowercase strings (`ReplyResult` is tagged with `"result"`). Any rename, removal or
-//! change of meaning bumps [`SCHEMA_VERSION`]; adding a field does not.
+//! are lowercase strings (`ReplyResult` is tagged with `"result"` and flattened into `reply`).
+//! Any rename, removal or change of meaning bumps [`SCHEMA_VERSION`]; adding a field does not.
 //!
 //! Owners are named by slot index (`owner`): the order they started, 0 first. It is stable for
 //! the whole run and, unlike an epoch, unique.
@@ -141,6 +141,8 @@ pub enum Event {
         owner: usize,
         req: u64,
         key: String,
+        /// Flattened: `"result": "ambiguous", "landed": true` sit beside the other fields.
+        #[serde(flatten)]
         result: ReplyResult,
         /// A put that created its object.
         created: bool,

@@ -6,8 +6,10 @@
 //! Debug-build time of this test: about 3.5 s (under the 60 s limit, so it is not ignored).
 use cambiumdb_core::types::OwnerConfig;
 use cambiumdb_sim::genome::Genome;
-use cambiumdb_sim::real::{self, simulate, simulate_recording, FaultProfile};
+use cambiumdb_sim::real::{self, simulate, FaultProfile};
+use cambiumdb_sim::scenario::Scenario;
 use cambiumdb_sim::scheduler::SimConfig;
+use cambiumdb_sim::stepping::Run;
 use cambiumdb_sim::storage_model::LatencyProfile;
 
 /// The corpus genomes, listed explicitly so the test needs no filesystem on wasip1.
@@ -95,15 +97,15 @@ fn fingerprints_match_golden() {
     );
 }
 
-/// Recording events must not touch the random stream.
+/// Recording events must not touch the random stream: a `Run` with events on, stepped to the
+/// end, matches the golden file.
 #[test]
 fn fingerprints_unchanged_with_recording() {
     let golden = include_str!("golden/fingerprints.txt");
     for ((label, cfg, owner), line) in runs().into_iter().zip(golden.lines()).take(8) {
-        let got = format!(
-            "{label} {:016x}",
-            simulate_recording(cfg, owner).fingerprint()
-        );
+        let mut run = Run::new(Scenario::plain(cfg, owner));
+        while run.step().is_some() {}
+        let got = format!("{label} {:016x}", run.finish().fingerprint());
         assert_eq!(got, line);
     }
 }

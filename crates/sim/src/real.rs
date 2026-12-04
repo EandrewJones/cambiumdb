@@ -2,17 +2,15 @@
 //! crashes and zombies, then a final recovery on the finished log and the invariant check.
 use crate::faults::FaultRates;
 use crate::invariants::{
-    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, LogChecker, RunContext,
+    check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, RunContext,
 };
+use crate::scenario::Scenario;
 use crate::scheduler::{Sim, SimConfig, SimReport};
-use crate::stepping::StartCause;
+use crate::stepping::{OverrideStatus, Run};
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
 use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
-use rand_chacha::rand_core::RngCore;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 /// The namespace every simulated owner serves.
 pub fn namespace() -> Namespace {
@@ -127,6 +125,8 @@ pub struct RealRun {
     pub final_owner: usize,
     /// When that owner started, with the run quiescent.
     pub final_start: Instant,
+    /// Each scenario override's status, in list order.
+    pub overrides: Vec<OverrideStatus>,
 }
 
 impl RealRun {
@@ -165,38 +165,12 @@ impl RealRun {
 
     /// Checks spec section 5.7's invariants 1-10 on this run.
     pub fn check(&self) -> Result<(), InvariantViolation> {
-        let sim = &self.sim;
-        let mut owner_indexes: Vec<_> = sim.dead_machines().iter().map(|m| m.index()).collect();
-        owner_indexes
-            .extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
-        let final_machine = sim.machine(self.final_owner);
-        let slot_outcome = |slot: usize, id: &_| sim.machine(slot).map(|m: &Owner| m.outcome(id));
-        let outcome = |id: &_| final_machine.and_then(|m| m.outcome(id));
-        let ctx = RunContext {
-            ns: &namespace(),
-            submissions: sim.submissions(),
-            ack_owners: sim.ack_owners(),
-            instances: &self.instances,
-            lost: &self.report.lost,
-            owner_indexes,
-            final_owner: final_machine.map(|m| FinalOwner {
-                phase: m.phase_name(),
-                index: m.index(),
-                outcome: &outcome,
-            }),
-            hit_step_cap: self.report.hit_step_cap,
-            slot_outcome: &slot_outcome,
-            per_step: self.report.violation.as_ref(),
-            notices: &self.report.notices,
-            final_slot: self.final_owner,
-            final_start: self.final_start,
-        };
-        check_invariants(
-            sim.storage(),
-            &self.report.acks,
-            &self.report.closed,
-            sim.trace(),
-            &ctx,
+        check_parts(
+            &self.sim,
+            &self.report,
+            &self.instances,
+            self.final_owner,
+            self.final_start,
         )
     }
 
@@ -241,48 +215,53 @@ impl RealRun {
     }
 }
 
-/// Runs the configured simulation to quiescence under the per-step [`LogChecker`], then,
-/// with crashes and pauses off, starts one more
-/// owner on the finished log and runs until it has recovered and gone idle.
-pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
-    simulate_with(cfg, owner, false)
-}
-
-/// As [`simulate`], recording events. Temporary, for the golden test of Task 4; `Run` replaces it.
-#[doc(hidden)]
-pub fn simulate_recording(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
-    simulate_with(cfg, owner, true)
-}
-
-fn simulate_with(cfg: SimConfig, owner: OwnerConfig, recording: bool) -> RealRun {
-    let instances = Rc::new(RefCell::new(Vec::new()));
-    let ids = Rc::clone(&instances);
-    let monitor = Box::new(LogChecker::new(namespace()));
-    let mut sim = Sim::build(
-        cfg,
-        move |now, rng| {
-            let mut id = [0u8; 16];
-            rng.fill_bytes(&mut id);
-            ids.borrow_mut().push(InstanceId(id));
-            Owner::new(owner.clone(), namespace(), InstanceId(id), now)
-        },
-        Some(monitor),
-        recording,
-    );
-    sim.run();
-    sim.set_crash_rate(0.0);
-    sim.set_pause_rate(0.0);
-    let final_start = sim.now();
-    let final_owner = sim.start_owner_as(final_start, StartCause::Final);
-    let report = sim.run();
-    let instances = instances.borrow().clone();
-    RealRun {
-        sim,
-        report,
+/// Checks spec section 5.7's invariants 1-10 on a finished run given by its parts, so a
+/// [`Run`] can check before it has built its [`RealRun`].
+pub(crate) fn check_parts(
+    sim: &Sim<Owner>,
+    report: &SimReport,
+    instances: &[InstanceId],
+    final_owner: usize,
+    final_start: Instant,
+) -> Result<(), InvariantViolation> {
+    let mut owner_indexes: Vec<_> = sim.dead_machines().iter().map(|m| m.index()).collect();
+    owner_indexes.extend((0..sim.owner_count()).filter_map(|i| sim.machine(i).map(|m| m.index())));
+    let final_machine = sim.machine(final_owner);
+    let slot_outcome = |slot: usize, id: &_| sim.machine(slot).map(|m: &Owner| m.outcome(id));
+    let outcome = |id: &_| final_machine.and_then(|m| m.outcome(id));
+    let ctx = RunContext {
+        ns: &namespace(),
+        submissions: sim.submissions(),
+        ack_owners: sim.ack_owners(),
         instances,
-        final_owner,
+        lost: &report.lost,
+        owner_indexes,
+        final_owner: final_machine.map(|m| FinalOwner {
+            phase: m.phase_name(),
+            index: m.index(),
+            outcome: &outcome,
+        }),
+        hit_step_cap: report.hit_step_cap,
+        slot_outcome: &slot_outcome,
+        per_step: report.violation.as_ref(),
+        notices: &report.notices,
+        final_slot: final_owner,
         final_start,
-    }
+    };
+    check_invariants(
+        sim.storage(),
+        &report.acks,
+        &report.closed,
+        sim.trace(),
+        &ctx,
+    )
+}
+
+/// Runs the configured simulation to quiescence under the per-step [`crate::invariants::LogChecker`], then,
+/// with crashes and pauses off, starts one more owner on the finished log and runs until it
+/// has recovered and gone idle. A [`Run`] of the plain scenario, without events, finished.
+pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
+    Run::quiet(Scenario::plain(cfg, owner)).finish()
 }
 
 /// One run of `seed` under `profile`, checked.

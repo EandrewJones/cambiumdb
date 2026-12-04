@@ -60,6 +60,10 @@ impl StateMachine for Mock {
 }
 
 fn recording_sim() -> Sim<Mock> {
+    recording_sim_with(cfg(1, 1))
+}
+
+fn recording_sim_with(cfg: SimConfig) -> Sim<Mock> {
     let mk = |_: Instant, _: &mut ChaCha8Rng| {
         (
             Mock {
@@ -69,7 +73,7 @@ fn recording_sim() -> Sim<Mock> {
             vec![],
         )
     };
-    Sim::build(cfg(1, 1), mk, None, true)
+    Sim::build(cfg, mk, None, true)
 }
 
 fn kinds(events: &[Event]) -> Vec<String> {
@@ -124,10 +128,11 @@ fn events_for_one_submission() {
     assert_eq!(acked["outcome"], "committed");
     assert_eq!(acked["seq"], 1);
     assert_eq!(acked["op_id"].as_str().unwrap().len(), 32);
-    assert_eq!(
-        serde_json::to_value(&events[3]).unwrap()["result"],
-        json!({"result": "created"})
-    );
+    // The reply's result is flattened beside its other fields.
+    let reply = serde_json::to_value(&events[3]).unwrap();
+    assert_eq!(reply["kind"], "reply");
+    assert_eq!(reply["result"], "created");
+    assert_eq!(reply["created"], true);
     let _: Value = serde_json::to_value(&events[0]).unwrap();
 }
 
@@ -157,6 +162,57 @@ fn crash_loses_open_submission_and_drops_reply() {
             ..
         }
     ));
+}
+
+#[test]
+fn ambiguous_reply_is_flat() {
+    let e = Event::Reply {
+        owner: 0,
+        req: 3,
+        key: "k".into(),
+        result: ReplyResult::Ambiguous { landed: true },
+        created: true,
+        delivered: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&e).unwrap(),
+        json!({"kind": "reply", "owner": 0, "req": 3, "key": "k", "result": "ambiguous",
+               "landed": true, "created": true, "delivered": true})
+    );
+}
+
+/// A submission lost to a crash is resubmitted, and says so; the replacement is a restart.
+#[test]
+fn lost_submission_is_resubmitted_to_a_restart() {
+    let mut sim = recording_sim_with(SimConfig {
+        max_resubmits: 1,
+        ..cfg(1, 1)
+    });
+    assert!(sim.advance()); // the submit; the put is now in flight
+    sim.crash(0, Instant(0));
+    let fresh = sim.start_owner(Instant(0));
+    sim.run();
+    let events = sim.take_events();
+    let submitted: Vec<(usize, bool)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Submitted {
+                owner, resubmit, ..
+            } => Some((*owner, *resubmit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(submitted, [(0, false), (fresh, true)]);
+    assert!(events.contains(&Event::OwnerStarted {
+        owner: fresh,
+        cause: StartCause::Restart
+    }));
+    let wire = events
+        .iter()
+        .find(|e| matches!(e, Event::Submitted { resubmit: true, .. }))
+        .map(|e| serde_json::to_value(e).unwrap())
+        .unwrap();
+    assert_eq!(wire["resubmit"], true);
 }
 
 #[test]
