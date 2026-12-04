@@ -52,6 +52,8 @@ jobs:
 
   # Exhaustive Stateright search of the real owner (crates/check/README.md), in its own job so
   # it runs beside the tests. Each test uses 4 checker threads, so the tests run one at a time.
+  # The combined bounds (crash, fault and checkpoint together) run weekly in
+  # model-check-full.yml.
   model-check:
     runs-on: ubuntu-latest
     timeout-minutes: 25

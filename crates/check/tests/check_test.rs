@@ -1,17 +1,37 @@
-//! Exhaustive model checking of the real owner at the CI bounds, and a planted bug the checker
-//! must catch so the properties are known not to be vacuous.
+//! Exhaustive model checking of the real owner at the CI bounds (with and without the
+//! compactor's checkpoints; the combined bounds run weekly), and a planted bug the checker must
+//! catch so the properties are known not to be vacuous.
 use cambiumdb_check::model::{Action, Bounds, HasBounds, OwnerModel, State};
 use cambiumdb_check::properties::{properties, COMMITTED_ACKS_IN_LOG};
 use cambiumdb_core::mutation::{self, Mutation};
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 use std::time::Instant;
 
-/// Depth-first: the search keeps only state fingerprints and the current paths, where
-/// breadth-first holds the whole frontier of full owner states and ran out of memory (over 20
-/// GB) at these bounds. Both visit every reachable state.
+/// Crashes and faults, no checkpoints. Every PR.
 #[test]
 fn exhaustive_at_ci_bounds() {
-    let bounds = Bounds::ci();
+    exhaustive(Bounds::ci());
+}
+
+/// A crash and a checkpoint, no faults: a restarted owner loads the compactor's checkpoint.
+/// Every PR.
+#[test]
+fn exhaustive_at_checkpoint_bounds() {
+    exhaustive(Bounds::ci_checkpoints());
+}
+
+/// Crashes, faults and a checkpoint together: too slow for every PR (see the README), so the
+/// weekly `model-check-full` workflow runs it with `--ignored`.
+#[test]
+#[ignore = "weekly: cargo test -p cambiumdb-check --profile sweep -- --ignored"]
+fn exhaustive_at_full_bounds() {
+    exhaustive(Bounds::full());
+}
+
+/// Depth-first: the search keeps only state fingerprints and the current paths, where
+/// breadth-first holds the whole frontier of full owner states and ran out of memory (over 20
+/// GB) at the CI bounds. Both visit every reachable state.
+fn exhaustive(bounds: Bounds) {
     let started = Instant::now();
     let checker = OwnerModel { bounds }
         .checker()
@@ -97,7 +117,7 @@ fn catches_planted_bug() {
     );
 }
 
-/// Thinning needs two checkpoints, which the CI bounds (one) never reach, so a smaller search
+/// Thinning needs two checkpoints, which the other bounds (one at most) never reach, so a smaller search
 /// with two shows the compactor's thin, and the properties about it, are not vacuous.
 #[test]
 fn thinning_at_two_checkpoints() {

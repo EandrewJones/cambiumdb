@@ -1,15 +1,15 @@
-//! The five safety properties, evaluated on every state, and reachability checks showing that
+//! The seven safety properties, evaluated on every state, and reachability checks showing that
 //! the situations they speak about occur. They read the state (acks and storage) and, for one
 //! check, the model's bounds, so any model over [`State`] can use them; the log is decoded with
-//! `encoding::decode_segment`.
+//! `encoding::decode_segment` (memoised per thread by its bytes, see [`crate::memo`]).
+use crate::memo;
 use crate::model::{namespace, Ack, HasBounds, State};
-use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, decode_summary};
+use cambiumdb_core::encoding::decode_summary;
 use cambiumdb_core::keys;
-use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::{Epoch, LogStatus, OpId, Outcome, SegNo, Segment};
-use sha2::{Digest, Sha256};
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 pub const COMMITTED_ACKS_IN_LOG: &str = "committed acks are in the log once, at their seq";
 pub const ONE_OP_PER_SEQ: &str = "no two owners ack different ops at one seq";
@@ -53,18 +53,22 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
                     .any(|a| !seen.insert(a.op_id))
             },
         ),
-        Property::sometimes("reach: a checkpoint is written", |_, s: &State| {
-            s.newest_ckpt > 0
+        // The checkpoint checks are required only when the bounds allow a checkpoint.
+        Property::sometimes("reach: a checkpoint is written", |m: &M, s: &State| {
+            m.bounds().checkpoints == 0 || s.newest_ckpt > 0
         }),
         Property::sometimes(
             "reach: a checkpoint present without its summary",
-            |_, s: &State| {
-                checkpoint_keys(s).any(|(n, _)| !s.storage.keys().any(|k| summary_for(k, n)))
+            |m: &M, s: &State| {
+                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _)| !s.has_summary(n))
             },
         ),
-        Property::sometimes("reach: a checkpoint with its summary", |_, s: &State| {
-            checkpoint_keys(s).any(|(n, _)| s.storage.keys().any(|k| summary_for(k, n)))
-        }),
+        Property::sometimes(
+            "reach: a checkpoint with its summary",
+            |m: &M, s: &State| {
+                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _)| s.has_summary(n))
+            },
+        ),
         Property::sometimes("reach: a checkpoint is thinned", |m: &M, s: &State| {
             m.bounds().checkpoints < 2 || s.thinned
         }),
@@ -83,13 +87,13 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
 
 /// Every log segment in slot order. Anything that does not decode is a violation of every
 /// property that reads the log, so it decodes as `None`.
-fn log(state: &State) -> Vec<Option<Segment>> {
+fn log(state: &State) -> Vec<Option<Rc<Segment>>> {
     let prefix = keys::log_prefix(&namespace());
     state
         .storage
         .range(prefix.clone()..)
         .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
-        .map(|(_, b)| decode_segment(b).ok())
+        .map(|(_, b)| memo::segment(b))
         .collect()
 }
 
@@ -98,7 +102,7 @@ fn acks(state: &State) -> impl Iterator<Item = &Ack> {
 }
 
 /// The seqs at which `op_id` is logged `Committed`, or `None` if the log does not decode.
-fn committed_at(log: &[Option<Segment>], op_id: &OpId) -> Option<Vec<u64>> {
+fn committed_at(log: &[Option<Rc<Segment>>], op_id: &OpId) -> Option<Vec<u64>> {
     let mut seqs = Vec::new();
     for seg in log {
         for e in &seg.as_ref()?.entries {
@@ -169,10 +173,6 @@ fn checkpoint_keys(state: &State) -> impl Iterator<Item = (u64, &bytes::Bytes)> 
         .filter_map(|(k, b)| Some((keys::parse_number(k)?, b)))
 }
 
-fn summary_for(key: &Key, n: u64) -> bool {
-    keys::parse_sum(key).is_some_and(|(s, _)| s.0 == n)
-}
-
 /// Each checkpoint equals the replay of `log/1..=n` (the model never truncates the log), and
 /// each summary names an existing checkpoint, its sha256 and its last seq. Thinning deletes a
 /// checkpoint's summaries with it in one step, so no summary outlives its checkpoint.
@@ -180,7 +180,7 @@ fn checkpoints_match_log(state: &State) -> bool {
     let ns = namespace();
     let ckpts_ok = checkpoint_keys(state).all(|(n, bytes)| {
         state.checkpoint_at(n).as_ref() == Some(bytes)
-            && decode_checkpoint(bytes).is_ok_and(|c| c.segment.0 == n)
+            && memo::checkpoint_facts(bytes).is_some_and(|f| f.segment.0 == n)
     });
     let prefix = keys::sum_prefix(&ns);
     let sums_ok = state
@@ -191,12 +191,16 @@ fn checkpoints_match_log(state: &State) -> bool {
             let Some((seg, seq)) = keys::parse_sum(k) else {
                 return false;
             };
-            let Some(ck) = state.storage.get(&keys::ckpt(&ns, seg)) else {
+            let Some(ck) = state
+                .storage
+                .get(&keys::ckpt(&ns, seg))
+                .and_then(memo::checkpoint_facts)
+            else {
                 return false;
             };
-            let sha: [u8; 32] = Sha256::digest(ck).into();
-            decode_summary(b)
-                .is_ok_and(|s| s.segment == seg && s.last_seq == seq && s.checkpoint_sha256 == sha)
+            decode_summary(b).is_ok_and(|s| {
+                s.segment == seg && s.last_seq == seq && s.checkpoint_sha256 == ck.sha256
+            })
         });
     ckpts_ok && sums_ok
 }

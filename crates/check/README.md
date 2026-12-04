@@ -1,11 +1,12 @@
 # cambiumdb-check
 
-Exhaustive bounded model checking of the real `cambiumdb-core` owner with [Stateright](https://github.com/stateright/stateright). The simulator samples random runs; this crate visits every reachable state at small bounds and checks five safety properties in each one. Not part of the wasm build.
+Exhaustive bounded model checking of the real `cambiumdb-core` owner with [Stateright](https://github.com/stateright/stateright). The simulator samples random runs; this crate visits every reachable state at small bounds and checks seven safety properties in each one. Not part of the wasm build.
 
 It runs in the workspace's `sweep` profile (release speed with debug assertions on), so core's `debug_assert!`s (one batch in flight, client-tag reuse, phase consistency) are checked in every state the search visits. CI runs it in its own `model-check` job.
 
 ```sh
 cargo test -p cambiumdb-check --profile sweep -- --test-threads=1   # each test uses 4 checker threads
+cargo test -p cambiumdb-check --profile sweep -- --ignored          # the full bounds (weekly in CI)
 ```
 
 ## The model
@@ -17,6 +18,7 @@ cargo test -p cambiumdb-check --profile sweep -- --test-threads=1   # each test 
 - **Orphaned puts.** The puts of a crashed or closed owner, and those it has abandoned (`Owner::awaits` is false), stay on the wire: `Land` applies one at any later point, or it never lands. Their reads are dropped, since nobody listens.
 - **Time** is abstract. `Tick` advances the clock to the owner's armed `WakeAt` and delivers `Input::Tick`.
 - **Clients.** A fixed list of submissions, each made at most once, to any owner, closed ones included (they ack `NotCommitted` at once): `ops` distinct ops that all write path `a` (all but the first require `a` absent, so the order decides `Committed` versus `Conflict`), then op 0 again under the same `op_id`.
+- **Compactor.** Owners do not checkpoint; the compactor is three atomic actions. `WriteCheckpoint(n)` replays `log/1..=n` from storage and puts `ckpt/<n>` (core's `keys::ckpt`) when absent; `WriteSummary(n)` later, as a separate action, puts that checkpoint's summary (`keys::sum`); `Thin` deletes every checkpoint but the newest, and their summaries. `checkpoints` caps `WriteCheckpoint`s over the run. A restarted owner lists and loads the checkpoint.
 - **Boundary.** A state with `log/<slots + 1>` is outside the search.
 
 ### Properties (`Property::always`)
@@ -30,16 +32,18 @@ The log is read by decoding every `log/` object with `encoding::decode_segment`.
 | epochs never decrease along the log | segment epochs are non-decreasing in slot order (and every segment decodes) |
 | fenced owners never ack Committed afterwards | no `Committed` ack follows its owner's `Closed(Fenced)` |
 | one op_id commits at most once and its acks agree | no op id is logged `Committed` twice, and all `Committed`/`Conflict` acks of one op id are equal |
+| checkpoints equal the replay of the log, summaries match their checkpoint | every `ckpt/<n>` equals the encoded replay of `log/1..=n` and records segment `n`; every summary names a stored checkpoint, its sha256 and its last seq |
+| thinning never deletes the newest checkpoint | the newest checkpoint ever written is still stored |
 
 ### Reachability checks (`Property::sometimes`)
 
-`assert_properties` also requires an example of each of these, so a bound or configuration change that makes a safety property vacuous fails the test: a `Committed` ack, a `Conflict` ack, one op id acked `Committed`/`Conflict` twice (the resubmit), a checkpoint written, the top log slot (`log/<slots>`) written, an orphaned put landing, and an ack after `Closed(Fenced)` (which is what makes "fenced owners never ack Committed afterwards" non-vacuous).
+`assert_properties` also requires an example of each of these, so a bound or configuration change that makes a safety property vacuous fails the test: a `Committed` ack, a `Conflict` ack, one op id acked `Committed`/`Conflict` twice (the resubmit), a checkpoint written, the top log slot (`log/<slots>`) written, an orphaned put landing, and an ack after `Closed(Fenced)` (which is what makes "fenced owners never ack Committed afterwards" non-vacuous). When the bounds allow a checkpoint, also a checkpoint written, one present without its summary and one with it; when they allow two, a checkpoint thinned.
 
 `catches_planted_bug` turns on core's `Mutation::AckBeforeDurable` (via the `mutation-testing` feature, set in every checker thread) and requires a counterexample to the first property; breadth-first search finds one in 6 steps (one submission and five honest answers: the owner recovers, puts the batch and acks it before the put is answered).
 
 ### Owner configuration
 
-Small so the state stays bounded: no batching window (`window_us: 0`; a batch freezes as soon as nothing is in flight, and ops arriving while one is in flight share the next batch, up to `max_batch_ops: 2`), no op deadline, 1 us backoff, a checkpoint trigger of `min_segments: 1, max_segments: 2` (so a restarted owner can load one within 3 slots; the ratio can fire on a single segment, the cap forces one at two) and a probe window of 1 (one tail Get at a time; core's recovery tests cover out-of-order probe completion).
+Small so the state stays bounded: no batching window (`window_us: 0`; a batch freezes as soon as nothing is in flight, and ops arriving while one is in flight share the next batch, up to `max_batch_ops: 2`), no op deadline, 1 us backoff and a probe window of 1 (one tail Get at a time; core's recovery tests cover out-of-order probe completion).
 
 ### Why the search is finite
 
@@ -47,20 +51,24 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 
 ## Results
 
-`Bounds::ci()`: 2 owners, 3 slots, 2 ops + 1 resubmit, 1 crash, 1 fault.
+All bounds have 2 owners, 3 slots and 2 ops + 1 resubmit; 4 threads, depth-first, `sweep` profile (debug assertions on), measured 2026-12-04 with the compactor actions. Every PR runs the first two searches (with `thinning_at_two_checkpoints` and `catches_planted_bug`, about 3.7 min in all locally); the weekly `model-check-full` workflow (`.github/workflows/model-check-full.yml`) runs the third, which combines them, with `--ignored`.
 
-| | |
-|---|---|
-| unique states | 43,967,668 |
-| total states generated | 123,555,225 |
-| max depth | 42 |
-| wall time | 384 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04, with checkpoint thinning). 262 s before thinning, 157 s in release before the ratio trigger (2026-12-03) |
-| peak memory | 0.64 GB resident (`/usr/bin/time -v`, 654,468 kB maximum resident set size, 2026-12-04); 0.61 GB before thinning |
-| result | all five properties hold; all seven reachability checks find an example |
+| Bounds | Test | Unique states | Total | Max depth | Wall time | Peak memory |
+|---|---|---|---|---|---|---|
+| `ci()`: 1 crash, 1 fault, 0 checkpoints | `exhaustive_at_ci_bounds` (every PR) | 18,940,996 | 52,369,209 | 37 | 156 s | under 0.35 GB |
+| `ci_checkpoints()`: 1 crash, 0 faults, 1 checkpoint | `exhaustive_at_checkpoint_bounds` (every PR) | 6,658,436 | 20,397,659 | 35 | 65 s | under 0.35 GB |
+| `full()`: 1 crash, 1 fault, 1 checkpoint | `exhaustive_at_full_bounds` (weekly) | 110,938,736 | 365,071,967 | 39 | 1,141-1,200 s | 1.20 GB |
+| 1 owner, 0 crashes, 0 faults, 2 checkpoints | `thinning_at_two_checkpoints` (every PR) | 505 | | | under 1 s | |
+
+All seven safety properties hold in each. Each of the first three finds an example of every reachability check (the thinning check is required only with two checkpoints, and found by the fourth). Peak memory is `/usr/bin/time` maximum resident set size: 352,620 kB for the whole per-PR test run, 1,203,120 kB for the full search. The full search's time is bracketed because it was sampled once a minute.
+
+`ci()` fell from 43,967,668 states to 18,940,996 when owners stopped checkpointing (Task 19): their checkpoint puts, lists and thinning deletes no longer interleave with every other response. The compactor's checkpoint, which restarted owners then load, multiplies the space about sixfold, hence the split.
+
+History of the `ci()` search before Task 19, when owners checkpointed:
 
 The ratio checkpoint trigger raised the count from 31,225,910 to 33,347,978 unique states (+6.8%): the owner now remembers C, the size of the last checkpoint written or loaded, as part of its state, and a checkpoint can fire after one segment instead of every second one, so more interleavings with in-flight checkpoint puts exist. Before it, the counts were unchanged by time-embedded op ids, `Input::WallClock` and expiry (checked again 2026-12-04 at the same bounds): the model sends no wall clock, so no owner ever raises a cutoff, its op ids carry time 0, and `window_us` is pinned at 0 in `owner_config`.
 
-Checkpoint thinning raised the count from 33,347,978 to 43,967,668 unique states (+31.8%) and the depth from 38 to 42. The owner now lists `ckpt/` and deletes older checkpoints after each confirmed one (`keep_checkpoints: 1` in the model's `owner_config`; the model's storage already applied `Delete`), so the in-flight list and deletes interleave with every other response, and a restarted owner can list a checkpoint that a live owner's delete then removes. The model does not fault deletes (no ambiguous or transient answers) and drops a crashed owner's pending deletes instead of landing them late; the simulator covers faulted deletes. The five properties still hold.
+Checkpoint thinning raised the count from 33,347,978 to 43,967,668 unique states (+31.8%) and the depth from 38 to 42. The owner then listed `ckpt/` and deleted older checkpoints after each confirmed one (`keep_checkpoints: 1` in the model's `owner_config`; the model's storage already applied `Delete`), so the in-flight list and deletes interleave with every other response, and a restarted owner can list a checkpoint that a live owner's delete then removes. The model does not fault deletes (no ambiguous or transient answers) and drops a crashed owner's pending deletes instead of landing them late; the simulator covers faulted deletes. The five properties still hold.
 
 Adaptive group commit (`max_put_rate`, `target_ops_per_segment`) left the counts unchanged at 43,967,668 unique and 123,555,225 total states (2026-12-04, 380 s): the owner's new `Pacing` state is written only when its knob is set, and the model sets neither.
 
@@ -68,9 +76,7 @@ Depth-first search: breadth-first keeps the whole frontier of full owner states 
 
 ### Compactor actions (Task 19)
 
-Owners no longer checkpoint, so the model has the compactor as three atomic actions: `WriteCheckpoint(n)` (replays `log/1..=n` from storage and puts `ckpt/<n>` when absent), `WriteSummary(n)` (a later, separate put of `sum/<n>-<last_seq>`) and `Thin` (deletes every checkpoint but the newest and their summaries). `Bounds::checkpoints` caps `WriteCheckpoint`s over the run (1 in `ci()`, so `Thin` is reached only by `thinning_at_two_checkpoints`, a small search with 2). Two more safety properties: checkpoints equal the replay of the log and summaries match their checkpoint, and thinning never deletes the newest checkpoint. Restarted owners now load the checkpoint, which multiplies the space.
-
-Measured (4 threads, depth-first, `sweep` profile, 2 owners, 3 slots, 2 ops), unique states and time with `checkpoints` 0 against 1: crashes 0, faults 1: 232,638 (2.0 s) against 980,586 (13.7 s); crashes 1, faults 0: 1,118,924 (10.1 s) against 6,658,436 (90.7 s). The full `ci()` run (1 crash, 1 fault, 1 checkpoint) did not finish in 24.6 min (1.24 GB resident), against 44.0M states and 6.5 min before. The CI bounds need reducing or the search cutting down before this lands; see the Task 19 report.
+The model's per-state work is memoised per thread by bytes (`memo.rs`): segment decoding for the properties, the compactor's replay of `log/1..=n`, and a checkpoint's decode, sha256 and summary. Each memo caches a pure function of its key and stays outside `State`, so hashing and equality are unchanged (the state counts were identical before and after). The actions are offered on cheap key checks and `next_state` does the replay. Measured with `checkpoints: 1`: 1 crash, 0 faults 88.5 s before, 65-67 s after; 0 crashes, 1 fault 14.2 s before, 9.1 s after (980,586 states); with `checkpoints: 0`, 1 crash, 0 faults 10.1 s before, 7.6 s after (1,118,924 states). The full bounds took over 24.6 min before (killed) and under 20 min after, still over the 10 minutes a PR may spend, so they run weekly.
 
 ### Bounds tuning
 
@@ -93,7 +99,7 @@ The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 f
 
 With `faults: 1`, no run combines two faults: for example, an ambiguous epoch claim followed by an ambiguous segment put, two failed attempts at one slot, or an ambiguous put whose resolving read is then transient.
 
-Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 faults, 3 owners or 4 slots are out of reach of a CI run (the CI step allows 20 minutes; the current search takes about 6.5). Configuration costs, measured along the way: a 1 us batching window doubled the space (2, 3, 2, 1, 0: 6,562,338 against 3,124,396 states, before abandoned requests were turned into orphans), and an op deadline multiplied the space by about 30 (2, 3, 2, 0, 0: 2,342,552 states with a 4 us deadline and a 1 us window, against 79,516 without the deadline).
+Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 faults, 3 owners or 4 slots are out of reach of a CI run (the CI step allows 20 minutes; the per-PR searches take about 3.7). Configuration costs, measured along the way: a 1 us batching window doubled the space (2, 3, 2, 1, 0: 6,562,338 against 3,124,396 states, before abandoned requests were turned into orphans), and an op deadline multiplied the space by about 30 (2, 3, 2, 0, 0: 2,342,552 states with a 4 us deadline and a 1 us window, against 79,516 without the deadline).
 
 ## What the model abstracts away
 
@@ -105,6 +111,6 @@ Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 
 - **Late landing of ambiguous puts.** A put answered `Ambiguous` either landed before the answer (`LandedAmbiguous`) or never lands (`NotLandedAmbiguous`), as in the simulator. Real S3 can land a timed-out put later, after the owner has read the slot as empty; the model does not explore that (only orphaned puts of crashed, closed or abandoned requests land late).
 - **Duplicate delivery.** Each response is delivered at most once.
 - **Batching window.** Zero; group commit still happens behind the in-flight batch.
-- **Bounds.** Everything above is exhaustive only within `Bounds::ci()`.
+- **Bounds.** Everything above is exhaustive only within the bounds in the results table; on every PR, a checkpoint never meets a fault in one run (the weekly search covers that).
 
 Liveness is out of scope.

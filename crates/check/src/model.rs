@@ -6,12 +6,9 @@
 //! Storage is a map with create-only puts. A request is answered when the checker chooses,
 //! in any order, so latency and reordering are covered by interleaving. A crashed or closed
 //! owner's puts stay on the wire and may still land later (`Land`); its reads are dropped.
+use crate::memo;
 use crate::properties::properties;
 use bytes::Bytes;
-use cambiumdb_core::encoding::{
-    decode_checkpoint, decode_segment_at, encode_checkpoint, encode_summary, segment_hash,
-};
-use cambiumdb_core::index::{replay, Index};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Input, Output, Owner, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -19,7 +16,6 @@ use cambiumdb_core::types::{
     ClientTag, InstanceId, Instant, Namespace, Op, OpId, Outcome, OwnerConfig, Path, ReqId,
     Requirement, SegNo, Update,
 };
-use sha2::{Digest, Sha256};
 use stateright::{Model, Property};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -43,7 +39,8 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    /// The bounds `exhaustive_at_ci_bounds` checks. See the crate README for state counts.
+    /// The bounds `exhaustive_at_ci_bounds` checks on every PR: crashes and faults, no
+    /// checkpoints. See the crate README for state counts.
     pub fn ci() -> Bounds {
         Bounds {
             owners: 2,
@@ -51,7 +48,26 @@ impl Bounds {
             ops: 2,
             crashes: 1,
             faults: 1,
+            checkpoints: 0,
+        }
+    }
+
+    /// The checkpoint-focused bounds `exhaustive_at_checkpoint_bounds` checks on every PR: a
+    /// crash, so a restarted owner loads the compactor's checkpoint, and no faults.
+    pub fn ci_checkpoints() -> Bounds {
+        Bounds {
+            faults: 0,
             checkpoints: 1,
+            ..Bounds::ci()
+        }
+    }
+
+    /// The combined bounds `exhaustive_at_full_bounds` checks weekly (too slow for every PR):
+    /// [`Bounds::ci`] plus one checkpoint.
+    pub fn full() -> Bounds {
+        Bounds {
+            checkpoints: 1,
+            ..Bounds::ci()
         }
     }
 
@@ -256,29 +272,32 @@ impl State {
 
     /// The checkpoint the compactor writes at `n`: the replay of `log/1..=n`, encoded. `None`
     /// if a slot is missing or the log does not replay (the compactor would wait or give up).
+    /// Memoised per thread (see [`memo`]).
     pub(crate) fn checkpoint_at(&self, n: u64) -> Option<Bytes> {
+        memo::checkpoint_of_log(self.log_prefix(n)?)
+    }
+
+    /// The bytes of `log/1..=n`, or `None` if a slot is missing.
+    fn log_prefix(&self, n: u64) -> Option<Vec<Bytes>> {
         let ns = namespace();
-        let mut segments = Vec::new();
-        for slot in 1..=n {
-            let bytes = self.storage.get(&keys::log(&ns, SegNo(slot)))?;
-            let seg = decode_segment_at(&ns, slot, bytes).ok()?;
-            segments.push((seg, segment_hash(bytes)));
-        }
-        let index = replay(None, segments).ok()?;
-        Some(encode_checkpoint(&index.to_checkpoint(&ns)))
+        (1..=n)
+            .map(|slot| self.storage.get(&keys::log(&ns, SegNo(slot))).cloned())
+            .collect()
+    }
+
+    /// Some summary of `ckpt/<n>` is stored.
+    pub(crate) fn has_summary(&self, n: u64) -> bool {
+        let prefix = keys::sum_prefix(&namespace());
+        self.storage
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
+            .any(|(k, _)| keys::parse_sum(k).is_some_and(|(s, _)| s.0 == n))
     }
 
     /// The summary key and bytes for the stored `ckpt/<n>`, as the compactor writes it.
     fn summary_of(&self, n: u64) -> Option<(Key, Bytes)> {
-        let ns = namespace();
-        let bytes = self.storage.get(&keys::ckpt(&ns, SegNo(n)))?;
-        let ck = decode_checkpoint(bytes).ok()?;
-        let sha: [u8; 32] = Sha256::digest(bytes).into();
-        let summary = Index::from_checkpoint(&ck).summary(sha, SegNo(0), Vec::new());
-        Some((
-            keys::sum(&ns, summary.segment, summary.last_seq),
-            encode_summary(&summary),
-        ))
+        let bytes = self.storage.get(&keys::ckpt(&namespace(), SegNo(n)))?;
+        memo::checkpoint_facts(bytes).map(|f| f.summary)
     }
 
     /// Applies a create-only put.
@@ -538,20 +557,22 @@ impl Model for OwnerModel {
             }
         }
         actions.extend((0..state.orphans.len()).map(|put| Action::Land { put }));
+        // Offered on cheap key checks; `next_state` replays and drops the action (`None`) if
+        // the log does not replay or the checkpoint does not decode.
         if state.checkpoints < b.checkpoints {
+            let ns = namespace();
             for n in 1..=b.slots {
-                let key = keys::ckpt(&namespace(), SegNo(n));
-                if !state.storage.contains_key(&key) && state.checkpoint_at(n).is_some() {
+                if !state.storage.contains_key(&keys::log(&ns, SegNo(n))) {
+                    break;
+                }
+                if !state.storage.contains_key(&keys::ckpt(&ns, SegNo(n))) {
                     actions.push(Action::WriteCheckpoint(n));
                 }
             }
         }
         let have = state.checkpoint_numbers();
         for &n in &have {
-            if state
-                .summary_of(n)
-                .is_some_and(|(key, _)| !state.storage.contains_key(&key))
-            {
+            if !state.has_summary(n) {
                 actions.push(Action::WriteSummary(n));
             }
         }
