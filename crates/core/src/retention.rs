@@ -1,0 +1,241 @@
+//! Garbage-collection planning from checkpoint summaries (spec sections 3.1 to 3.3). Pure:
+//! the compactor lists and reads, these functions decide what to delete, and the compactor
+//! issues the deletes in the order given.
+//!
+//! The floor F is the segment of the oldest of the newest `keep_checkpoints` eligible
+//! checkpoints. Below and at it, GC deletes a log slot unless the floor's summary pins it
+//! (live inline entries) or it starts an epoch (a kept fence), and a blob unless the floor's
+//! summary pins it. Strictly below the floor's checkpoint it deletes checkpoints and
+//! summaries, each checkpoint before its summary. Nothing outside the namespace's `log/`,
+//! `blob/`, `ckpt/` and `sum/` is ever planned, so `epoch/` objects are never deleted.
+use crate::keys;
+use crate::storage::Key;
+use crate::types::{CheckpointSummary, Namespace, SegNo, Seq};
+use std::collections::BTreeSet;
+
+/// `CompactorConfig::log_retention`: delete history below the floor while keeping at least
+/// `keep_checkpoints` eligible checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogRetention {
+    pub keep_checkpoints: u32,
+}
+
+/// The listed checkpoints that have a summary, newest first: the eligible ones, given that
+/// the caller holds only summaries whose `checkpoint_sha256` it has checked. A checkpoint
+/// without a summary (its compactor crashed between the two puts) has unknown pins and is
+/// never eligible; a summary whose checkpoint is not listed is not eligible either.
+pub fn eligible_newest_first(
+    listed_ckpts: &[Key],
+    summaries: &[CheckpointSummary],
+) -> Vec<(SegNo, Seq)> {
+    let summarised: BTreeSet<(SegNo, Seq)> =
+        summaries.iter().map(|s| (s.segment, s.last_seq)).collect();
+    #[cfg(feature = "mutation-testing")]
+    let any_listed = crate::mutation::on(crate::mutation::Mutation::GcUsesUnsummarisedFloor);
+    #[cfg(not(feature = "mutation-testing"))]
+    let any_listed = false;
+    let eligible: BTreeSet<(SegNo, Seq)> = listed_ckpts
+        .iter()
+        .filter_map(keys::parse_ckpt)
+        .filter(|c| any_listed || summarised.contains(c))
+        .collect();
+    eligible.into_iter().rev().collect()
+}
+
+/// Eligible = a checkpoint key with a summary whose sha matches (the caller checked the sha).
+///
+/// The floor: the oldest of the newest `keep` eligible checkpoints, or `None` while fewer
+/// than `keep` are eligible. `keep` 0 acts as 1, since the newest is never deleted. The input
+/// order does not matter.
+pub fn choose_floor(keep: u32, eligible_newest_first: &[(SegNo, Seq)]) -> Option<(SegNo, Seq)> {
+    let newest_first: BTreeSet<(SegNo, Seq)> = eligible_newest_first.iter().copied().collect();
+    let keep = usize::try_from(keep.max(1)).unwrap_or(usize::MAX);
+    newest_first.into_iter().rev().nth(keep - 1)
+}
+
+/// What one GC pass deletes, in order, and what the floor's pins hold back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcPlan {
+    pub delete: Vec<Key>,
+    /// Segments at or below the floor kept because they hold live inline entries.
+    pub pinned_segments: u64,
+    /// Bytes those pins hold. A summary carries no sizes, so the planners leave this 0 and
+    /// the caller fills it from what it knows (the index's live entries).
+    pub pinned_bytes: u64,
+}
+
+/// What the floor's summary says may not be deleted at or below it.
+struct Keep {
+    floor: SegNo,
+    segments: BTreeSet<SegNo>,
+    blobs: BTreeSet<(SegNo, [u8; 32])>,
+}
+
+impl Keep {
+    fn new(floor: &CheckpointSummary) -> Keep {
+        #[cfg(feature = "mutation-testing")]
+        let (no_fences, no_pins) = (
+            crate::mutation::on(crate::mutation::Mutation::GcDeletesFences),
+            crate::mutation::on(crate::mutation::Mutation::GcIgnoresPins),
+        );
+        #[cfg(not(feature = "mutation-testing"))]
+        let (no_fences, no_pins) = (false, false);
+        let mut segments = BTreeSet::new();
+        if !no_fences {
+            segments.extend(floor.epoch_starts.iter().copied());
+        }
+        let mut blobs = BTreeSet::new();
+        if !no_pins {
+            segments.extend(floor.pinned_segments.iter().copied());
+            blobs.extend(floor.pinned_blobs.iter().copied());
+        }
+        Keep {
+            floor: floor.segment,
+            segments,
+            blobs,
+        }
+    }
+
+    fn may_delete_slot(&self, s: SegNo) -> bool {
+        s.0 >= 1 && s <= self.floor && !self.segments.contains(&s)
+    }
+
+    fn may_delete_blob(&self, b: &(SegNo, [u8; 32])) -> bool {
+        b.0 .0 >= 1 && b.0 <= self.floor && !self.blobs.contains(b)
+    }
+
+    fn plan(&self, delete: Vec<Key>, floor: &CheckpointSummary) -> GcPlan {
+        GcPlan {
+            delete,
+            pinned_segments: floor.pinned_segments.len() as u64,
+            pinned_bytes: 0,
+        }
+    }
+}
+
+/// Steady state: slots in (prev_floor, floor] by number, blobs from summaries' `blobs_written`
+/// in that range, then checkpoints and summaries below the floor (checkpoint before its summary).
+///
+/// `written` are the summaries whose `blobs_written` cover the range (the floor's own is read
+/// too). Blobs orphaned by owners that lost their slot are in no summary; the sweep finds them.
+/// Listed keys that are not this namespace's checkpoints or summaries are ignored.
+pub fn plan_range(
+    ns: &Namespace,
+    prev_floor: SegNo,
+    floor: &CheckpointSummary,
+    written: &[CheckpointSummary],
+    listed_ckpts: &[Key],
+    listed_sums: &[Key],
+) -> GcPlan {
+    let keep = Keep::new(floor);
+    let in_range = |s: SegNo| s > prev_floor;
+    let mut delete: Vec<Key> = (prev_floor.0.saturating_add(1)..=floor.segment.0)
+        .map(SegNo)
+        .filter(|&s| keep.may_delete_slot(s))
+        .map(|s| keys::log(ns, s))
+        .collect();
+    let blobs: BTreeSet<(SegNo, [u8; 32])> = written
+        .iter()
+        .chain([floor])
+        .flat_map(|s| s.blobs_written.iter().copied())
+        .filter(|b| in_range(b.0) && keep.may_delete_blob(b))
+        .collect();
+    delete.extend(blobs.iter().map(|(s, h)| keys::blob(ns, *s, h)));
+
+    // Below the floor's checkpoint: (pair, is_summary), so each checkpoint sorts before its
+    // summary.
+    let below = |k: &Key, prefix: &Key, parse: fn(&Key) -> Option<(SegNo, Seq)>| {
+        k.as_str()
+            .starts_with(prefix.as_str())
+            .then(|| parse(k))
+            .flatten()
+            .filter(|&c| c < (floor.segment, floor.last_seq))
+    };
+    let ckpt_prefix = keys::ckpt_prefix(ns);
+    let sum_prefix = keys::sum_prefix(ns);
+    let old: BTreeSet<((SegNo, Seq), bool)> = listed_ckpts
+        .iter()
+        .filter_map(|k| below(k, &ckpt_prefix, keys::parse_ckpt))
+        .map(|c| (c, false))
+        .chain(
+            listed_sums
+                .iter()
+                .filter_map(|k| below(k, &sum_prefix, keys::parse_sum))
+                .map(|c| (c, true)),
+        )
+        .collect();
+    delete.extend(old.into_iter().map(|((s, q), is_sum)| {
+        if is_sum {
+            keys::sum(ns, s, q)
+        } else {
+            keys::ckpt(ns, s, q)
+        }
+    }));
+    keep.plan(delete, floor)
+}
+
+/// Sweep: everything listed at or below the floor that is neither pinned nor an epoch start.
+///
+/// `listed_log` and `listed_blobs` are what Lists of [`prefixes_at_or_below`] on `log/` and
+/// `blob/` returned. Log slots come first, then blobs, each ascending. Listed keys that are
+/// not this namespace's log slots or blobs are ignored.
+pub fn plan_sweep(
+    ns: &Namespace,
+    floor: &CheckpointSummary,
+    listed_log: &[Key],
+    listed_blobs: &[Key],
+) -> GcPlan {
+    let keep = Keep::new(floor);
+    let log_prefix = keys::log_prefix(ns);
+    let blob_prefix = keys::blob_prefix(ns);
+    let slots: BTreeSet<SegNo> = listed_log
+        .iter()
+        .filter(|k| k.as_str().starts_with(log_prefix.as_str()))
+        .filter_map(keys::parse_number)
+        .map(SegNo)
+        .filter(|&s| keep.may_delete_slot(s))
+        .collect();
+    let blobs: BTreeSet<(SegNo, [u8; 32])> = listed_blobs
+        .iter()
+        .filter(|k| k.as_str().starts_with(blob_prefix.as_str()))
+        .filter_map(keys::parse_blob)
+        .filter(|b| keep.may_delete_blob(b))
+        .collect();
+    let mut delete: Vec<Key> = slots.into_iter().map(|s| keys::log(ns, s)).collect();
+    delete.extend(blobs.iter().map(|(s, h)| keys::blob(ns, *s, h)));
+    keep.plan(delete, floor)
+}
+
+/// Digit prefixes of 20-digit slot keys that cover exactly 1..=floor, for Lists below the floor.
+///
+/// Each is `base` followed by the leading digits of a block of `10^k` slots that lies wholly
+/// in `1..=floor`; the blocks are disjoint and there are at most about `9 * 2 * 20` of them.
+/// Empty when `floor` is 0.
+pub fn prefixes_at_or_below(base: &Key, floor: SegNo) -> Vec<Key> {
+    const DIGITS: u32 = 20;
+    let mut out = Vec::new();
+    let mut x: u64 = 1;
+    while x <= floor.0 {
+        // The largest block 10^k aligned at x that ends at or below the floor.
+        let mut k = 0;
+        while k + 1 < DIGITS {
+            let Some(size) = 10u64.checked_pow(k + 1) else {
+                break;
+            };
+            let fits =
+                x.is_multiple_of(size) && x.checked_add(size - 1).is_some_and(|end| end <= floor.0);
+            if !fits {
+                break;
+            }
+            k += 1;
+        }
+        let digits = format!("{x:020}");
+        let prefix = format!("{}{}", base.as_str(), &digits[..(DIGITS - k) as usize]);
+        out.push(Key::new(prefix).expect("a key under a valid base"));
+        match x.checked_add(10u64.pow(k)) {
+            Some(next) => x = next,
+            None => break,
+        }
+    }
+    out
+}

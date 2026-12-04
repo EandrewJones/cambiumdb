@@ -17,6 +17,9 @@ pub fn epoch_prefix(ns: &Namespace) -> Key {
 pub fn log_prefix(ns: &Namespace) -> Key {
     key(format!("ns/{}/log/", ns.as_str()))
 }
+pub fn blob_prefix(ns: &Namespace) -> Key {
+    key(format!("ns/{}/blob/", ns.as_str()))
+}
 pub fn ckpt_prefix(ns: &Namespace) -> Key {
     key(format!("ns/{}/ckpt/", ns.as_str()))
 }

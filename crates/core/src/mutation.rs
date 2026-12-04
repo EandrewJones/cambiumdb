@@ -34,6 +34,15 @@ pub enum Mutation {
     /// The compactor puts the summary before reading the checkpoint back, so a checkpoint that
     /// did not read back intact can be eligible.
     SummaryBeforeReadBack,
+    /// GC planning forgets the kept fences: epoch-start segments at or below the floor are
+    /// planned for deletion.
+    GcDeletesFences,
+    /// GC planning forgets the floor's pins: segments with live inline entries and live blobs
+    /// at or below the floor are planned for deletion.
+    GcIgnoresPins,
+    /// GC eligibility counts every listed checkpoint, summarised or not, so a checkpoint
+    /// whose pins are unknown can become the floor.
+    GcUsesUnsummarisedFloor,
 }
 
 thread_local! {
