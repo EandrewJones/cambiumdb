@@ -8,13 +8,18 @@
 //! owner's puts stay on the wire and may still land later (`Land`); its reads are dropped.
 use crate::properties::properties;
 use bytes::Bytes;
+use cambiumdb_core::encoding::{
+    decode_checkpoint, decode_segment_at, encode_checkpoint, encode_summary, segment_hash,
+};
+use cambiumdb_core::index::{replay, Index};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Input, Output, Owner, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{
     ClientTag, InstanceId, Instant, Namespace, Op, OpId, Outcome, OwnerConfig, Path, ReqId,
-    Requirement, Update,
+    Requirement, SegNo, Update,
 };
+use sha2::{Digest, Sha256};
 use stateright::{Model, Property};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,6 +38,8 @@ pub struct Bounds {
     pub crashes: u8,
     /// Faulty storage answers (ambiguous or transient), over the whole run.
     pub faults: u8,
+    /// Checkpoints the compactor writes over the whole run (`WriteCheckpoint` actions).
+    pub checkpoints: u8,
 }
 
 impl Bounds {
@@ -44,6 +51,7 @@ impl Bounds {
             ops: 2,
             crashes: 1,
             faults: 1,
+            checkpoints: 1,
         }
     }
 
@@ -101,6 +109,15 @@ pub enum Action {
     Start { owner: u8 },
     /// A put from a crashed or closed owner lands now (it may also never land).
     Land { put: usize },
+    /// The compactor, atomically: replays `log/1..=n` from storage and puts `ckpt/<n>` when
+    /// absent (the real one also lists, reads back and verifies; the model's storage is honest
+    /// to it).
+    WriteCheckpoint(u64),
+    /// The compactor, atomically and later than the checkpoint: reads `ckpt/<n>` and puts its
+    /// summary.
+    WriteSummary(u64),
+    /// The compactor's thinning: deletes every checkpoint but the newest, and their summaries.
+    Thin,
 }
 
 /// One ack, as the client saw it.
@@ -158,6 +175,12 @@ pub struct State {
     pub faults: u8,
     /// Some orphaned put has landed (evidence for a reachability check).
     pub orphan_landed: bool,
+    /// `WriteCheckpoint` actions taken.
+    pub checkpoints: u8,
+    /// The newest checkpoint ever written (0: none); thinning must never delete it.
+    pub newest_ckpt: u64,
+    /// Thinning deleted a checkpoint (evidence for a reachability check).
+    pub thinned: bool,
 }
 
 /// The namespace every owner serves.
@@ -219,6 +242,43 @@ impl State {
             .owner
             .as_ref()
             .filter(|o| o.phase_name() != "closed")
+    }
+
+    /// The checkpoint numbers in storage, ascending.
+    pub(crate) fn checkpoint_numbers(&self) -> Vec<u64> {
+        let prefix = keys::ckpt_prefix(&namespace());
+        self.storage
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
+            .filter_map(|(k, _)| keys::parse_number(k))
+            .collect()
+    }
+
+    /// The checkpoint the compactor writes at `n`: the replay of `log/1..=n`, encoded. `None`
+    /// if a slot is missing or the log does not replay (the compactor would wait or give up).
+    pub(crate) fn checkpoint_at(&self, n: u64) -> Option<Bytes> {
+        let ns = namespace();
+        let mut segments = Vec::new();
+        for slot in 1..=n {
+            let bytes = self.storage.get(&keys::log(&ns, SegNo(slot)))?;
+            let seg = decode_segment_at(&ns, slot, bytes).ok()?;
+            segments.push((seg, segment_hash(bytes)));
+        }
+        let index = replay(None, segments).ok()?;
+        Some(encode_checkpoint(&index.to_checkpoint(&ns)))
+    }
+
+    /// The summary key and bytes for the stored `ckpt/<n>`, as the compactor writes it.
+    fn summary_of(&self, n: u64) -> Option<(Key, Bytes)> {
+        let ns = namespace();
+        let bytes = self.storage.get(&keys::ckpt(&ns, SegNo(n)))?;
+        let ck = decode_checkpoint(bytes).ok()?;
+        let sha: [u8; 32] = Sha256::digest(bytes).into();
+        let summary = Index::from_checkpoint(&ck).summary(sha, SegNo(0), Vec::new());
+        Some((
+            keys::sum(&ns, summary.segment, summary.last_seq),
+            encode_summary(&summary),
+        ))
     }
 
     /// Applies a create-only put.
@@ -289,7 +349,7 @@ impl State {
                     s.armed = None;
                 }
                 Output::WakeAt(t) => s.armed = Some(t),
-                // The model runs no compactor, so nothing writes checkpoints.
+                // Checkpoints come from the model's compactor actions, not from notices.
                 Output::Notice(_) | Output::Committed { .. } => {}
             }
         }
@@ -411,6 +471,9 @@ impl Model for OwnerModel {
             crashes: 0,
             faults: 0,
             orphan_landed: false,
+            checkpoints: 0,
+            newest_ckpt: 0,
+            thinned: false,
         };
         for slot in 0..state.slots.len() {
             Self::start(&mut state, slot, 0);
@@ -475,6 +538,26 @@ impl Model for OwnerModel {
             }
         }
         actions.extend((0..state.orphans.len()).map(|put| Action::Land { put }));
+        if state.checkpoints < b.checkpoints {
+            for n in 1..=b.slots {
+                let key = keys::ckpt(&namespace(), SegNo(n));
+                if !state.storage.contains_key(&key) && state.checkpoint_at(n).is_some() {
+                    actions.push(Action::WriteCheckpoint(n));
+                }
+            }
+        }
+        let have = state.checkpoint_numbers();
+        for &n in &have {
+            if state
+                .summary_of(n)
+                .is_some_and(|(key, _)| !state.storage.contains_key(&key))
+            {
+                actions.push(Action::WriteSummary(n));
+            }
+        }
+        if have.len() > 1 {
+            actions.push(Action::Thin);
+        }
     }
 
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
@@ -512,6 +595,33 @@ impl Model for OwnerModel {
                 let (key, bytes) = state.orphans.remove(put);
                 state.put(&key, &bytes);
                 state.orphan_landed = true;
+            }
+            Action::WriteCheckpoint(n) => {
+                let bytes = state.checkpoint_at(n)?;
+                let key = keys::ckpt(&namespace(), SegNo(n));
+                if state.put(&key, &bytes) != PutOutcome::Created {
+                    return None;
+                }
+                state.checkpoints += 1;
+                state.newest_ckpt = state.newest_ckpt.max(n);
+            }
+            Action::WriteSummary(n) => {
+                let (key, bytes) = state.summary_of(n)?;
+                if state.put(&key, &bytes) != PutOutcome::Created {
+                    return None;
+                }
+            }
+            Action::Thin => {
+                let have = state.checkpoint_numbers();
+                let (_, older) = have.split_last()?;
+                let ns = namespace();
+                for &n in older {
+                    state.storage.remove(&keys::ckpt(&ns, SegNo(n)));
+                    state
+                        .storage
+                        .retain(|k, _| keys::parse_sum(k).is_none_or(|(s, _)| s.0 != n));
+                }
+                state.thinned = true;
             }
         }
         state.normalise_orphans();

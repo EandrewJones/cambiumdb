@@ -3,9 +3,11 @@
 //! check, the model's bounds, so any model over [`State`] can use them; the log is decoded with
 //! `encoding::decode_segment`.
 use crate::model::{namespace, Ack, HasBounds, State};
-use cambiumdb_core::encoding::decode_segment;
+use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, decode_summary};
 use cambiumdb_core::keys;
+use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::{Epoch, LogStatus, OpId, Outcome, SegNo, Segment};
+use sha2::{Digest, Sha256};
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +15,9 @@ pub const COMMITTED_ACKS_IN_LOG: &str = "committed acks are in the log once, at 
 pub const ONE_OP_PER_SEQ: &str = "no two owners ack different ops at one seq";
 pub const EPOCHS_MONOTONIC: &str = "epochs never decrease along the log";
 pub const FENCED_NEVER_COMMITS: &str = "fenced owners never ack Committed afterwards";
+pub const CHECKPOINTS_MATCH_LOG: &str =
+    "checkpoints equal the replay of the log, summaries match their checkpoint";
+pub const NEWEST_CHECKPOINT_KEPT: &str = "thinning never deletes the newest checkpoint";
 pub const EXACTLY_ONCE: &str = "one op_id commits at most once and its acks agree";
 
 /// The safety properties (`always`) and the reachability checks (`sometimes`), for any model
@@ -26,6 +31,8 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
         Property::always(EPOCHS_MONOTONIC, |_, s| epochs_monotonic(s)),
         Property::always(FENCED_NEVER_COMMITS, |_, s| fenced_never_commits(s)),
         Property::always(EXACTLY_ONCE, |_, s| exactly_once(s)),
+        Property::always(CHECKPOINTS_MATCH_LOG, |_, s| checkpoints_match_log(s)),
+        Property::always(NEWEST_CHECKPOINT_KEPT, |_, s| newest_checkpoint_kept(s)),
         Property::sometimes("reach: a Committed ack", |_, s: &State| {
             acks(s).any(|a| matches!(a.outcome, Outcome::Committed { .. }))
         }),
@@ -47,7 +54,19 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
             },
         ),
         Property::sometimes("reach: a checkpoint is written", |_, s: &State| {
-            s.storage.keys().any(|k| k.as_str().contains("/ckpt/"))
+            s.newest_ckpt > 0
+        }),
+        Property::sometimes(
+            "reach: a checkpoint present without its summary",
+            |_, s: &State| {
+                checkpoint_keys(s).any(|(n, _)| !s.storage.keys().any(|k| summary_for(k, n)))
+            },
+        ),
+        Property::sometimes("reach: a checkpoint with its summary", |_, s: &State| {
+            checkpoint_keys(s).any(|(n, _)| s.storage.keys().any(|k| summary_for(k, n)))
+        }),
+        Property::sometimes("reach: a checkpoint is thinned", |m: &M, s: &State| {
+            m.bounds().checkpoints < 2 || s.thinned
         }),
         Property::sometimes("reach: the top log slot is written", |m: &M, s: &State| {
             s.storage
@@ -139,4 +158,52 @@ fn exactly_once(state: &State) -> bool {
         _ => true,
     });
     logged_once && agree
+}
+
+fn checkpoint_keys(state: &State) -> impl Iterator<Item = (u64, &bytes::Bytes)> {
+    let prefix = keys::ckpt_prefix(&namespace());
+    state
+        .storage
+        .range(prefix.clone()..)
+        .take_while(move |(k, _)| k.as_str().starts_with(prefix.as_str()))
+        .filter_map(|(k, b)| Some((keys::parse_number(k)?, b)))
+}
+
+fn summary_for(key: &Key, n: u64) -> bool {
+    keys::parse_sum(key).is_some_and(|(s, _)| s.0 == n)
+}
+
+/// Each checkpoint equals the replay of `log/1..=n` (the model never truncates the log), and
+/// each summary names an existing checkpoint, its sha256 and its last seq. Thinning deletes a
+/// checkpoint's summaries with it in one step, so no summary outlives its checkpoint.
+fn checkpoints_match_log(state: &State) -> bool {
+    let ns = namespace();
+    let ckpts_ok = checkpoint_keys(state).all(|(n, bytes)| {
+        state.checkpoint_at(n).as_ref() == Some(bytes)
+            && decode_checkpoint(bytes).is_ok_and(|c| c.segment.0 == n)
+    });
+    let prefix = keys::sum_prefix(&ns);
+    let sums_ok = state
+        .storage
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
+        .all(|(k, b)| {
+            let Some((seg, seq)) = keys::parse_sum(k) else {
+                return false;
+            };
+            let Some(ck) = state.storage.get(&keys::ckpt(&ns, seg)) else {
+                return false;
+            };
+            let sha: [u8; 32] = Sha256::digest(ck).into();
+            decode_summary(b)
+                .is_ok_and(|s| s.segment == seg && s.last_seq == seq && s.checkpoint_sha256 == sha)
+        });
+    ckpts_ok && sums_ok
+}
+
+fn newest_checkpoint_kept(state: &State) -> bool {
+    state.newest_ckpt == 0
+        || state
+            .storage
+            .contains_key(&keys::ckpt(&namespace(), SegNo(state.newest_ckpt)))
 }

@@ -3,7 +3,7 @@
 use cambiumdb_check::model::{Action, Bounds, HasBounds, OwnerModel, State};
 use cambiumdb_check::properties::{properties, COMMITTED_ACKS_IN_LOG};
 use cambiumdb_core::mutation::{self, Mutation};
-use stateright::{Checker, HasDiscoveries, Model, Property};
+use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 use std::time::Instant;
 
 /// Depth-first: the search keeps only state fingerprints and the current paths, where
@@ -95,4 +95,32 @@ fn catches_planted_bug() {
         "AckBeforeDurable caught in {} steps: {actions:?}",
         actions.len()
     );
+}
+
+/// Thinning needs two checkpoints, which the CI bounds (one) never reach, so a smaller search
+/// with two shows the compactor's thin, and the properties about it, are not vacuous.
+#[test]
+fn thinning_at_two_checkpoints() {
+    let bounds = Bounds {
+        owners: 1,
+        slots: 3,
+        ops: 2,
+        crashes: 0,
+        faults: 0,
+        checkpoints: 2,
+    };
+    let checker = OwnerModel { bounds }
+        .checker()
+        .threads(4)
+        .spawn_dfs()
+        .join();
+    eprintln!("{bounds:?}: {} unique states", checker.unique_state_count());
+    assert!(checker.is_done());
+    // Too small for the other reachability checks, so check this one and the safety ones.
+    checker.assert_any_discovery("reach: a checkpoint is thinned");
+    for p in (OwnerModel { bounds }).properties() {
+        if p.expectation == Expectation::Always {
+            checker.assert_no_discovery(p.name);
+        }
+    }
 }

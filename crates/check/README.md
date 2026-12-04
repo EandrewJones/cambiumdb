@@ -66,6 +66,12 @@ Adaptive group commit (`max_put_rate`, `target_ops_per_segment`) left the counts
 
 Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
 
+### Compactor actions (Task 19)
+
+Owners no longer checkpoint, so the model has the compactor as three atomic actions: `WriteCheckpoint(n)` (replays `log/1..=n` from storage and puts `ckpt/<n>` when absent), `WriteSummary(n)` (a later, separate put of `sum/<n>-<last_seq>`) and `Thin` (deletes every checkpoint but the newest and their summaries). `Bounds::checkpoints` caps `WriteCheckpoint`s over the run (1 in `ci()`, so `Thin` is reached only by `thinning_at_two_checkpoints`, a small search with 2). Two more safety properties: checkpoints equal the replay of the log and summaries match their checkpoint, and thinning never deletes the newest checkpoint. Restarted owners now load the checkpoint, which multiplies the space.
+
+Measured (4 threads, depth-first, `sweep` profile, 2 owners, 3 slots, 2 ops), unique states and time with `checkpoints` 0 against 1: crashes 0, faults 1: 232,638 (2.0 s) against 980,586 (13.7 s); crashes 1, faults 0: 1,118,924 (10.1 s) against 6,658,436 (90.7 s). The full `ci()` run (1 crash, 1 fault, 1 checkpoint) did not finish in 24.6 min (1.24 GB resident), against 44.0M states and 6.5 min before. The CI bounds need reducing or the search cutting down before this lands; see the Task 19 report.
+
 ### Bounds tuning
 
 The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 faults, to be raised toward 3 owners and 4 slots. Measured (4 threads, depth-first, release, unless noted). All rows but the last two `2, 3, 2, 1, 1` rows are from the first version (probe window 2, submissions to live owners only, crashes of closed owners allowed):
