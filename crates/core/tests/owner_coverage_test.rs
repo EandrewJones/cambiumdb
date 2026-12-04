@@ -176,9 +176,12 @@ fn bad_checkpoint_counts_t26() {
     s.insert_epochs(&ns(), &[1]);
     s.insert_log(&ns(), &log);
     let ck1 = replay_all(&log[..1]).to_checkpoint(&ns());
-    s.insert(keys::ckpt(&ns(), SegNo(1)), encode_checkpoint(&ck1));
     s.insert(
-        keys::ckpt(&ns(), SegNo(3)),
+        keys::ckpt(&ns(), SegNo(1), ck1.last_seq),
+        encode_checkpoint(&ck1),
+    );
+    s.insert(
+        keys::ckpt(&ns(), SegNo(3), Seq(3)),
         Bytes::from_static(b"CDBC garbage"),
     );
     let owner = s.start(OwnerConfig::default(), &ns(), US);
@@ -474,7 +477,10 @@ fn compactor_transitions_recorded() {
     // A bad checkpoint: try an older one (here none is left).
     let mut objects = BTreeMap::new();
     store(&mut objects, &log[..6]);
-    objects.insert(keys::ckpt(&ns(), SegNo(4)), Bytes::from_static(b"junk"));
+    objects.insert(
+        keys::ckpt(&ns(), SegNo(4), Seq(4)),
+        Bytes::from_static(b"junk"),
+    );
     let d = Drive::start(objects, CompactorConfig::default(), None);
     assert_eq!((d.count(C4), d.count(C5)), (1, 1));
     total.merge(d.c.coverage());
@@ -505,7 +511,10 @@ fn compactor_transitions_recorded() {
     let log12 = log_of(12);
     let mut objects = BTreeMap::new();
     store(&mut objects, &log12[..8]);
-    objects.insert(keys::ckpt(&ns(), SegNo(4)), checkpoint_bytes(&log12, 4));
+    objects.insert(
+        keys::ckpt(&ns(), SegNo(4), Seq(4)),
+        checkpoint_bytes(&log12, 4),
+    );
     let (later_log, later_ckpt) = (log12[8..10].to_vec(), checkpoint_bytes(&log12, 10));
     let mut lists = 0;
     let hook: Hook = Box::new(move |objs, r| {
@@ -513,7 +522,7 @@ fn compactor_transitions_recorded() {
             lists += 1;
             if lists == 2 {
                 store(objs, &later_log);
-                objs.insert(keys::ckpt(&ns(), SegNo(10)), later_ckpt.clone());
+                objs.insert(keys::ckpt(&ns(), SegNo(10), Seq(10)), later_ckpt.clone());
             }
         }
         None

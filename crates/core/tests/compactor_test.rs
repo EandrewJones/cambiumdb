@@ -187,12 +187,13 @@ impl Harness {
         }
     }
 
-    /// Stores `ckpt/<s>` as the replay of `log[..s]`; returns its encoded length.
+    /// Stores `ckpt/<s>-<last_seq>` as the replay of `log[..s]`; returns its encoded length.
     fn store_checkpoint(&mut self, log: &[Built], s: usize) -> u64 {
         let bytes = encode_checkpoint(&replay(&log[..s]).to_checkpoint(&ns()));
         let len = bytes.len() as u64;
+        let last_seq = log[s - 1].segment.header.last_seq;
         self.objects
-            .insert(keys::ckpt(&ns(), SegNo(s as u64)), bytes);
+            .insert(keys::ckpt(&ns(), SegNo(s as u64), last_seq), bytes);
         len
     }
 
@@ -287,12 +288,8 @@ fn first_grant_loads_newest_good_checkpoint_and_tail() {
     h.settle(&mut c);
 
     assert_eq!(h.want_grants, 1);
-    assert_eq!(h.gets_of(&keys::ckpt(&ns(), SegNo(4))), 1);
-    assert_eq!(
-        h.gets_of(&keys::ckpt(&ns(), SegNo(2))),
-        0,
-        "older one unread"
-    );
+    assert_eq!(h.gets_of(&ckpt_key(4)), 1);
+    assert_eq!(h.gets_of(&ckpt_key(2)), 0, "older one unread");
     assert_tail_read(&h.log_get_slots(), 5, 7);
     let index = c.index().expect("resident after the build");
     assert_eq!(
@@ -321,15 +318,13 @@ fn falls_back_on_bad_checkpoint() {
     let log = log_of(6);
     h.store_log(&log);
     let c2 = h.store_checkpoint(&log, 2);
-    h.objects.insert(
-        keys::ckpt(&ns(), SegNo(4)),
-        Bytes::from_static(b"not a checkpoint"),
-    );
+    h.objects
+        .insert(ckpt_key(4), Bytes::from_static(b"not a checkpoint"));
 
     let c = h.start(config());
 
-    assert_eq!(h.gets_of(&keys::ckpt(&ns(), SegNo(4))), 1);
-    assert_eq!(h.gets_of(&keys::ckpt(&ns(), SegNo(2))), 1);
+    assert_eq!(h.gets_of(&ckpt_key(4)), 1);
+    assert_eq!(h.gets_of(&ckpt_key(2)), 1);
     assert_tail_read(&h.log_get_slots(), 3, 7);
     let index = c.index().expect("resident");
     assert_eq!(
@@ -346,10 +341,7 @@ fn falls_back_on_bad_checkpoint() {
         }] => {
             assert_eq!(*segment, SegNo(4));
             assert_eq!(*kind, SkipKind::Damaged);
-            assert!(
-                reason.starts_with(keys::ckpt(&ns(), SegNo(4)).as_str()),
-                "{reason}"
-            );
+            assert!(reason.starts_with(ckpt_key(4).as_str()), "{reason}");
         }
         other => panic!("expected one skip, got {other:?}"),
     }
@@ -357,8 +349,7 @@ fn falls_back_on_bad_checkpoint() {
     // With no good checkpoint at all, the build replays from log/1.
     let mut h = Harness::new();
     h.store_log(&log);
-    h.objects
-        .insert(keys::ckpt(&ns(), SegNo(4)), Bytes::from_static(b"junk"));
+    h.objects.insert(ckpt_key(4), Bytes::from_static(b"junk"));
     let c = h.start(config());
     assert_tail_read(&h.log_get_slots(), 1, 7);
     assert_eq!(
@@ -673,7 +664,7 @@ impl Harness {
                 StorageRequest::Delete { key } if key.as_str().contains("/sum/") => None,
                 StorageRequest::Delete { key } => {
                     assert!(key.as_str().contains("/ckpt/"), "deleted {key:?}");
-                    keys::parse_number(key)
+                    keys::parse_ckpt(key).map(|(s, _)| s.0)
                 }
                 _ => None,
             })
@@ -706,8 +697,10 @@ fn sha(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
+/// The key of the checkpoint at segment `s` of `log_of`'s logs, one op per segment, so
+/// `last_seq` is `s`.
 fn ckpt_key(s: u64) -> Key {
-    keys::ckpt(&ns(), SegNo(s))
+    keys::ckpt(&ns(), SegNo(s), Seq(s))
 }
 
 fn sum_key(log: &[Built], s: u64) -> Key {
@@ -1004,8 +997,8 @@ fn already_exists_same_or_decodable_is_present() {
 fn ckpts_left(h: &Harness) -> Vec<u64> {
     h.objects
         .keys()
-        .filter(|k| k.as_str().contains("/ckpt/"))
-        .filter_map(keys::parse_number)
+        .filter_map(keys::parse_ckpt)
+        .map(|(s, _)| s.0)
         .collect()
 }
 

@@ -502,6 +502,20 @@ async fn highest(storage: &dyn Storage, prefix: cambiumdb_core::storage::Key) ->
     }
 }
 
+/// The newest checkpoint under `prefix` as its segment and key, or `None` when there is none.
+async fn newest_checkpoint(
+    storage: &dyn Storage,
+    prefix: cambiumdb_core::storage::Key,
+) -> Res<Option<(u64, cambiumdb_core::storage::Key)>> {
+    match storage.execute(StorageRequest::List { prefix }).await {
+        StorageResponse::List(Ok(k)) => Ok(k
+            .into_iter()
+            .filter_map(|key| keys::parse_ckpt(&key).map(|(s, _)| (s.0, key)))
+            .max_by_key(|(s, _)| *s)),
+        other => Err(format!("list failed: {other:?}")),
+    }
+}
+
 async fn commit(ns: &crate::api::NamespaceHandle, op: OpBuilder) -> Res<()> {
     match ns.submit(op).await.map_err(|e| e.to_string())? {
         Outcome::Committed { .. } => Ok(()),
@@ -598,7 +612,12 @@ async fn cold_start(
         .await?
         .ok_or("no log segments after the marker commit")?;
     let deadline = Instant::now() + Duration::from_secs(a.confirm_secs);
-    while highest(&*storage, keys::ckpt_prefix(&ns_key)).await? != Some(marker) {
+    let ckpt_key = loop {
+        if let Some((seg, key)) = newest_checkpoint(&*storage, keys::ckpt_prefix(&ns_key)).await? {
+            if seg == marker {
+                break key;
+            }
+        }
         if Instant::now() >= deadline {
             return Err(format!(
                 "checkpoint covering the seed was not confirmed in {} s",
@@ -606,13 +625,13 @@ async fn cold_start(
             ));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
     drop(ns);
     drop(engine);
     let ckpt_secs = t.elapsed().as_secs_f64();
     let ckpt_size = match storage
         .execute(StorageRequest::Get {
-            key: keys::ckpt(&ns_key, SegNo(marker)),
+            key: ckpt_key,
             range: None,
         })
         .await

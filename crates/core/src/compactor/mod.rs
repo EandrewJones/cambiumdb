@@ -597,14 +597,10 @@ impl Compactor {
     }
 
     fn on_checkpoints_listed(&mut self, listed: &[crate::storage::Key]) {
-        let mut found: Vec<SegNo> = listed
-            .iter()
-            .filter_map(keys::parse_number)
-            .map(SegNo)
-            .collect();
+        let mut found: Vec<(SegNo, Seq)> = listed.iter().filter_map(keys::parse_ckpt).collect();
         found.sort_unstable();
         found.dedup();
-        if let Some(newest) = found.last() {
+        if let Some((newest, _)) = found.last() {
             self.newest_checkpoint = self.newest_checkpoint.max(newest.0);
         }
         let Phase::Load(l) = &mut self.phase else {
@@ -625,12 +621,14 @@ impl Compactor {
                 self.tail.reset(0, 0);
                 self.start_follow(Index::empty(), 1);
             }
-            Some(s) => self.get(Purpose::GetCheckpoint(s), keys::ckpt(&self.ns, s)),
+            Some((s, seq)) => {
+                self.get(Purpose::GetCheckpoint(s, seq), keys::ckpt(&self.ns, s, seq))
+            }
         }
     }
 
-    fn on_checkpoint(&mut self, s: SegNo, got: Option<Bytes>) {
-        match classify_checkpoint(&self.ns, s, got.as_deref()) {
+    fn on_checkpoint(&mut self, s: SegNo, seq: Seq, got: Option<Bytes>) {
+        match classify_checkpoint(&self.ns, s, seq, got.as_deref()) {
             Ok(ck) => {
                 self.coverage.record_compactor(C5);
                 let len = got.map_or(0, |b| b.len() as u64);
@@ -734,9 +732,9 @@ impl Compactor {
                     self.on_checkpoints_listed(&keys);
                 }
             }
-            (Purpose::GetCheckpoint(s), StorageResponse::Get(r)) => {
+            (Purpose::GetCheckpoint(s, seq), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
-                    self.on_checkpoint(s, got);
+                    self.on_checkpoint(s, seq, got);
                 }
             }
             (Purpose::Tail(s), StorageResponse::Get(r)) => {

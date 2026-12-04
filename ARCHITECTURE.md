@@ -50,7 +50,7 @@ Backends are deliberately dumb. They make one attempt per request and never reso
 | `ns/<n>/epoch/<epoch>` | once per owner start | the owner instance that claimed this epoch |
 | `ns/<n>/log/<segment no>` | once per commit | header and the batch's committed and rejected ops |
 | `ns/<n>/blob/<sha256>` | before the segment that references it | content too large to inline (over 16 KiB by default) |
-| `ns/<n>/ckpt/<segment no>` | periodically, by the compactor | the full index and op-id set as of that segment |
+| `ns/<n>/ckpt/<segment no>-<last_seq>` | periodically, by the compactor | the full index and op-id set as of that segment |
 | `ns/<n>/sum/<segment no>-<last seq>` | after its checkpoint is verified, by the compactor | a small summary of the checkpoint: its SHA-256 and the segments and blobs it pins |
 
 Each segment header carries the writer's epoch, a writer token, its `Seq` range, the SHA-256 of the previous segment (a hash chain) and a CRC32C of the body. Inline content also carries its own CRC32C, checked on every read (format v2). The log is dense, segment 1, 2, 3 and so on, so the tail can be found without ordered listing.

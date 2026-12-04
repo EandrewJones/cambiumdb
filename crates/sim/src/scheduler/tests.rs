@@ -271,7 +271,7 @@ fn classify_names_the_key() {
         (KeyClass::Epoch, Some(2))
     );
     assert_eq!(
-        classify(&k("ns/sim/ckpt/00000000000000000016")),
+        classify(&k("ns/sim/ckpt/00000000000000000016-00000000000000000016")),
         (KeyClass::Ckpt, Some(16))
     );
     assert_eq!(classify(&k("ns/sim/log/")), (KeyClass::Log, None));
@@ -284,7 +284,7 @@ struct CkptTwice {
     out: VecDeque<Output>,
 }
 
-const CKPT_KEY: &str = "ns/sim/ckpt/00000000000000000001";
+const CKPT_KEY: &str = "ns/sim/ckpt/00000000000000000001-00000000000000000001";
 
 impl StateMachine for CkptTwice {
     type Input = Input;
@@ -391,7 +391,7 @@ fn forced_corrupt_checkpoint_on_existing_key_is_inapplicable() {
 /// (A pure mapping check; the model's delete behaviour is tested in the harness tests.)
 #[test]
 fn delete_maps_to_the_delete_op() {
-    let key = Key::new("ns/ckpt/00000000000000000001".to_owned()).unwrap();
+    let key = Key::new("ns/ckpt/00000000000000000001-00000000000000000001".to_owned()).unwrap();
     let request = StorageRequest::Delete { key: key.clone() };
     assert_eq!(request_op(&request), ReqOp::Delete);
     assert_eq!(request_key(&request), &key);
@@ -430,7 +430,7 @@ fn delete_replies_match_the_fault_outcome() {
 #[test]
 fn ambiguous_faults_can_be_forced_on_deletes_but_corruption_cannot() {
     let del = StorageRequest::Delete {
-        key: Key::new("n/ckpt/00000000000000000001".to_string()).unwrap(),
+        key: Key::new("n/ckpt/00000000000000000001-00000000000000000001".to_string()).unwrap(),
     };
     let forced = |f: ForcedFault| forced_outcome(&f, &del, KeyClass::Ckpt, 5);
     assert_eq!(

@@ -27,8 +27,16 @@ pub fn epoch(ns: &Namespace, e: Epoch) -> Key {
 pub fn log(ns: &Namespace, s: SegNo) -> Key {
     numbered(ns, "log", s.0)
 }
-pub fn ckpt(ns: &Namespace, s: SegNo) -> Key {
-    numbered(ns, "ckpt", s.0)
+
+/// `ns/<n>/ckpt/<20-digit segment>-<20-digit last_seq>`: the checkpoint of the log through
+/// segment `s`, whose last operation has sequence number `last_seq`.
+pub fn ckpt(ns: &Namespace, s: SegNo, last_seq: Seq) -> Key {
+    key(format!(
+        "ns/{}/ckpt/{:020}-{:020}",
+        ns.as_str(),
+        s.0,
+        last_seq.0
+    ))
 }
 
 /// `ns/<n>/sum/<20-digit segment>-<20-digit last_seq>`.
@@ -46,10 +54,19 @@ pub fn sum_prefix(ns: &Namespace) -> Key {
 
 /// The `(segment, last_seq)` of a `sum/` key; `None` for anything else.
 pub fn parse_sum(key: &Key) -> Option<(SegNo, Seq)> {
+    parse_pair(key, "/sum/")
+}
+
+/// The `(segment, last_seq)` of a `ckpt/` key; `None` for anything else.
+pub fn parse_ckpt(key: &Key) -> Option<(SegNo, Seq)> {
+    parse_pair(key, "/ckpt/")
+}
+
+fn parse_pair(key: &Key, kind: &str) -> Option<(SegNo, Seq)> {
     let last = key.as_str().rsplit('/').next()?;
     let (a, b) = last.split_once('-')?;
     let digits = |s: &str| s.len() == 20 && s.bytes().all(|c| c.is_ascii_digit());
-    if !digits(a) || !digits(b) || !key.as_str().contains("/sum/") {
+    if !digits(a) || !digits(b) || !key.as_str().contains(kind) {
         return None;
     }
     Some((SegNo(a.parse().ok()?), Seq(b.parse().ok()?)))
@@ -91,7 +108,7 @@ pub fn parse_blob(key: &Key) -> Option<(SegNo, [u8; 32])> {
     Some((SegNo(slot.parse().ok()?), hash))
 }
 
-/// The trailing 20-digit number of an epoch, log or ckpt key; `None` for anything else.
+/// The trailing 20-digit number of an epoch or log key; `None` for anything else.
 pub fn parse_number(key: &Key) -> Option<u64> {
     let last = key.as_str().rsplit('/').next()?;
     if last.len() != 20 || !last.bytes().all(|b| b.is_ascii_digit()) {

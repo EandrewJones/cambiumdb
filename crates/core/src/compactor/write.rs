@@ -148,7 +148,7 @@ impl Compactor {
                     self.on_summaries_listed(&listed);
                 }
             }
-            (Purpose::DeleteCheckpoint(s), StorageResponse::Delete(r)) => {
+            (Purpose::DeleteCheckpoint(s, _), StorageResponse::Delete(r)) => {
                 if self.take_read(purpose, request, r).is_some() {
                     self.on_checkpoint_deleted(s);
                 }
@@ -169,8 +169,10 @@ impl Compactor {
         let Some(segment) = self.write().map(|w| w.segment) else {
             return;
         };
-        let found = numbers(listed, keys::parse_number);
-        let newest = found.last().copied();
+        let mut found: Vec<(SegNo, Seq)> = listed.iter().filter_map(keys::parse_ckpt).collect();
+        found.sort_unstable();
+        found.dedup();
+        let newest = found.last().map(|(s, _)| *s);
         if let Some(w) = self.write_mut() {
             w.listed = Some(found);
         }
@@ -190,17 +192,18 @@ impl Compactor {
             return;
         };
         let request = StorageRequest::PutIfAbsent {
-            key: keys::ckpt(&self.ns, w.segment),
+            key: keys::ckpt(&self.ns, w.segment, w.index.last_seq()),
             bytes: w.bytes.clone(),
         };
         self.send(Purpose::PutCheckpoint, request);
     }
 
     fn get_checkpoint(&mut self, purpose: Purpose) {
-        let Some(segment) = self.write().map(|w| w.segment) else {
+        let Some((segment, last_seq)) = self.write().map(|w| (w.segment, w.index.last_seq()))
+        else {
             return;
         };
-        self.get(purpose, keys::ckpt(&self.ns, segment));
+        self.get(purpose, keys::ckpt(&self.ns, segment, last_seq));
     }
 
     /// `AlreadyExists`: present if the stored bytes are ours or an equivalent checkpoint.
@@ -210,8 +213,10 @@ impl Compactor {
         };
         let equivalent = match &got {
             Some(b) if *b == w.bytes => true,
-            stored => classify_checkpoint(&self.ns, w.segment, stored.as_deref())
-                .is_ok_and(|ck| ck.last_seq == w.index.last_seq()),
+            stored => {
+                classify_checkpoint(&self.ns, w.segment, w.index.last_seq(), stored.as_deref())
+                    .is_ok()
+            }
         };
         match got {
             Some(b) if equivalent => self.present(Some(b)),
@@ -304,19 +309,19 @@ impl Compactor {
             return;
         };
         let mut listed = w.listed.clone().unwrap_or_default();
-        listed.push(w.segment);
+        listed.push((w.segment, w.index.last_seq()));
         listed.sort_unstable();
         listed.dedup();
         if w.listed.is_some() {
             // What the listing lacks below ours was deleted: forget it.
             let segment = w.segment;
             self.summarised
-                .retain(|s, _| *s >= segment || listed.binary_search(s).is_ok());
+                .retain(|s, _| *s >= segment || listed.iter().any(|(l, _)| l == s));
         }
         let eligible: Vec<SegNo> = listed
             .iter()
+            .map(|(s, _)| *s)
             .filter(|s| self.summarised.contains_key(s))
-            .copied()
             .collect();
         // The oldest of the newest `keep` eligible ones; with fewer, nothing is deleted. It is
         // at most ours, the newest listed, so the newest is never below it.
@@ -324,19 +329,22 @@ impl Compactor {
         let mut cut = eligible.len().checked_sub(keep).map(|i| eligible[i]);
         #[cfg(feature = "mutation-testing")]
         if crate::mutation::on(crate::mutation::Mutation::ThinningDeletesNewest) {
-            cut = listed.last().map(|s| SegNo(s.0 + 1));
+            cut = listed.last().map(|(s, _)| SegNo(s.0 + 1));
         }
         let Some(cut) = cut else {
             return self.finish_write();
         };
         w.cut = cut;
-        w.doomed = listed.into_iter().filter(|s| *s < cut).collect();
-        for s in &w.doomed {
+        w.doomed = listed.into_iter().filter(|(s, _)| *s < cut).collect();
+        for (s, _) in &w.doomed {
             if let Some((seq, _)) = self.summarised.get(s) {
                 w.summaries_of.entry(*s).or_default().push(*seq);
             }
         }
-        if w.doomed.iter().all(|s| self.summarised.contains_key(s)) {
+        if w.doomed
+            .iter()
+            .all(|(s, _)| self.summarised.contains_key(s))
+        {
             self.start_deletes(Vec::new());
         } else {
             let prefix = keys::sum_prefix(&self.ns);
@@ -355,7 +363,7 @@ impl Compactor {
             if s >= w.cut {
                 continue;
             }
-            if w.doomed.binary_search(&s).is_ok() {
+            if w.doomed.binary_search_by_key(&s, |(d, _)| *d).is_ok() {
                 let seqs = w.summaries_of.entry(s).or_default();
                 if !seqs.contains(&seq) {
                     seqs.push(seq);
@@ -365,7 +373,7 @@ impl Compactor {
             }
         }
         orphans.sort_unstable_by_key(|j| match j {
-            DeleteJob::Checkpoint(s) | DeleteJob::Summary(s, _) => *s,
+            DeleteJob::Checkpoint(s, _) | DeleteJob::Summary(s, _) => *s,
         });
         self.start_deletes(orphans);
     }
@@ -376,7 +384,7 @@ impl Compactor {
             return;
         };
         let mut jobs = first;
-        jobs.extend(w.doomed.iter().map(|s| DeleteJob::Checkpoint(*s)));
+        jobs.extend(w.doomed.iter().map(|(s, q)| DeleteJob::Checkpoint(*s, *q)));
         jobs.reverse();
         w.to_delete = jobs;
         self.send_deletes();
@@ -400,7 +408,9 @@ impl Compactor {
             };
             w.deleting += 1;
             let (purpose, key) = match job {
-                DeleteJob::Checkpoint(s) => (Purpose::DeleteCheckpoint(s), keys::ckpt(&self.ns, s)),
+                DeleteJob::Checkpoint(s, q) => {
+                    (Purpose::DeleteCheckpoint(s, q), keys::ckpt(&self.ns, s, q))
+                }
                 DeleteJob::Summary(s, seq) => {
                     (Purpose::DeleteSummary(s, seq), keys::sum(&self.ns, s, seq))
                 }
@@ -446,12 +456,4 @@ impl Compactor {
         self.newest_checkpoint = self.newest_checkpoint.max(w.segment.0);
         self.settle(w.index);
     }
-}
-
-/// The numbers `parse` finds in `listed`, ascending and without repeats.
-fn numbers(listed: &[Key], parse: impl Fn(&Key) -> Option<u64>) -> Vec<SegNo> {
-    let mut found: Vec<SegNo> = listed.iter().filter_map(parse).map(SegNo).collect();
-    found.sort_unstable();
-    found.dedup();
-    found
 }

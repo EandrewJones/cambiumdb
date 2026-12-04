@@ -269,8 +269,19 @@ impl State {
         self.storage
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
-            .filter_map(|(k, _)| keys::parse_number(k))
+            .filter_map(|(k, _)| keys::parse_ckpt(k).map(|(s, _)| s.0))
             .collect()
+    }
+
+    /// The key of the checkpoint stored at segment `n`, if any.
+    pub(crate) fn checkpoint_key(&self, n: u64) -> Option<Key> {
+        let prefix = keys::ckpt_prefix(&namespace());
+        self.storage
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
+            .map(|(k, _)| k)
+            .find(|k| keys::parse_ckpt(k).is_some_and(|(s, _)| s.0 == n))
+            .cloned()
     }
 
     /// The checkpoint the compactor writes at `n`: the replay of `log/1..=n`, encoded. `None`
@@ -299,7 +310,7 @@ impl State {
 
     /// The summary key and bytes for the stored `ckpt/<n>`, as the compactor writes it.
     fn summary_of(&self, n: u64) -> Option<(Key, Bytes)> {
-        let bytes = self.storage.get(&keys::ckpt(&namespace(), SegNo(n)))?;
+        let bytes = self.storage.get(&self.checkpoint_key(n)?)?;
         memo::checkpoint_facts(bytes).map(|f| f.summary)
     }
 
@@ -472,7 +483,7 @@ impl OwnerModel {
                 let prefix = keys::ckpt_prefix(&namespace());
                 key.as_str()
                     .starts_with(prefix.as_str())
-                    .then(|| keys::parse_number(key))
+                    .then(|| keys::parse_ckpt(key).map(|(s, _)| s.0))
                     .flatten()
             }
             _ => None,
@@ -581,11 +592,12 @@ impl Model for OwnerModel {
         // the log does not replay or the checkpoint does not decode.
         if state.checkpoints < b.checkpoints {
             let ns = namespace();
+            let stored = state.checkpoint_numbers();
             for n in 1..=b.slots {
                 if !state.storage.contains_key(&keys::log(&ns, SegNo(n))) {
                     break;
                 }
-                if !state.storage.contains_key(&keys::ckpt(&ns, SegNo(n))) {
+                if !stored.contains(&n) {
                     actions.push(Action::WriteCheckpoint(n));
                 }
             }
@@ -639,7 +651,7 @@ impl Model for OwnerModel {
             }
             Action::WriteCheckpoint(n) => {
                 let bytes = state.checkpoint_at(n)?;
-                let key = keys::ckpt(&namespace(), SegNo(n));
+                let key = memo::checkpoint_facts(&bytes)?.key;
                 if state.put(&key, &bytes) != PutOutcome::Created {
                     return None;
                 }
@@ -655,9 +667,10 @@ impl Model for OwnerModel {
             Action::Thin => {
                 let have = state.checkpoint_numbers();
                 let (_, older) = have.split_last()?;
-                let ns = namespace();
                 for &n in older {
-                    state.storage.remove(&keys::ckpt(&ns, SegNo(n)));
+                    if let Some(key) = state.checkpoint_key(n) {
+                        state.storage.remove(&key);
+                    }
                     state
                         .storage
                         .retain(|k, _| keys::parse_sum(k).is_none_or(|(s, _)| s.0 != n));

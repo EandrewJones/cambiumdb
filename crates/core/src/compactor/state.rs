@@ -49,7 +49,7 @@ impl Phase {
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LoadState {
     /// Ascending, so `pop` yields the newest.
-    pub(crate) remaining: Vec<SegNo>,
+    pub(crate) remaining: Vec<(SegNo, Seq)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -63,7 +63,7 @@ pub(crate) struct Build {
 pub(crate) struct Write {
     /// The index the checkpoint is of; it becomes resident again afterwards.
     pub(crate) index: Index,
-    /// `ckpt/<segment>`: the index's last segment.
+    /// `ckpt/<segment>-<last_seq>`: the index's last segment.
     pub(crate) segment: SegNo,
     /// What `ckpt/<segment>` holds or will hold: our encoding, or an equivalent one found
     /// there.
@@ -79,9 +79,9 @@ pub(crate) struct Write {
     /// The summary is stored.
     pub(crate) summarised: bool,
     /// The checkpoints step 3 listed, ascending; `None` if it did not list.
-    pub(crate) listed: Option<Vec<SegNo>>,
+    pub(crate) listed: Option<Vec<(SegNo, Seq)>>,
     /// Thinning: the checkpoints to delete, ascending, and the segment below which they are.
-    pub(crate) doomed: Vec<SegNo>,
+    pub(crate) doomed: Vec<(SegNo, Seq)>,
     pub(crate) cut: SegNo,
     /// Thinning's deletes not yet sent, in reverse order (so `pop` sends the next), and the
     /// number sent and not yet answered.
@@ -94,7 +94,7 @@ pub(crate) struct Write {
 /// One delete of thinning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeleteJob {
-    Checkpoint(SegNo),
+    Checkpoint(SegNo, Seq),
     Summary(SegNo, Seq),
 }
 
@@ -102,7 +102,7 @@ pub(crate) enum DeleteJob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Purpose {
     ListCheckpoints,
-    GetCheckpoint(SegNo),
+    GetCheckpoint(SegNo, Seq),
     /// A build's read of the tail.
     Tail(u64),
     /// A slot a notice named without bytes, for the resident index.
@@ -121,7 +121,7 @@ pub(crate) enum Purpose {
     /// Step 7: thinning's listing of `sum/` (only when a doomed checkpoint's summary key is
     /// not known), and its deletes of one checkpoint or one summary.
     ThinSummaries,
-    DeleteCheckpoint(SegNo),
+    DeleteCheckpoint(SegNo, Seq),
     DeleteSummary(SegNo, Seq),
 }
 

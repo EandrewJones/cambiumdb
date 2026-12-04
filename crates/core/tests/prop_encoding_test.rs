@@ -2,7 +2,8 @@
 mod support;
 
 use cambiumdb_core::encoding::*;
-use cambiumdb_core::types::{OpId, SegNo};
+use cambiumdb_core::keys;
+use cambiumdb_core::types::{Namespace, OpId, SegNo, Seq};
 use proptest::prelude::*;
 use support::arb;
 
@@ -49,6 +50,19 @@ proptest! {
     #[test]
     fn summary_round_trips(s in arb::summary()) {
         prop_assert_eq!(decode_summary(&encode_summary(&s)), Ok(s));
+    }
+
+    #[test]
+    fn ckpt_key_round_trips(seg in any::<u64>(), seq in any::<u64>()) {
+        let ns = Namespace::new("ns1").unwrap();
+        let key = keys::ckpt(&ns, SegNo(seg), Seq(seq));
+        prop_assert_eq!(keys::parse_ckpt(&key), Some((SegNo(seg), Seq(seq))));
+        prop_assert!(key.as_str().starts_with(keys::ckpt_prefix(&ns).as_str()));
+        // Neither a summary key nor a log or epoch number.
+        prop_assert_eq!(keys::parse_sum(&key), None);
+        prop_assert_eq!(keys::parse_number(&key), None);
+        prop_assert_eq!(keys::parse_ckpt(&keys::sum(&ns, SegNo(seg), Seq(seq))), None);
+        prop_assert_eq!(keys::parse_ckpt(&keys::log(&ns, SegNo(seg))), None);
     }
 
     #[test]

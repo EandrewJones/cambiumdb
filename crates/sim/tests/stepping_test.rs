@@ -207,14 +207,18 @@ fn restart_after_crash_is_a_restart() {
     assert!(restarted, "no seed in 0..10 crashed an owner");
 }
 
-/// The numbers of the keys under `/{dir}/`, ascending.
+/// The numbers of the keys under `/{dir}/`, ascending; of a `ckpt/<segment>-<last_seq>` key,
+/// its segment.
 fn numbers(run: &real::RealRun, dir: &str) -> Vec<u64> {
     run.sim
         .storage()
         .objects()
         .keys()
         .filter(|k| k.as_str().contains(&format!("/{dir}/")))
-        .map(|k| k.as_str().rsplit('/').next().unwrap().parse().unwrap())
+        .map(|k| {
+            let last = k.as_str().rsplit('/').next().unwrap();
+            last.split('-').next().unwrap().parse().unwrap()
+        })
         .collect()
 }
 

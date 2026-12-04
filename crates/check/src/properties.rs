@@ -66,13 +66,13 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
         Property::sometimes(
             "reach: a checkpoint present without its summary",
             |m: &M, s: &State| {
-                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _)| !s.has_summary(n))
+                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _, _)| !s.has_summary(n))
             },
         ),
         Property::sometimes(
             "reach: a checkpoint with its summary",
             |m: &M, s: &State| {
-                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _)| s.has_summary(n))
+                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _, _)| s.has_summary(n))
             },
         ),
         Property::sometimes("reach: a checkpoint is thinned", |m: &M, s: &State| {
@@ -175,13 +175,16 @@ fn exactly_once(state: &State) -> bool {
     logged_once && agree
 }
 
-fn checkpoint_keys(state: &State) -> impl Iterator<Item = (u64, &bytes::Bytes)> {
+/// The stored checkpoints as (segment, last_seq, bytes), by the key.
+fn checkpoint_keys(
+    state: &State,
+) -> impl Iterator<Item = (u64, cambiumdb_core::types::Seq, &bytes::Bytes)> {
     let prefix = keys::ckpt_prefix(&namespace());
     state
         .storage
         .range(prefix.clone()..)
         .take_while(move |(k, _)| k.as_str().starts_with(prefix.as_str()))
-        .filter_map(|(k, b)| Some((keys::parse_number(k)?, b)))
+        .filter_map(|(k, b)| keys::parse_ckpt(k).map(|(s, q)| (s.0, q, b)))
 }
 
 /// Each checkpoint equals the replay of `log/1..=n` (the model never truncates the log), and
@@ -190,9 +193,9 @@ fn checkpoint_keys(state: &State) -> impl Iterator<Item = (u64, &bytes::Bytes)> 
 /// deletes the checkpoint first, so a crash between the two deletes leaves it behind.
 fn checkpoints_match_log(state: &State) -> bool {
     let ns = namespace();
-    let ckpts_ok = checkpoint_keys(state).all(|(n, bytes)| {
+    let ckpts_ok = checkpoint_keys(state).all(|(n, seq, bytes)| {
         state.checkpoint_at(n).as_ref() == Some(bytes)
-            && memo::checkpoint_facts(bytes).is_some_and(|f| f.segment.0 == n)
+            && memo::checkpoint_facts(bytes).is_some_and(|f| f.segment.0 == n && f.last_seq == seq)
     });
     let prefix = keys::sum_prefix(&ns);
     let sums_ok = state
@@ -203,7 +206,10 @@ fn checkpoints_match_log(state: &State) -> bool {
             let Some((seg, seq)) = keys::parse_sum(k) else {
                 return false;
             };
-            let sha = match state.storage.get(&keys::ckpt(&ns, seg)) {
+            let stored = state
+                .checkpoint_key(seg.0)
+                .and_then(|key| state.storage.get(&key));
+            let sha = match stored {
                 None => None,
                 Some(ck) => match memo::checkpoint_facts(ck) {
                     Some(f) => Some(f.sha256),
@@ -220,8 +226,5 @@ fn checkpoints_match_log(state: &State) -> bool {
 }
 
 fn newest_checkpoint_kept(state: &State) -> bool {
-    state.newest_ckpt == 0
-        || state
-            .storage
-            .contains_key(&keys::ckpt(&namespace(), SegNo(state.newest_ckpt)))
+    state.newest_ckpt == 0 || state.checkpoint_key(state.newest_ckpt).is_some()
 }

@@ -9,7 +9,7 @@
 use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
-use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
+use cambiumdb_core::encoding::{classify_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::{fetch_for, Index};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Owner};
@@ -354,68 +354,29 @@ impl Fetcher {
 
     /// The newest checkpoint with `last_seq <= seq`, downloading only that one.
     ///
-    /// `ckpt/n` is the state as of the end of `log/n`, so its `last_seq` is `log/n`'s header
-    /// `last_seq`, which never decreases with `n`. A binary search over the listed numbers
-    /// fetches whole segments (each bounded by the batch cap, so up to 8 MiB per step) instead of
-    /// checkpoints; it does not issue ranged Gets of the segment header.
+    /// A checkpoint's key is `ckpt/<segment>-<last_seq>`, and `last_seq` never decreases with
+    /// the segment, so the listing alone locates it: no segment is read to decide which
+    /// checkpoint to fetch.
     async fn checkpoint_at(&self, seq: Seq) -> Result<Option<Checkpoint>, ReadError> {
-        let mut numbers: Vec<u64> = self
+        let mut listed: Vec<(SegNo, Seq)> = self
             .list(keys::ckpt_prefix(&self.ns))
             .await?
             .iter()
-            .filter_map(keys::parse_number)
+            .filter_map(keys::parse_ckpt)
             .collect();
-        numbers.sort_unstable();
-        numbers.dedup();
-        // Invariant: numbers[..lo] qualify, numbers[hi..] do not.
-        let (mut lo, mut hi) = (0, numbers.len());
-        let mut chosen_last = None;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let last = self.segment(SegNo(numbers[mid])).await?.0.header.last_seq;
-            if last <= seq {
-                lo = mid + 1;
-                chosen_last = Some((numbers[mid], last));
-            } else {
-                hi = mid;
-            }
-        }
-        // Walk down from the search's pick to the newest checkpoint that is intact.
-        for i in (0..lo).rev() {
-            let n = numbers[i];
-            let expected = match chosen_last {
-                Some((m, last)) if m == n => last,
-                _ => self.segment(SegNo(n)).await?.0.header.last_seq,
-            };
-            let key = keys::ckpt(&self.ns, SegNo(n));
-            let skip = |detail: &str| {
-                tracing::warn!(
-                    segment = n,
-                    reason = %format!("{}: {detail}", key.as_str()),
-                    "skipped a bad checkpoint"
-                )
-            };
-            let Some(bytes) = self.get(key.clone(), None).await? else {
-                skip("listed but missing");
-                continue;
-            };
-            let ck = match decode_checkpoint(&bytes) {
-                Ok(ck) => ck,
-                Err(e) => {
-                    skip(&e.reason);
-                    continue;
+        listed.sort_unstable();
+        listed.dedup();
+        let qualifying = listed.partition_point(|(_, last)| *last <= seq);
+        // Walk down from the newest qualifying checkpoint to the newest that is intact.
+        for &(s, last) in listed[..qualifying].iter().rev() {
+            let key = keys::ckpt(&self.ns, s, last);
+            let got = self.get(key, None).await?;
+            match classify_checkpoint(&self.ns, s, last, got.as_deref()) {
+                Ok(ck) => return Ok(Some(ck)),
+                Err(reason) => {
+                    tracing::warn!(segment = s.0, %reason, "skipped a bad checkpoint")
                 }
-            };
-            if ck.namespace != self.ns || ck.segment != SegNo(n) {
-                skip("names another namespace or segment");
-                continue;
             }
-            if ck.last_seq != expected {
-                return Err(ReadError::Corrupt(format!(
-                    "checkpoint {n} does not match log segment {n}"
-                )));
-            }
-            return Ok(Some(ck));
         }
         Ok(None)
     }

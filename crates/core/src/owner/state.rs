@@ -42,7 +42,7 @@ impl Phase {
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LoadState {
     /// Ascending, so `pop` yields the newest.
-    pub(crate) remaining: Vec<SegNo>,
+    pub(crate) remaining: Vec<(SegNo, Seq)>,
 }
 
 /// What an outstanding storage request is for.
@@ -53,7 +53,7 @@ pub(crate) enum Purpose {
     /// Resolves an `Ambiguous` epoch claim.
     GetEpoch(Epoch),
     ListCheckpoints,
-    GetCheckpoint(SegNo),
+    GetCheckpoint(SegNo, Seq),
     Probe(SegNo),
     /// A segment put at a slot: the fence during recovery, a batch while serving.
     PutSegment(SegNo),

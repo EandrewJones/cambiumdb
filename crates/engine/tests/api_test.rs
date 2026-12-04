@@ -616,10 +616,9 @@ async fn ckpt_fixture_keeping(
     let name = Namespace::new("ckpts").unwrap();
     let mut ckpts = vec![];
     for key in list(&storage.inner, keys::ckpt_prefix(&name)).await {
-        let n = keys::parse_number(&cambiumdb_core::storage::Key::new(key).unwrap()).unwrap();
-        let seg = decode_segment(&get(&storage.inner, keys::log(&name, SegNo(n)).as_str()).await)
-            .unwrap();
-        ckpts.push((n, seg.header.last_seq));
+        let (n, last_seq) =
+            keys::parse_ckpt(&cambiumdb_core::storage::Key::new(key).unwrap()).unwrap();
+        ckpts.push((n.0, last_seq));
     }
     (engine, storage, ns, seqs, ckpts)
 }
@@ -641,6 +640,31 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
+}
+
+/// A checkpoint is located by its key alone: no segment at or below the chosen checkpoint is
+/// read, neither to pick the checkpoint nor to verify it.
+#[tokio::test]
+async fn state_at_reads_no_segment_headers() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
+    let target = seqs[4];
+    let chosen = ckpts
+        .iter()
+        .filter(|(_, l)| *l <= target)
+        .map(|(n, _)| *n)
+        .max()
+        .expect("a qualifying checkpoint");
+
+    storage.clear_gets();
+    ns.state_at(target).await.unwrap();
+    let name = Namespace::new("ckpts").unwrap();
+    for n in 1..=chosen {
+        assert_eq!(
+            storage.gets_containing(keys::log(&name, SegNo(n)).as_str()),
+            0,
+            "log/{n} was read although ckpt/{chosen} covers it"
+        );
+    }
 }
 
 /// Thinning leaves two checkpoints; a target below the oldest of them replays from `log/1`.
@@ -680,7 +704,7 @@ async fn state_at_falls_back_past_a_corrupt_checkpoint() {
     );
     let chosen = *qualifying.iter().max().unwrap();
     let name = Namespace::new("ckpts").unwrap();
-    storage.corrupt(keys::ckpt(&name, SegNo(chosen)).as_str());
+    storage.corrupt(ckpt_key_of(&name, &ckpts, chosen).as_str());
 
     storage.clear_gets();
     let snap = ns.state_at(target).await.unwrap();
@@ -696,7 +720,7 @@ async fn state_at_with_every_checkpoint_bad_replays_from_log_1() {
     let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
     let name = Namespace::new("ckpts").unwrap();
     for (n, _) in &ckpts {
-        storage.corrupt(keys::ckpt(&name, SegNo(*n)).as_str());
+        storage.corrupt(ckpt_key_of(&name, &ckpts, *n).as_str());
     }
     let target = seqs[4];
 
@@ -712,29 +736,44 @@ async fn state_at_with_every_checkpoint_bad_replays_from_log_1() {
     );
 }
 
-/// Deliberate asymmetry: a checkpoint that decodes and matches its key but disagrees with its
-/// log segment about `last_seq` is not damage to skip past, so `state_at` reports `Corrupt`.
+/// A checkpoint whose body disagrees with its key about `last_seq` is bad like any other
+/// damage: `state_at` skips it and uses the next older one.
 #[tokio::test]
-async fn state_at_with_mismatched_last_seq_is_corrupt_without_fallback() {
+async fn state_at_skips_a_checkpoint_whose_last_seq_disagrees_with_its_key() {
     let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture().await;
     let target = seqs[4];
-    let chosen = ckpts
+    let qualifying: Vec<u64> = ckpts
         .iter()
         .filter(|(_, l)| *l <= target)
         .map(|(n, _)| *n)
-        .max()
-        .expect("a qualifying checkpoint");
+        .collect();
+    assert!(
+        qualifying.len() >= 2,
+        "need a checkpoint below the chosen one: {ckpts:?}"
+    );
+    let chosen = *qualifying.iter().max().unwrap();
     let name = Namespace::new("ckpts").unwrap();
-    let key = keys::ckpt(&name, SegNo(chosen));
+    let key = ckpt_key_of(&name, &ckpts, chosen);
     let mut ck = decode_checkpoint(&get(&storage.inner, key.as_str()).await).unwrap();
     ck.last_seq = Seq(ck.last_seq.0 + 1);
     storage.replace(key.as_str(), encode_checkpoint(&ck));
 
-    match ns.state_at(target).await {
-        Err(ReadError::Corrupt(_)) => {}
-        Err(other) => panic!("expected Corrupt, got {other:?}"),
-        Ok(_) => panic!("expected Corrupt, got a snapshot"),
-    }
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().content,
+        Bytes::from(vec![4u8])
+    );
+    assert_eq!(storage.gets_containing("/ckpt/"), 2);
+}
+
+/// The key of the checkpoint at segment `n`, from the fixture's (segment, last_seq) pairs.
+fn ckpt_key_of(name: &Namespace, ckpts: &[(u64, Seq)], n: u64) -> cambiumdb_core::storage::Key {
+    let (_, last) = ckpts
+        .iter()
+        .find(|(m, _)| *m == n)
+        .expect("a stored checkpoint");
+    keys::ckpt(name, SegNo(n), *last)
 }
 
 #[tokio::test]

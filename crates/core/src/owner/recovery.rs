@@ -71,17 +71,14 @@ impl Owner {
             }
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
-                    let mut found: Vec<SegNo> = keys
-                        .iter()
-                        .filter_map(keys::parse_number)
-                        .map(SegNo)
-                        .collect();
+                    let mut found: Vec<(SegNo, Seq)> =
+                        keys.iter().filter_map(keys::parse_ckpt).collect();
                     found.sort_unstable();
                     found.dedup();
                     if found.is_empty() {
                         self.coverage.record(Transition::T3);
                     }
-                    if let Some(newest) = found.last() {
+                    if let Some((newest, _)) = found.last() {
                         self.recovered.newest_listed = newest.0;
                     }
                     let Phase::LoadCheckpoint(l) = &mut self.phase else {
@@ -92,10 +89,10 @@ impl Owner {
                     self.try_next_checkpoint();
                 }
             }
-            (Purpose::GetCheckpoint(s), StorageResponse::Get(r)) => {
+            (Purpose::GetCheckpoint(s, seq), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     let len = got.as_ref().map_or(0, |b| b.len() as u64);
-                    match self.load_checkpoint(s, got) {
+                    match self.load_checkpoint(s, seq, got) {
                         Ok(index) => {
                             self.coverage.record(Transition::T3);
                             self.recovered.checkpoint = s.0;
@@ -211,10 +208,10 @@ impl Owner {
         };
         match l.remaining.pop() {
             None => self.start_probe(Index::empty()),
-            Some(s) => self.send(
-                Purpose::GetCheckpoint(s),
+            Some((s, seq)) => self.send(
+                Purpose::GetCheckpoint(s, seq),
                 StorageRequest::Get {
-                    key: keys::ckpt(&self.ns, s),
+                    key: keys::ckpt(&self.ns, s, seq),
                     range: None,
                 },
             ),
@@ -224,12 +221,12 @@ impl Owner {
     /// A checkpoint that is missing, does not decode, or does not match its key is `Bad`:
     /// recovery skips it. One that decodes and matches but whose epoch cannot be in history
     /// closes the owner, since that is a newer owner or a bug, not damage.
-    fn load_checkpoint(&self, s: SegNo, got: Option<Bytes>) -> Result<Index, CkptError> {
+    fn load_checkpoint(&self, s: SegNo, seq: Seq, got: Option<Bytes>) -> Result<Index, CkptError> {
         let kind = match got {
             None => SkipKind::Missing,
             Some(_) => SkipKind::Damaged,
         };
-        let ck = classify_checkpoint(&self.ns, s, got.as_deref())
+        let ck = classify_checkpoint(&self.ns, s, seq, got.as_deref())
             .map_err(|reason| CkptError::Bad(kind, reason))?;
         self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
         Ok(Index::from_checkpoint(&ck))

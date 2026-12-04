@@ -13,6 +13,7 @@
 use crate::keys;
 use crate::types::{
     Checkpoint, CheckpointSummary, Content, CorruptError, LoggedUpdate, Namespace, SegNo, Segment,
+    Seq,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -218,23 +219,26 @@ pub fn decode_segment_at(ns: &Namespace, slot: u64, bytes: &[u8]) -> Result<Segm
     Ok(seg)
 }
 
-/// Decodes `ckpt/<s>` as read (`None`: the Get found nothing) and checks that it names `ns`
-/// and `s`. Every failure means the checkpoint is bad: a reader skips it and tries an older
+/// Decodes `ckpt/<s>-<last_seq>` as read (`None`: the Get found nothing) and checks that it
+/// names `ns`, `s` and `last_seq`. Every failure means the checkpoint is bad: a reader skips
+/// it and tries an older
 /// one. The error starts with the checkpoint's full key.
 pub fn classify_checkpoint(
     ns: &Namespace,
     s: SegNo,
+    last_seq: Seq,
     got: Option<&[u8]>,
 ) -> Result<Checkpoint, String> {
-    let key = keys::ckpt(ns, s);
+    let key = keys::ckpt(ns, s, last_seq);
     let bad = |detail: String| format!("{}: {detail}", key.as_str());
     let bytes = got.ok_or_else(|| bad("listed but missing".into()))?;
     let ck = decode_checkpoint(bytes).map_err(|e| bad(e.reason))?;
-    if ck.namespace != *ns || ck.segment != s {
+    if ck.namespace != *ns || ck.segment != s || ck.last_seq != last_seq {
         return Err(bad(format!(
-            "names namespace {:?} segment {}",
+            "names namespace {:?} segment {} last_seq {}",
             ck.namespace.as_str(),
-            ck.segment.0
+            ck.segment.0,
+            ck.last_seq.0
         )));
     }
     Ok(ck)

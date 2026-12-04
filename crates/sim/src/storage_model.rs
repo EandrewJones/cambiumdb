@@ -363,6 +363,7 @@ pub(crate) fn classify(key: &Key) -> (KeyClass, Option<u64>) {
     };
     match class {
         KeyClass::Blob => (class, None),
+        KeyClass::Ckpt => (class, keys::parse_ckpt(key).map(|(s, _)| s.0)),
         _ => (class, keys::parse_number(key)),
     }
 }

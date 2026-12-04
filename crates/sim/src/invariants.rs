@@ -897,6 +897,11 @@ pub fn check_invariants(
     }
 }
 
+/// The segment a `ckpt/` key names; `None` for anything else.
+fn ckpt_segment(key: &Key) -> Option<u64> {
+    keys::parse_ckpt(key).map(|(s, _)| s.0)
+}
+
 /// The `ckpt/` segments stored when the final owner started, newest first. Thinning deletes
 /// checkpoints, so the stored set at the end is not the set at the start: that set is every
 /// checkpoint now stored plus those deleted from `final_start` on, minus those put from
@@ -938,8 +943,8 @@ pub fn checkpoints_at_start(
                 .filter(|k| !storage.contains(k)),
         )
         .filter(|k| k.as_str().starts_with(prefix.as_str()) && !later.contains(k))
-        .filter_map(keys::parse_number)
-        .map(SegNo)
+        .filter_map(keys::parse_ckpt)
+        .map(|(s, _)| s)
         .collect();
     found.sort_unstable_by(|a, b| b.cmp(a));
     found.dedup();
@@ -970,14 +975,13 @@ fn check_newest_checkpoint_present(
             &e.resp,
             StorageResponse::Delete(Ok(()) | Err(StorageError::Ambiguous))
         );
-        let Some(n) = keys::parse_number(key).filter(|_| is_ckpt(key) && may_have_taken_effect)
-        else {
+        let Some(n) = ckpt_segment(key).filter(|_| is_ckpt(key) && may_have_taken_effect) else {
             continue;
         };
         let newer_landed_before = trace.iter().any(|p| match &p.req {
             StorageRequest::PutIfAbsent { key: k, .. } => {
                 is_ckpt(k)
-                    && keys::parse_number(k).is_some_and(|m| m > n)
+                    && ckpt_segment(k).is_some_and(|m| m > n)
                     && p.start < e.start
                     && storage.history().contains_key(k)
             }
@@ -998,7 +1002,7 @@ fn check_newest_checkpoint_present(
         .history()
         .keys()
         .filter(|k| is_ckpt(k))
-        .filter_map(|k| keys::parse_number(k).map(|n| (n, k)))
+        .filter_map(|k| ckpt_segment(k).map(|n| (n, k)))
         .max();
     match newest {
         Some((n, key)) if !storage.contains(key) => fail(
@@ -1017,18 +1021,23 @@ fn check_skip_notices(
     trace: &[TraceEvent],
     ctx: &RunContext,
 ) -> Result<(), InvariantViolation> {
-    let damaged = |s: SegNo| storage.corrupted().contains(&keys::ckpt(ctx.ns, s));
+    let damaged = |s: SegNo| {
+        storage
+            .corrupted()
+            .iter()
+            .any(|k| ckpt_segment(k) == Some(s.0))
+    };
     // A `Missing` skip (the listing named the key, its Get found nothing) is legitimate for a
     // live owner when a Delete of the key started before some Get of it that found nothing
     // ended: a live owner's thinning removed it under the recovery. The final owner starts on
     // a quiet store, so it never sees one. A `Damaged` skip needs actual damage.
     let deleted_before_empty_get = |s: SegNo| {
-        let key = keys::ckpt(ctx.ns, s);
+        let is_s = |k: &Key| ckpt_segment(k) == Some(s.0);
         trace.iter().any(|get| {
-            matches!(&get.req, StorageRequest::Get { key: k, .. } if *k == key)
+            matches!(&get.req, StorageRequest::Get { key: k, .. } if is_s(k))
                 && matches!(&get.resp, StorageResponse::Get(Ok(None)))
                 && trace.iter().any(|d| {
-                    matches!(&d.req, StorageRequest::Delete { key: k } if *k == key)
+                    matches!(&d.req, StorageRequest::Delete { key: k } if is_s(k))
                         && d.start < get.end
                 })
         })
@@ -1141,10 +1150,15 @@ fn recovery_targets(
         };
         let ck = decode_checkpoint(bytes)
             .map_err(|e| violation(5, format!("{} does not decode: {}", key.as_str(), e.reason)))?;
-        if keys::parse_number(key) != Some(ck.segment.0) || ck.namespace != *ns {
+        if keys::parse_ckpt(key) != Some((ck.segment, ck.last_seq)) || ck.namespace != *ns {
             return fail(
                 5,
-                format!("{} names segment {}", key.as_str(), ck.segment.0),
+                format!(
+                    "{} names segment {} last_seq {}",
+                    key.as_str(),
+                    ck.segment.0,
+                    ck.last_seq.0
+                ),
             );
         }
         wanted
@@ -1210,7 +1224,7 @@ fn check_checkpoints_match_log(
     };
     let checkpoints: BTreeMap<u64, Key> = landed(&ckpt_prefix)
         .into_iter()
-        .filter_map(|k| keys::parse_number(&k).map(|n| (n, k)))
+        .filter_map(|k| ckpt_segment(&k).map(|n| (n, k)))
         .collect();
     let mut summaries: BTreeMap<u64, Vec<Key>> = BTreeMap::new();
     for k in landed(&sum_prefix) {
@@ -1339,7 +1353,7 @@ fn check_list_before_checkpoint_put(
                 continue;
             };
             let Some(s) =
-                keys::parse_number(key).filter(|_| key.as_str().starts_with(ckpt_prefix.as_str()))
+                ckpt_segment(key).filter(|_| key.as_str().starts_with(ckpt_prefix.as_str()))
             else {
                 continue;
             };
@@ -1350,7 +1364,7 @@ fn check_list_before_checkpoint_put(
                 Some((StorageRequest::List { prefix }, StorageResponse::List(Ok(keys))))
                     if *prefix == ckpt_prefix =>
                 {
-                    keys.iter().filter_map(keys::parse_number).all(|n| n < s)
+                    keys.iter().filter_map(ckpt_segment).all(|n| n < s)
                 }
                 _ => false,
             };
@@ -1542,7 +1556,7 @@ mod tests {
             Notice::CheckpointSkipped {
                 segment: SegNo(4),
                 kind: SkipKind::Damaged,
-                reason: format!("{}: bad", keys::ckpt(&ns, SegNo(4)).as_str()),
+                reason: format!("{}: bad", keys::ckpt(&ns, SegNo(4), Seq(4)).as_str()),
             },
         )];
         let slot_outcome = |_: usize, _: &OpId| None;
@@ -1736,7 +1750,7 @@ mod tests {
 
     fn get_ckpt(n: u64) -> StorageRequest {
         StorageRequest::Get {
-            key: keys::ckpt(&namespace(), SegNo(n)),
+            key: keys::ckpt(&namespace(), SegNo(n), Seq(n)),
             range: None,
         }
     }
@@ -1780,14 +1794,14 @@ mod tests {
 
     fn put_ckpt(n: u64) -> StorageRequest {
         StorageRequest::PutIfAbsent {
-            key: keys::ckpt(&namespace(), SegNo(n)),
+            key: keys::ckpt(&namespace(), SegNo(n), Seq(n)),
             bytes: Bytes::from_static(b"c"),
         }
     }
 
     fn del_ckpt(n: u64) -> StorageRequest {
         StorageRequest::Delete {
-            key: keys::ckpt(&namespace(), SegNo(n)),
+            key: keys::ckpt(&namespace(), SegNo(n), Seq(n)),
         }
     }
 

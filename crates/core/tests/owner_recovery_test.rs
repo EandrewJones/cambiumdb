@@ -120,8 +120,14 @@ fn recovers_index_from_checkpoint_plus_tail() {
     s.insert_log(&ns(), &log);
     let ck1 = replay_all(&log[..1]).to_checkpoint(&ns());
     let ck3 = replay_all(&log[..3]).to_checkpoint(&ns());
-    s.insert(keys::ckpt(&ns(), SegNo(1)), encode_checkpoint(&ck1));
-    s.insert(keys::ckpt(&ns(), SegNo(3)), encode_checkpoint(&ck3));
+    s.insert(
+        keys::ckpt(&ns(), SegNo(1), ck1.last_seq),
+        encode_checkpoint(&ck1),
+    );
+    s.insert(
+        keys::ckpt(&ns(), SegNo(3), ck3.last_seq),
+        encode_checkpoint(&ck3),
+    );
 
     let owner = s.start(cfg(), &ns(), US);
     assert_serving(&owner, &s);
@@ -136,11 +142,11 @@ fn recovers_index_from_checkpoint_plus_tail() {
     );
 
     assert_eq!(
-        s.count_issued(|r| is_get_of(r, &keys::ckpt(&ns(), SegNo(3)))),
+        s.count_issued(|r| is_get_of(r, &keys::ckpt(&ns(), SegNo(3), ck3.last_seq))),
         1
     );
     assert_eq!(
-        s.count_issued(|r| is_get_of(r, &keys::ckpt(&ns(), SegNo(1)))),
+        s.count_issued(|r| is_get_of(r, &keys::ckpt(&ns(), SegNo(1), ck1.last_seq))),
         0
     );
     for slot in 1..=3 {
@@ -610,7 +616,10 @@ fn checkpoint_from_higher_epoch_closes_fenced() {
     let mut s = ScriptedStorage::new();
     s.insert_epochs(&ns(), &[1]);
     s.insert_log(&ns(), &log);
-    s.insert(keys::ckpt(&ns(), SegNo(1)), encode_checkpoint(&ck));
+    s.insert(
+        keys::ckpt(&ns(), SegNo(1), ck.last_seq),
+        encode_checkpoint(&ck),
+    );
     let owner = s.start(cfg(), &ns(), US);
     assert_eq!(s.closed, Some(CloseReason::Fenced));
     assert_eq!(owner.phase_name(), "closed");
@@ -785,8 +794,11 @@ fn ckpt_fixture() -> CkptFixture {
     CkptFixture { log, ck1, ck3, s }
 }
 
+/// The key of the checkpoint after segment `n` of the fixture's log: its segments hold 2, 1,
+/// 1, 2 and 1 ops, so `last_seq` is 2, 3, 4, 6 and 7 after segments 1 to 5.
 fn ckpt_key(n: u64) -> cambiumdb_core::storage::Key {
-    keys::ckpt(&ns(), SegNo(n))
+    let last_seq = [0, 2, 3, 4, 6, 7][n as usize];
+    keys::ckpt(&ns(), SegNo(n), Seq(last_seq))
 }
 
 fn flipped_last_byte(b: Bytes) -> Bytes {
@@ -901,6 +913,32 @@ fn checkpoint_with_wrong_segment_falls_back() {
     };
     assert_eq!(*kind, SkipKind::Damaged);
     assert!(reason.contains("segment 1"), "{reason}");
+}
+
+#[test]
+fn checkpoint_with_wrong_seq_in_key_is_bad() {
+    let CkptFixture {
+        log,
+        ck1,
+        ck3,
+        mut s,
+        ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    // The body is intact and names segment 3, but its key says another last_seq.
+    s.insert(
+        keys::ckpt(&ns(), SegNo(3), Seq(ck3.last_seq.0 + 1)),
+        encode_checkpoint(&ck3),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+
+    assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0] else {
+        panic!("expected a skip, got {:?}", s.notices[0]);
+    };
+    assert_eq!(*kind, SkipKind::Damaged);
+    assert!(reason.contains("last_seq 4"), "{reason}");
 }
 
 #[test]

@@ -18,7 +18,7 @@ cargo test -p cambiumdb-check --profile sweep -- --ignored          # the full b
 - **Orphaned puts.** The puts of a crashed or closed owner, and those it has abandoned (`Owner::awaits` is false), stay on the wire: `Land` applies one at any later point, or it never lands. Their reads are dropped, since nobody listens.
 - **Time** is abstract. `Tick` advances the clock to the owner's armed `WakeAt` and delivers `Input::Tick`.
 - **Clients.** A fixed list of submissions, each made at most once, to any owner, closed ones included (they ack `NotCommitted` at once): `ops` distinct ops that all write path `a` (all but the first require `a` absent, so the order decides `Committed` versus `Conflict`), then op 0 again under the same `op_id`.
-- **Compactor.** Owners do not checkpoint; the compactor is three atomic actions. `WriteCheckpoint(n)` replays `log/1..=n` from storage and puts `ckpt/<n>` (core's `keys::ckpt`) when absent; `WriteSummary(n)` later, as a separate action, puts that checkpoint's summary (`keys::sum`); `Thin` deletes every checkpoint but the newest, and their summaries. `checkpoints` caps `WriteCheckpoint`s over the run. A restarted owner lists and loads the checkpoint.
+- **Compactor.** Owners do not checkpoint; the compactor is three atomic actions. `WriteCheckpoint(n)` replays `log/1..=n` from storage and puts `ckpt/<n>-<last_seq>` (core's `keys::ckpt`) when absent; `WriteSummary(n)` later, as a separate action, puts that checkpoint's summary (`keys::sum`); `Thin` deletes every checkpoint but the newest, and their summaries. `checkpoints` caps `WriteCheckpoint`s over the run. A restarted owner lists and loads the checkpoint.
 - **Boundary.** A state with `log/<slots + 1>` is outside the search.
 
 ### Properties (`Property::always`)

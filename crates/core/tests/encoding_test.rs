@@ -209,8 +209,8 @@ fn keys_are_zero_padded_to_20_digits() {
         "ns/ns1/epoch/00000000000000000001"
     );
     assert_eq!(
-        keys::ckpt(&ns(), SegNo(u64::MAX)).as_str(),
-        "ns/ns1/ckpt/18446744073709551615"
+        keys::ckpt(&ns(), SegNo(u64::MAX), Seq(3)).as_str(),
+        "ns/ns1/ckpt/18446744073709551615-00000000000000000003"
     );
     assert!(k.as_str().starts_with(keys::log_prefix(&ns()).as_str()));
     assert_eq!(keys::epoch_prefix(&ns()).as_str(), "ns/ns1/epoch/");
@@ -502,8 +502,13 @@ fn summary_key_and_frame() {
         "ns/ns1/sum/00000000000000000007-00000000000000000009"
     );
     assert_eq!(keys::parse_sum(&k), Some((SegNo(7), Seq(9))));
-    assert_eq!(keys::parse_sum(&keys::ckpt(&ns(), SegNo(7))), None);
+    assert_eq!(keys::parse_sum(&keys::ckpt(&ns(), SegNo(7), Seq(9))), None);
     assert_eq!(keys::parse_sum(&keys::epoch(&ns(), Epoch(7))), None);
+    assert_eq!(
+        keys::parse_ckpt(&keys::ckpt(&ns(), SegNo(7), Seq(9))),
+        Some((SegNo(7), Seq(9)))
+    );
+    assert_eq!(keys::parse_ckpt(&k), None);
     let s = CheckpointSummary {
         segment: SegNo(7),
         last_seq: Seq(9),

@@ -12,7 +12,7 @@ use cambiumdb_core::encoding::{
 use cambiumdb_core::index::{replay, Index};
 use cambiumdb_core::keys;
 use cambiumdb_core::storage::Key;
-use cambiumdb_core::types::{SegNo, Segment};
+use cambiumdb_core::types::{SegNo, Segment, Seq};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,6 +23,9 @@ use std::rc::Rc;
 pub(crate) struct CheckpointFacts {
     /// The segment number the checkpoint records.
     pub segment: SegNo,
+    pub last_seq: Seq,
+    /// Where the compactor stores it: `ckpt/<segment>-<last_seq>`.
+    pub key: Key,
     pub sha256: [u8; 32],
     /// The summary key and bytes the compactor writes for it.
     pub summary: (Key, Bytes),
@@ -73,6 +76,8 @@ pub(crate) fn checkpoint_facts(bytes: &Bytes) -> Option<CheckpointFacts> {
                 let summary = Index::from_checkpoint(&ck).summary(sha256, SegNo(0), Vec::new());
                 Some(CheckpointFacts {
                     segment: ck.segment,
+                    last_seq: ck.last_seq,
+                    key: keys::ckpt(&namespace(), ck.segment, ck.last_seq),
                     sha256,
                     summary: (
                         keys::sum(&namespace(), summary.segment, summary.last_seq),

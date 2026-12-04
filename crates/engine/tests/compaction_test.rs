@@ -127,6 +127,16 @@ fn put(path: &str, v: &str) -> OpBuilder {
     OpBuilder::new("t").put(path, Bytes::from(v.to_string()), Metadata::new())
 }
 
+/// The key of the stored checkpoint at segment `segment`, if there is one.
+async fn ckpt_key_at(storage: &Recording, name: &Namespace, segment: u64) -> Option<Key> {
+    storage
+        .keys(keys::ckpt_prefix(name))
+        .await
+        .into_iter()
+        .map(|k| Key::new(k).unwrap())
+        .find(|k| keys::parse_ckpt(k).is_some_and(|(s, _)| s.0 == segment))
+}
+
 fn ns(name: &str) -> Namespace {
     Namespace::new(name).unwrap()
 }
@@ -159,16 +169,20 @@ async fn compactor_writes_checkpoints_off_the_owner() {
     }
     let name = ns("off-owner");
     let last = storage.keys(keys::log_prefix(&name)).await.len() as u64;
-    let want = keys::ckpt(&name, SegNo(last)).as_str().to_string();
     wait_for(30, "a checkpoint of the newest segment", async || {
-        storage.keys(keys::ckpt_prefix(&name)).await.contains(&want)
+        ckpt_key_at(&storage, &name, last).await.is_some()
     })
     .await;
 
-    // The checkpoint is the state at the end of its log segment.
-    let ck = decode_checkpoint(&storage.get(&keys::ckpt(&name, SegNo(last))).await).unwrap();
+    // The checkpoint is the state at the end of its log segment, and its key says so.
+    let key = ckpt_key_at(&storage, &name, last).await.unwrap();
+    let ck = decode_checkpoint(&storage.get(&key).await).unwrap();
     let seg = decode_segment(&storage.get(&keys::log(&name, SegNo(last))).await).unwrap();
     assert_eq!(ck.last_seq, seg.header.last_seq);
+    assert_eq!(
+        keys::parse_ckpt(&key),
+        Some((SegNo(last), seg.header.last_seq))
+    );
 
     // Checkpoints and summaries are written by the compaction workers, never by the owner's
     // runtime; log segments only by the owner.
@@ -536,9 +550,8 @@ async fn open_below_the_trigger_issues_no_compactor_request() {
         }
         let name = ns("seeded");
         let last = storage.keys(keys::log_prefix(&name)).await.len() as u64;
-        let want = keys::ckpt(&name, SegNo(last)).as_str().to_string();
         wait_for(30, "the newest checkpoint", async || {
-            storage.keys(keys::ckpt_prefix(&name)).await.contains(&want)
+            ckpt_key_at(&storage, &name, last).await.is_some()
         })
         .await;
         wait_for(30, "the pool idle", async || {

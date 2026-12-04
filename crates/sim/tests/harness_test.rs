@@ -470,10 +470,15 @@ mod storage_model_delete {
             2,
         );
         run(&mut m, get("n/log/00000000000000000001"), Fault::None, 3);
-        run(&mut m, del("n/ckpt/00000000000000000009"), Fault::None, 4);
         run(
             &mut m,
-            del("n/ckpt/00000000000000000009"),
+            del("n/ckpt/00000000000000000009-00000000000000000009"),
+            Fault::None,
+            4,
+        );
+        run(
+            &mut m,
+            del("n/ckpt/00000000000000000009-00000000000000000009"),
             Fault::Transient,
             5,
         );
