@@ -1080,6 +1080,7 @@ impl<M: StateMachine> Sim<M> {
                             }
                             StorageRequest::Get { .. } => (ReqOp::Get, 0),
                             StorageRequest::List { .. } => (ReqOp::List, 0),
+                            StorageRequest::Delete { .. } => (ReqOp::Delete, 0),
                         };
                         Event::RequestSent {
                             owner,
@@ -1193,7 +1194,9 @@ impl<M: StateMachine> Sim<M> {
 /// The key a request names: a list's prefix stands in for it.
 pub(crate) fn request_key(request: &StorageRequest) -> &Key {
     match request {
-        StorageRequest::PutIfAbsent { key, .. } | StorageRequest::Get { key, .. } => key,
+        StorageRequest::PutIfAbsent { key, .. }
+        | StorageRequest::Get { key, .. }
+        | StorageRequest::Delete { key } => key,
         StorageRequest::List { prefix } => prefix,
     }
 }
@@ -1204,6 +1207,7 @@ pub(crate) fn request_op(request: &StorageRequest) -> ReqOp {
         StorageRequest::PutIfAbsent { .. } => ReqOp::Put,
         StorageRequest::Get { .. } => ReqOp::Get,
         StorageRequest::List { .. } => ReqOp::List,
+        StorageRequest::Delete { .. } => ReqOp::Delete,
     }
 }
 
@@ -1249,6 +1253,7 @@ fn op_name(request: &StorageRequest) -> &'static str {
         ReqOp::Put => "put",
         ReqOp::Get => "get",
         ReqOp::List => "list",
+        ReqOp::Delete => "delete",
     }
 }
 
@@ -1288,8 +1293,10 @@ fn reply_result(resp: &StorageResponse, fault: Fault) -> ReplyResult {
         StorageResponse::List(Ok(keys)) => ReplyResult::Listed {
             keys: keys.iter().map(|k| k.as_str().to_owned()).collect(),
         },
-        // The model injects no permanent errors.
-        StorageResponse::Put(Err(_))
+        StorageResponse::Delete(Ok(())) => ReplyResult::Deleted,
+        // The model injects no permanent errors. (Delete faults arrive with the model's Delete.)
+        StorageResponse::Delete(Err(_))
+        | StorageResponse::Put(Err(_))
         | StorageResponse::Get(Err(_))
         | StorageResponse::List(Err(_)) => ReplyResult::Transient,
     }

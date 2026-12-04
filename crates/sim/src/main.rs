@@ -750,6 +750,7 @@ fn describe_request(r: &StorageRequest) -> String {
         }
         StorageRequest::Get { key, range } => format!("GET {} {range:?}", key.as_str()),
         StorageRequest::List { prefix } => format!("LIST {}", prefix.as_str()),
+        StorageRequest::Delete { key } => format!("DELETE {}", key.as_str()),
     }
 }
 
@@ -760,5 +761,6 @@ fn describe_response(r: &StorageResponse) -> String {
         StorageResponse::Get(r) => format!("{r:?}"),
         StorageResponse::List(Ok(keys)) => format!("Ok({} keys)", keys.len()),
         StorageResponse::List(r) => format!("{r:?}"),
+        StorageResponse::Delete(r) => format!("{r:?}"),
     }
 }

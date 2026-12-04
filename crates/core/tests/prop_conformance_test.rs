@@ -2,16 +2,19 @@
 //!
 //! Traces are built from a script run against a sequential model of a create-only store with
 //! three keys: puts that answer Created/AlreadyExists honestly, Ambiguous puts that either land
-//! or not, Transient puts that do not land, Gets (some failing, some overlapping a Created put
-//! and free to see it or not) and Lists. That trace is consistent; then zero to two corruptions
-//! of three kinds are applied: a second `Created`, a stale Get or List after a `Created`, and a
-//! Get after an Ambiguous put that disagrees with the others on whether it landed. The reference
-//! checks only the three rules those corruptions break, and must agree with `check` on
-//! pass/fail. Over all cases both verdicts and every corruption kind must occur often.
+//! or not, Transient puts that do not land, deletes (Ok, Ambiguous that either land or not, and
+//! Transient), Gets (some failing, some overlapping a Created put and free to see it or not) and
+//! Lists. That trace is consistent; then zero to two corruptions of four kinds are applied: a
+//! second `Created`, a stale Get or List after a `Created`, a Get after an Ambiguous put that
+//! disagrees with the others on whether it landed, and a Get that sees a key again after a
+//! delete returned Ok. The reference cuts each key's history into intervals at the deletes that
+//! took effect (trying both readings of every Ambiguous delete) and checks a handful of rules
+//! inside each interval; it must agree with `check` on pass/fail. Over all cases both verdicts
+//! and every corruption kind must occur often.
 //!
 //! Case count: `checker_agrees_with_reference` 512.
 use bytes::Bytes;
-use cambiumdb_core::conformance::{check, TraceEvent};
+use cambiumdb_core::conformance::{check, TraceEvent, MAX_AMBIGUOUS_DELETES};
 use cambiumdb_core::storage::{
     Key, PutOutcome, StorageError, StorageRequest as Rq, StorageResponse as Rs,
 };
@@ -40,7 +43,18 @@ enum PutKind {
 }
 
 #[derive(Debug, Clone)]
+enum DelKind {
+    Honest,
+    Ambiguous { lands: bool },
+    Transient,
+}
+
+#[derive(Debug, Clone)]
 enum Step {
+    Delete {
+        key: usize,
+        kind: DelKind,
+    },
     Put {
         key: usize,
         kind: PutKind,
@@ -65,6 +79,7 @@ enum Corruption {
     DoubleCreated,
     Stale,
     FlipFlop,
+    Resurrect,
 }
 
 /// Skewed towards the first key so one key sees enough traffic for ambiguous windows.
@@ -79,6 +94,11 @@ fn step() -> impl Strategy<Value = Step> {
             2 => any::<bool>().prop_map(|lands| PutKind::Ambiguous { lands }),
             1 => Just(PutKind::Transient),
         ]).prop_map(|(key, kind)| Step::Put { key, kind }),
+        2 => (key_idx(), prop_oneof![
+            3 => Just(DelKind::Honest),
+            2 => any::<bool>().prop_map(|lands| DelKind::Ambiguous { lands }),
+            1 => Just(DelKind::Transient),
+        ]).prop_map(|(key, kind)| Step::Delete { key, kind }),
         4 => (key_idx(), any::<bool>(), any::<bool>())
             .prop_map(|(key, overlap, see)| Step::Get { key, overlap, see }),
         1 => key_idx().prop_map(|key| Step::GetFails { key }),
@@ -86,10 +106,11 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-const KINDS: [Corruption; 3] = [
+const KINDS: [Corruption; 4] = [
     Corruption::DoubleCreated,
     Corruption::Stale,
     Corruption::FlipFlop,
+    Corruption::Resurrect,
 ];
 
 fn corruption() -> impl Strategy<Value = (Corruption, Index)> {
@@ -100,6 +121,7 @@ fn corruption() -> impl Strategy<Value = (Corruption, Index)> {
             1 => Just(Corruption::DoubleCreated),
             1 => Just(Corruption::Stale),
             3 => Just(Corruption::FlipFlop),
+            3 => Just(Corruption::Resurrect),
         ],
         any::<Index>(),
     )
@@ -121,6 +143,7 @@ fn consistent_trace(steps: &[Step]) -> Vec<TraceEvent> {
     let mut store: [Option<Bytes>; 3] = [None, None, None];
     let mut trace: Vec<TraceEvent> = Vec::new();
     let mut prev_created: Option<(usize, Bytes)> = None;
+    let mut ambiguous_deletes = [0usize; 3];
     for (i, s) in steps.iter().enumerate() {
         let (start, end) = (10 * i as u64, 10 * i as u64 + 10);
         let mut created = None;
@@ -148,6 +171,36 @@ fn consistent_trace(steps: &[Step]) -> Vec<TraceEvent> {
                         bytes,
                     },
                     Rs::Put(outcome),
+                    start,
+                    end,
+                ));
+            }
+            Step::Delete { key: k, kind } => {
+                // The checker enumerates the readings of at most `MAX_AMBIGUOUS_DELETES`
+                // ambiguous deletes per key; beyond that a delete answers Ok.
+                let kind = match kind {
+                    DelKind::Ambiguous { .. } if ambiguous_deletes[*k] >= MAX_AMBIGUOUS_DELETES => {
+                        &DelKind::Honest
+                    }
+                    other => other,
+                };
+                let outcome = match kind {
+                    DelKind::Honest => {
+                        store[*k] = None;
+                        Ok(())
+                    }
+                    DelKind::Ambiguous { lands } => {
+                        ambiguous_deletes[*k] += 1;
+                        if *lands {
+                            store[*k] = None;
+                        }
+                        Err(StorageError::Ambiguous)
+                    }
+                    DelKind::Transient => Err(StorageError::Transient),
+                };
+                trace.push(ev(
+                    Rq::Delete { key: key(KEYS[*k]) },
+                    Rs::Delete(outcome),
                     start,
                     end,
                 ));
@@ -244,6 +297,12 @@ fn ambiguous_window(trace: &[TraceEvent], puts: &[PutView], a: &PutView, k: &Key
             )
         })
         .map(|p| p.start)
+        .chain(
+            trace
+                .iter()
+                .filter(|e| matches!(&e.req, Rq::Delete { key } if key == k) && e.start >= a.end)
+                .map(|e| e.start),
+        )
         .min();
     trace
         .iter()
@@ -254,49 +313,181 @@ fn ambiguous_window(trace: &[TraceEvent], puts: &[PutView], a: &PutView, k: &Key
         .collect()
 }
 
-/// The reference: per key, (R1) at most one Created; (R2) after a Created put ends, every Get
-/// of the key returns its bytes and every List covering the key contains it; (R3) the Gets in
-/// an Ambiguous put's window that return None or its bytes all agree on whether it landed.
+/// One call on a key, with the interval it falls in (the number of deletes read as effective
+/// that ended before it started). The generated traces are sequential, so this is exact.
+struct Call<'a> {
+    e: &'a TraceEvent,
+    seg: usize,
+}
+
+/// The reference. Per key it tries every reading of the Ambiguous deletes (each landed or not),
+/// cuts the key's calls into intervals at the deletes read as effective, and requires inside
+/// each interval: (R1) at most one Created; (R2) after a Created or AlreadyExists put ends,
+/// every Get returns bytes (the Created bytes, for a Created put) and every List covering the
+/// key contains it; (R3) the Gets in an Ambiguous put's window that return None or its bytes
+/// all agree on whether it landed; (R7) after a Get returned bytes or a List contained the key,
+/// later calls see it; (R9) after a delete, reads see the key only if some put started in that
+/// interval.
 fn reference_passes(trace: &[TraceEvent]) -> bool {
     KEYS.iter().all(|name| {
         let k = key(name);
-        let puts = puts_of(trace, &k);
-        let created: Vec<&PutView> = puts
+        let deletes: Vec<(&TraceEvent, bool)> = trace
             .iter()
-            .filter(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
-            .collect();
-        let r1 = created.len() <= 1;
-        let r2 = created.iter().all(|c| {
-            trace.iter().filter(|e| e.start >= c.end).all(|e| {
-                if let Some(got) = successful_get(e, &k) {
-                    return got.as_ref() == Some(c.bytes);
-                }
-                match (&e.req, &e.resp) {
-                    (Rq::List { prefix }, Rs::List(Ok(keys)))
-                        if name.starts_with(prefix.as_str()) =>
-                    {
-                        keys.contains(&k)
-                    }
-                    _ => true,
-                }
+            .filter_map(|e| match (&e.req, &e.resp) {
+                (Rq::Delete { key }, Rs::Delete(r)) if *key == k => match r {
+                    Ok(()) => Some((e, true)),
+                    Err(StorageError::Ambiguous) => Some((e, false)),
+                    Err(_) => None,
+                },
+                _ => None,
             })
-        });
-        let r3 = puts
-            .iter()
-            .filter(|p| matches!(p.outcome, Err(StorageError::Ambiguous)))
-            .all(|a| {
-                let landed: BTreeSet<bool> = ambiguous_window(trace, &puts, a, &k)
-                    .into_iter()
-                    .filter_map(|i| match successful_get(&trace[i], &k).unwrap() {
-                        None => Some(false),
-                        Some(b) if b == a.bytes => Some(true),
-                        Some(_) => None,
-                    })
-                    .collect();
-                landed.len() <= 1
-            });
-        r1 && r2 && r3
+            .collect();
+        let uncertain: Vec<usize> = (0..deletes.len()).filter(|&i| !deletes[i].1).collect();
+        (0u32..1 << uncertain.len()).any(|mask| {
+            let effective: Vec<Instant> = deletes
+                .iter()
+                .enumerate()
+                .filter(|(i, (_, sure))| {
+                    *sure
+                        || uncertain
+                            .iter()
+                            .position(|u| u == i)
+                            .is_some_and(|bit| mask >> bit & 1 == 1)
+                })
+                .map(|(_, (e, _))| e.end)
+                .collect();
+            interval_rules_hold(trace, &k, name, &effective)
+        })
     })
+}
+
+fn interval_rules_hold(trace: &[TraceEvent], k: &Key, name: &str, effective: &[Instant]) -> bool {
+    let seg_of = |t: Instant| effective.iter().filter(|d| **d <= t).count();
+    let calls: Vec<Call> = trace
+        .iter()
+        .filter(|e| match (&e.req, &e.resp) {
+            (Rq::PutIfAbsent { key, .. }, _) | (Rq::Get { key, .. }, _) => key == k,
+            (Rq::List { prefix }, _) => name.starts_with(prefix.as_str()),
+            _ => false,
+        })
+        .map(|e| Call {
+            e,
+            seg: seg_of(e.start),
+        })
+        .collect();
+    fn put_of<'a>(c: &Call<'a>) -> Option<(&'a Bytes, &'a Result<PutOutcome, StorageError>)> {
+        match (&c.e.req, &c.e.resp) {
+            (Rq::PutIfAbsent { bytes, .. }, Rs::Put(r)) => Some((bytes, r)),
+            _ => None,
+        }
+    }
+    // What a successful read says about the key: Some(Some(bytes)) / Some(None) for a Get,
+    // and for a List whether it holds the key.
+    let sees = |c: &Call| match (&c.e.req, &c.e.resp) {
+        (Rq::Get { .. }, Rs::Get(Ok(got))) => Some(got.is_some()),
+        (Rq::List { .. }, Rs::List(Ok(keys))) => Some(keys.contains(k)),
+        _ => None,
+    };
+    let get_bytes = |c: &Call| match &c.e.resp {
+        Rs::Get(Ok(got)) => got.clone(),
+        _ => None,
+    };
+    let last_seg = effective.len();
+    for seg in 0..=last_seg {
+        let here: Vec<&Call> = calls.iter().filter(|c| c.seg == seg).collect();
+        let puts: Vec<&&Call> = here.iter().filter(|c| put_of(c).is_some()).collect();
+        // R1
+        let created = |c: &&&Call| matches!(put_of(c), Some((_, Ok(PutOutcome::Created))));
+        if puts.iter().filter(|c| created(c)).count() > 1 {
+            return false;
+        }
+        for p in &puts {
+            let (bytes, outcome) = put_of(p).unwrap();
+            let exact = matches!(outcome, Ok(PutOutcome::Created));
+            if !exact && !matches!(outcome, Ok(PutOutcome::AlreadyExists)) {
+                continue;
+            }
+            // R2
+            for c in here.iter().filter(|c| c.e.start >= p.e.end) {
+                match sees(c) {
+                    Some(false) => return false,
+                    Some(true) if exact && matches!(c.e.req, Rq::Get { .. }) => {
+                        if get_bytes(c).as_ref() != Some(bytes) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // R3
+        for a in puts
+            .iter()
+            .filter(|c| matches!(put_of(c), Some((_, Err(StorageError::Ambiguous)))))
+        {
+            let a_bytes = put_of(a).unwrap().0;
+            let window_end = puts
+                .iter()
+                .filter(|p| p.e.start >= a.e.end)
+                .filter(|p| {
+                    matches!(
+                        put_of(p),
+                        Some((_, Ok(PutOutcome::Created) | Err(StorageError::Ambiguous)))
+                    )
+                })
+                .map(|p| p.e.start)
+                .chain(
+                    trace
+                        .iter()
+                        .filter(|e| matches!(&e.req, Rq::Delete { key } if key == k))
+                        .filter(|e| effective.contains(&e.end) && e.start >= a.e.end)
+                        .map(|e| e.start),
+                )
+                .min();
+            let landed: BTreeSet<bool> = here
+                .iter()
+                .filter(|c| matches!(c.e.req, Rq::Get { .. }) && sees(c).is_some())
+                .filter(|c| c.e.start >= a.e.end && window_end.is_none_or(|w| c.e.end <= w))
+                .filter_map(|c| match get_bytes(c) {
+                    None => Some(false),
+                    Some(b) if b == *a_bytes => Some(true),
+                    Some(_) => None,
+                })
+                .collect();
+            if landed.len() > 1 {
+                return false;
+            }
+        }
+        // R7
+        for obs in here.iter().filter(|c| sees(c) == Some(true)) {
+            if here
+                .iter()
+                .any(|c| c.e.start >= obs.e.end && sees(c) == Some(false))
+            {
+                return false;
+            }
+        }
+        // R9
+        if seg > 0 {
+            for c in here.iter().filter(|c| sees(c) == Some(true)) {
+                let put_started = puts.iter().any(|p| {
+                    p.e.start <= c.e.end
+                        && matches!(
+                            put_of(p),
+                            Some((
+                                _,
+                                Ok(PutOutcome::Created | PutOutcome::AlreadyExists)
+                                    | Err(StorageError::Ambiguous)
+                            ))
+                        )
+                });
+                if !put_started {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn set_get(e: &mut TraceEvent, got: Option<Bytes>) {
@@ -340,6 +531,40 @@ fn corrupt(
                     }
                 }
             }
+            Corruption::Resurrect => {
+                // A successful full Get of None after an Ok delete, with no put to the key
+                // that could explain the key coming back.
+                let any_created = puts
+                    .iter()
+                    .any(|p| matches!(p.outcome, Ok(PutOutcome::Created)));
+                for (i, e) in trace.iter().enumerate() {
+                    if !any_created || !matches!(successful_get(e, &k), Some(None)) {
+                        continue;
+                    }
+                    let Rq::Get { range: None, .. } = &e.req else {
+                        continue;
+                    };
+                    let after_delete = trace.iter().filter(|d| {
+                        matches!(&d.req, Rq::Delete { key } if *key == k)
+                            && matches!(d.resp, Rs::Delete(Ok(())))
+                            && d.end <= e.start
+                    });
+                    let explained = |d: &TraceEvent| {
+                        puts.iter().any(|p| {
+                            p.end > d.start
+                                && p.start <= e.end
+                                && matches!(
+                                    p.outcome,
+                                    Ok(PutOutcome::Created | PutOutcome::AlreadyExists)
+                                        | Err(StorageError::Ambiguous)
+                                )
+                        })
+                    };
+                    if after_delete.into_iter().any(|d| !explained(d)) {
+                        targets.push((i, ki, None));
+                    }
+                }
+            }
             Corruption::FlipFlop => {
                 for a in puts
                     .iter()
@@ -373,6 +598,13 @@ fn corrupt(
             Rs::List(Ok(keys)) => keys.retain(|x| x != &k),
             _ => set_get(&mut trace[i], None),
         },
+        Corruption::Resurrect => {
+            let bytes = puts_of(trace, &k)
+                .iter()
+                .find(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
+                .map(|p| p.bytes.clone());
+            set_get(&mut trace[i], bytes);
+        }
         Corruption::FlipFlop => {
             let a = amb.unwrap();
             windows.insert(a);
@@ -396,6 +628,7 @@ fn checker_agrees_with_reference() {
     let passes = AtomicUsize::new(0);
     let fails = AtomicUsize::new(0);
     let applied = [
+        AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -426,8 +659,8 @@ fn checker_agrees_with_reference() {
             // Each requested corruption falls back to the next kind when it has no target.
             for (c, sel) in corruptions {
                 let start = KINDS.iter().position(|k| *k == c).unwrap();
-                if let Some(k) = (0..3)
-                    .map(|j| KINDS[(start + j) % 3])
+                if let Some(k) = (0..KINDS.len())
+                    .map(|j| KINDS[(start + j) % KINDS.len()])
                     .find(|k| corrupt(&mut trace, *k, sel, &mut windows))
                 {
                     applied[k as usize].fetch_add(1, Ordering::Relaxed);
@@ -450,7 +683,10 @@ fn checker_agrees_with_reference() {
         p * 5 >= n && f * 5 >= n,
         "verdicts too lopsided: {p} pass, {f} fail"
     );
-    for (kind, count) in ["DoubleCreated", "Stale", "FlipFlop"].iter().zip(&applied) {
+    for (kind, count) in ["DoubleCreated", "Stale", "FlipFlop", "Resurrect"]
+        .iter()
+        .zip(&applied)
+    {
         let count = count.load(Ordering::Relaxed);
         assert!(count * 32 >= n, "{kind} applied only {count} times");
     }

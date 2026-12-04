@@ -244,6 +244,7 @@ impl Storage for LocalFsStorage {
             }
             StorageRequest::Get { key, range } => StorageResponse::Get(this.get(&key, &range)),
             StorageRequest::List { prefix } => StorageResponse::List(this.list(&prefix)),
+            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
         })
         .await;
         joined.unwrap_or_else(|e| {

@@ -268,6 +268,7 @@ impl Storage for S3Storage {
             }
             StorageRequest::Get { key, range } => StorageResponse::Get(self.get(&key, range).await),
             StorageRequest::List { prefix } => StorageResponse::List(self.list(&prefix).await),
+            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
         }
     }
 }

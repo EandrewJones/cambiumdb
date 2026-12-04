@@ -56,6 +56,9 @@ fn list(prefix: &str, keys: &[&str], s: u64, e: u64) -> TraceEvent {
         e,
     )
 }
+fn del(key: &str, out: Result<(), StorageError>, s: u64, e: u64) -> TraceEvent {
+    ev(Rq::Delete { key: k(key) }, Rs::Delete(out), s, e)
+}
 const C: Result<PutOutcome, StorageError> = Ok(PutOutcome::Created);
 
 #[test]
@@ -281,4 +284,189 @@ fn observed_by_get_then_missing_or_changed_violates_property_7() {
         get("p/a", None, Some(b"y"), 6, 7),
     ];
     assert_eq!(check(&t).unwrap_err().property, 7);
+}
+
+const AMB: Result<(), StorageError> = Err(StorageError::Ambiguous);
+
+#[test]
+fn delete_missing_ok_required() {
+    // Property 8: a missing key deletes Ok; a permanent error for it is a violation.
+    let t = vec![del("p/a", Ok(()), 0, 1), del("p/a", Ok(()), 2, 3)];
+    assert_eq!(check(&t), Ok(()));
+    let t = vec![del("p/a", Err(StorageError::Permanent("nf".into())), 0, 1)];
+    assert_eq!(check(&t).unwrap_err().property, 8);
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        del("p/a", Err(StorageError::Permanent("nf".into())), 4, 5),
+    ];
+    assert_eq!(
+        check(&t),
+        Ok(()),
+        "the key was put once, so a real error is plausible"
+    );
+    // Transient and Ambiguous failures carry no verdict.
+    let t = vec![
+        del("p/a", Err(StorageError::Transient), 0, 1),
+        del("p/a", AMB, 2, 3),
+    ];
+    assert_eq!(check(&t), Ok(()));
+}
+
+#[test]
+fn get_after_delete_sees_none() {
+    // Property 9.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        get("p/a", None, None, 4, 5),
+        list("p/", &[], 4, 5),
+    ];
+    assert_eq!(check(&t), Ok(()));
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        get("p/a", None, Some(b"x"), 4, 5),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 9);
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        list("p/", &["p/a"], 4, 5),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 9);
+    // A get that overlaps the delete may still see the key.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 6),
+        get("p/a", None, Some(b"x"), 3, 4),
+    ];
+    assert_eq!(check(&t), Ok(()));
+}
+
+#[test]
+fn recreate_after_delete_allowed() {
+    // Property 1 holds across a delete: a second Created needs a delete between.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        put("p/a", b"y", C, 4, 5),
+        get("p/a", None, Some(b"y"), 6, 7),
+        get("p/a", Some(0..1), Some(b"y"), 6, 7),
+        list("p/", &["p/a"], 6, 7),
+    ];
+    assert_eq!(check(&t), Ok(()));
+    // Without the delete it is two Created.
+    let t = vec![put("p/a", b"x", C, 0, 1), put("p/a", b"y", C, 4, 5)];
+    assert_eq!(check(&t).unwrap_err().property, 1);
+    // The delete must be between them, not before both.
+    let t = vec![
+        del("p/a", Ok(()), 0, 1),
+        put("p/a", b"x", C, 2, 3),
+        put("p/a", b"y", C, 4, 5),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 1);
+    // After the recreate, the old bytes are gone.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        put("p/a", b"y", C, 4, 5),
+        get("p/a", None, Some(b"x"), 6, 7),
+    ];
+    assert!(check(&t).is_err());
+    // A put that already existed before the delete is a stale None after it is recreated.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        put("p/a", b"y", C, 4, 5),
+        get("p/a", None, None, 6, 7),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 2);
+}
+
+#[test]
+fn visibility_until_delete() {
+    // Property 7 stops at a delete, and resumes after the recreate.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        get("p/a", None, Some(b"x"), 2, 3),
+        del("p/a", Ok(()), 4, 5),
+        get("p/a", None, None, 6, 7),
+        list("p/", &[], 6, 7),
+    ];
+    assert_eq!(check(&t), Ok(()));
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        list("p/", &["p/a"], 2, 3),
+        del("p/a", Ok(()), 4, 5),
+        put("p/a", b"y", C, 6, 20),
+        get("p/a", None, Some(b"y"), 8, 9),
+        get("p/a", None, None, 10, 11),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 7);
+}
+
+#[test]
+fn delete_touches_other_key() {
+    // Property 10.
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        put("p/b", b"y", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        get("p/b", None, Some(b"y"), 4, 5),
+        list("p/", &["p/b"], 4, 5),
+    ];
+    assert_eq!(check(&t), Ok(()));
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        put("p/b", b"y", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        get("p/b", None, None, 4, 5),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 10);
+    let t = vec![
+        put("p/a", b"x", C, 0, 1),
+        put("p/b", b"y", C, 0, 1),
+        del("p/a", Ok(()), 2, 3),
+        list("p/", &["p/a"], 4, 5),
+    ];
+    // p/a is stale (9) and p/b is missing (10); the first violation found is reported.
+    assert!(matches!(check(&t).unwrap_err().property, 9 | 10));
+}
+
+#[test]
+fn ambiguous_delete_accepts_either_reading() {
+    let base = |gets: Vec<TraceEvent>| {
+        let mut t = vec![put("p/a", b"x", C, 0, 1), del("p/a", AMB, 2, 3)];
+        t.extend(gets);
+        t
+    };
+    // Did not take effect.
+    assert_eq!(
+        check(&base(vec![get("p/a", None, Some(b"x"), 4, 5)])),
+        Ok(())
+    );
+    // Took effect.
+    assert_eq!(check(&base(vec![get("p/a", None, None, 4, 5)])), Ok(()));
+    assert_eq!(check(&base(vec![list("p/", &[], 4, 5)])), Ok(()));
+    // Not both: the delete either happened or it did not.
+    let t = base(vec![
+        get("p/a", None, None, 4, 5),
+        get("p/a", None, Some(b"x"), 6, 7),
+    ]);
+    assert!(check(&t).is_err());
+    let t = base(vec![
+        get("p/a", None, Some(b"x"), 4, 5),
+        get("p/a", None, None, 6, 7),
+    ]);
+    assert!(check(&t).is_err());
+    // A second Created is explained only by the delete having landed, and then the reads
+    // before it must be None.
+    let mut t = base(vec![]);
+    t.push(put("p/a", b"y", C, 4, 5));
+    assert_eq!(check(&t), Ok(()));
+    t.push(get("p/a", None, Some(b"y"), 6, 7));
+    assert_eq!(check(&t), Ok(()));
+    t.push(get("p/a", None, Some(b"x"), 8, 9));
+    assert!(check(&t).is_err());
 }

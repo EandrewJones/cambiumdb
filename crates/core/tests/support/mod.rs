@@ -266,6 +266,10 @@ impl ScriptedStorage {
                 });
                 StorageResponse::Get(Ok(got))
             }
+            StorageRequest::Delete { key } => {
+                self.objects.remove(key);
+                StorageResponse::Delete(Ok(()))
+            }
             StorageRequest::List { prefix } => {
                 // Unordered by contract: answer in reverse key order to catch order assumptions.
                 let mut keys: Vec<Key> = self

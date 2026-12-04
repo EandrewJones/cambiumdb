@@ -33,6 +33,10 @@ impl Storage for MemoryStorage {
             StorageRequest::Get { key, range } => StorageResponse::Get(Ok(objects
                 .get(&key)
                 .map(|b| b.slice_ref(slice_range(b, &range))))),
+            StorageRequest::Delete { key } => {
+                objects.remove(&key);
+                StorageResponse::Delete(Ok(()))
+            }
             StorageRequest::List { prefix } => StorageResponse::List(Ok(objects
                 .keys()
                 .filter(|k| k.as_str().starts_with(prefix.as_str()))

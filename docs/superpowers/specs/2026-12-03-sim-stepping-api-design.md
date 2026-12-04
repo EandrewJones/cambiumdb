@@ -164,9 +164,9 @@ pub enum Event {
     Quiesced { reason: QuiesceReason },                 // drained | step_cap | violation
     Finished { ok: bool, hit_step_cap: bool },
 }
-// ReqOp: put | get | list.  KeyClass: epoch | log | ckpt | blob | other.
+// ReqOp: put | get | list | delete.  KeyClass: epoch | log | ckpt | blob | other.
 // FaultName: none | lands_but_ambiguous | ambiguous_not_landed | transient | stall | corrupt_checkpoint.
-// ReplyResult (tag "result"): created | already_exists | found { bytes } | not_found | listed { keys }
+// ReplyResult (tag "result"): created | already_exists | found { bytes } | not_found | listed { keys } | deleted
 //   | ambiguous { landed: bool } | transient.  A corrupted checkpoint replies `created`, with planned_fault telling why.
 //   Flattened into reply: {"kind": "reply", …, "result": "ambiguous", "landed": true}.
 // AckOutcome: committed | conflict | not_committed | unknown | expired.  `expired` (issue #9): the op id's

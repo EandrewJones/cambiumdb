@@ -249,6 +249,7 @@ impl State {
                 });
                 StorageResponse::Get(Ok(got))
             }
+            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
             StorageRequest::List { prefix } => StorageResponse::List(Ok(self
                 .storage
                 .keys()
@@ -364,6 +365,7 @@ impl OwnerModel {
             StorageRequest::PutIfAbsent { .. } => StorageResponse::Put(Err(e)),
             StorageRequest::Get { .. } => StorageResponse::Get(Err(e)),
             StorageRequest::List { .. } => StorageResponse::List(Err(e)),
+            StorageRequest::Delete { .. } => StorageResponse::Delete(Err(e)),
         };
         let resp = match kind {
             RespondKind::Normal => state.answer(&request),

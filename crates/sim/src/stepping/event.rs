@@ -35,6 +35,7 @@ pub enum ReqOp {
     Put,
     Get,
     List,
+    Delete,
 }
 
 /// What a storage key names.
@@ -70,6 +71,7 @@ pub enum ReplyResult {
     Found { bytes: u32 },
     NotFound,
     Listed { keys: Vec<String> },
+    Deleted,
     Ambiguous { landed: bool },
     Transient,
 }

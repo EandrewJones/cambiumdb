@@ -46,12 +46,21 @@ struct PutAttempt<'a> {
     idx: usize,
 }
 
-/// Check a trace of storage calls against the six conformance properties (spec section 5.2).
+/// Check a trace of storage calls against the ten conformance properties (spec section 5.2 and
+/// the compaction-retention spec section 1.3).
 ///
 /// Pure: it looks only at the events and their start and end times. Two calls are concurrent
 /// when their intervals overlap; a call is "after" another only when its `start` is at or after
 /// the other's `end`. Calls that failed with an error carry no information, except that an
-/// `Ambiguous` put may or may not have taken effect (property 6).
+/// `Ambiguous` put may or may not have taken effect (property 6), and an `Ambiguous` delete may
+/// or may not have split the key's history into two intervals.
+///
+/// A key's history is cut into intervals by the `Delete`s that took effect. Properties 1, 2, 5
+/// and 7 hold within an interval. An `Ok` delete takes effect somewhere in its call. An
+/// `Ambiguous` delete is read both ways: the trace passes when some reading of each key's
+/// ambiguous deletes explains all of that key's calls. (A key with more than
+/// [`MAX_AMBIGUOUS_DELETES`] ambiguous deletes is not checked for its delete-sensitive
+/// properties: the readings are exponential, and skipping can only miss a violation.)
 pub fn check(trace: &[TraceEvent]) -> Result<(), Violation> {
     check_events(trace)
 }
@@ -77,7 +86,108 @@ pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), 
     check_events(&kept)
 }
 
+/// The most ambiguous deletes of one key whose readings the checker enumerates.
+pub const MAX_AMBIGUOUS_DELETES: usize = 10;
+
+/// A delete that took effect (or is read as having), as its call interval.
+type Span = (Instant, Instant);
+
+/// Everything the property checks need to know about deletes, for one reading.
+struct Deletes {
+    /// Per key, the deletes read as having taken effect.
+    effective: BTreeMap<Key, Vec<Span>>,
+    /// Every delete that may have removed something (`Ok` or `Ambiguous`), for property 10.
+    any: Vec<(Key, Span)>,
+}
+
+impl Deletes {
+    fn of(&self, key: &Key) -> &[Span] {
+        self.effective.get(key).map_or(&[], |v| v.as_slice())
+    }
+
+    /// Whether a delete of `key` could have taken effect after something that began at `lo` and
+    /// before something that ended at `hi`.
+    fn between(&self, key: &Key, lo: Instant, hi: Instant) -> bool {
+        self.of(key).iter().any(|d| d.1 > lo && d.0 < hi)
+    }
+
+    /// The property to report for a key that vanished without a delete of its own: another
+    /// key's delete in the window means that delete took it (10).
+    fn blame(&self, key: &Key, prop: u8, lo: Instant, hi: Instant) -> u8 {
+        let touched = self
+            .any
+            .iter()
+            .any(|(k, d)| k != key && d.1 > lo && d.0 < hi);
+        if touched && self.of(key).is_empty() {
+            10
+        } else {
+            prop
+        }
+    }
+}
+
 fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
+    let mut ok: BTreeMap<Key, Vec<Span>> = BTreeMap::new();
+    let mut ambiguous: BTreeMap<Key, Vec<Span>> = BTreeMap::new();
+    let mut any = Vec::new();
+    for e in trace {
+        let (StorageRequest::Delete { key }, StorageResponse::Delete(r)) = (&e.req, &e.resp) else {
+            continue;
+        };
+        match r {
+            Ok(()) => ok.entry(key.clone()).or_default().push((e.start, e.end)),
+            Err(StorageError::Ambiguous) => ambiguous
+                .entry(key.clone())
+                .or_default()
+                .push((e.start, e.end)),
+            Err(_) => continue,
+        }
+        any.push((key.clone(), (e.start, e.end)));
+    }
+    let mut deletes = Deletes { effective: ok, any };
+    // Keys are independent (a violation names the one key whose calls it is about), so pick
+    // each key's reading on its own: the first one that leaves that key without a violation.
+    let mut unchecked: BTreeSet<Key> = BTreeSet::new();
+    for (key, spans) in &ambiguous {
+        if spans.len() > MAX_AMBIGUOUS_DELETES {
+            unchecked.insert(key.clone());
+            continue;
+        }
+        let base = deletes.effective.get(key).cloned().unwrap_or_default();
+        let mut chosen = base.clone();
+        for mask in 0u32..(1 << spans.len()) {
+            let mut reading = base.clone();
+            reading.extend(
+                spans
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask >> i & 1 == 1)
+                    .map(|(_, s)| *s),
+            );
+            deletes.effective.insert(key.clone(), reading.clone());
+            if !find_violations(trace, &deletes)
+                .iter()
+                .any(|(k, _)| k == key)
+            {
+                chosen = reading;
+                break;
+            }
+        }
+        deletes.effective.insert(key.clone(), chosen);
+    }
+    match find_violations(trace, &deletes)
+        .into_iter()
+        .find(|(k, _)| !unchecked.contains(k))
+    {
+        Some((_, v)) => Err(v),
+        None => Ok(()),
+    }
+}
+
+/// Every violation under one reading of the deletes, in the order the checks found them, each
+/// with the key whose calls it is about.
+fn find_violations(trace: &[TraceEvent], deletes: &Deletes) -> Vec<(Key, Violation)> {
+    let mut out: Vec<(Key, Violation)> = Vec::new();
     let mut puts: BTreeMap<&Key, Vec<PutAttempt>> = BTreeMap::new();
     for (idx, e) in trace.iter().enumerate() {
         if let (StorageRequest::PutIfAbsent { key, bytes }, StorageResponse::Put(outcome)) =
@@ -95,17 +205,48 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
     let no_puts = Vec::new();
     let puts_of = |key: &Key| puts.get(key).unwrap_or(&no_puts);
 
-    // Property 1.
+    // Property 8: a delete of a key that no put had started on cannot fail permanently.
+    for e in trace {
+        if let (
+            StorageRequest::Delete { key },
+            StorageResponse::Delete(Err(StorageError::Permanent(m))),
+        ) = (&e.req, &e.resp)
+        {
+            if !puts_of(key).iter().any(|p| p.start <= e.end) {
+                out.push((
+                    key.clone(),
+                    violation(
+                        8,
+                        format!("delete of missing key {} failed: {m}", key.as_str()),
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Property 1: two Created puts need a delete between them.
     for (key, attempts) in &puts {
-        let n = attempts
+        let created: Vec<&PutAttempt> = attempts
             .iter()
             .filter(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
-            .count();
-        if n > 1 {
-            return Err(violation(
-                1,
-                format!("{n} puts returned Created for key {}", key.as_str()),
-            ));
+            .collect();
+        'pairs: for (i, p) in created.iter().enumerate() {
+            for q in &created[i + 1..] {
+                if !deletes.between(key, p.start, q.end) && !deletes.between(key, q.start, p.end) {
+                    out.push((
+                        (*key).clone(),
+                        violation(
+                            1,
+                            format!(
+                                "{} puts returned Created for key {} with no delete between",
+                                created.len(),
+                                key.as_str()
+                            ),
+                        ),
+                    ));
+                    break 'pairs;
+                }
+            }
         }
     }
 
@@ -113,27 +254,44 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
         match (&e.req, &e.resp) {
             (StorageRequest::Get { key, range }, StorageResponse::Get(Ok(got))) => {
                 let attempts = puts_of(key);
-                let created = attempts
+                // Created puts that may still hold the key: started, and not deleted since.
+                let alive: Vec<&PutAttempt> = attempts
                     .iter()
-                    .find(|p| matches!(p.outcome, Ok(PutOutcome::Created)));
+                    .filter(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
+                    .filter(|p| p.start < e.end)
+                    .filter(|p| {
+                        !deletes
+                            .of(key)
+                            .iter()
+                            .any(|d| d.0 >= p.end && d.1 <= e.start)
+                    })
+                    .collect();
+                let created = alive.first().copied();
                 let prop = if range.is_some() { 4 } else { 2 };
                 // Properties 2 and 4: content matches the created bytes, whenever observed.
-                if let (Some(c), Some(b)) = (created, got) {
-                    let want = slice_range(c.bytes, range);
-                    if b.as_ref() != want {
-                        return Err(violation(
-                            prop,
-                            format!(
-                                "Get of {} range {:?} returned {:?}, expected {:?}",
-                                key.as_str(),
-                                range,
-                                b,
-                                want
+                if let (Some(_), Some(b)) = (created, got) {
+                    if !alive
+                        .iter()
+                        .any(|c| b.as_ref() == slice_range(c.bytes, range))
+                    {
+                        let want = slice_range(created.unwrap().bytes, range);
+                        out.push((
+                            key.clone(),
+                            violation(
+                                prop,
+                                format!(
+                                    "Get of {} range {:?} returned {:?}, expected {:?}",
+                                    key.as_str(),
+                                    range,
+                                    b,
+                                    want
+                                ),
                             ),
                         ));
+                        continue;
                     }
                 }
-                // Property 2: visible once a put has completed.
+                // Property 2: visible once a put has completed (unless a delete could follow it).
                 if got.is_none() {
                     if let Some(p) = attempts.iter().find(|p| {
                         p.end <= e.start
@@ -141,20 +299,45 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
                                 p.outcome,
                                 Ok(PutOutcome::Created) | Ok(PutOutcome::AlreadyExists)
                             )
+                            && !deletes.between(key, p.start, e.end)
                     }) {
-                        return Err(violation(
-                            2,
-                            format!(
-                                "Get of {} returned None after a completed put ended at {}",
-                                key.as_str(),
-                                p.end.0
+                        out.push((
+                            key.clone(),
+                            violation(
+                                deletes.blame(key, 2, p.start, e.end),
+                                format!(
+                                    "Get of {} returned None after a completed put ended at {}",
+                                    key.as_str(),
+                                    p.end.0
+                                ),
                             ),
                         ));
+                        continue;
                     }
                 }
-                // Property 5: bytes must come from some put to this key that had started.
-                // (An ambiguous put before this Get is judged under property 6 instead.)
                 if let Some(b) = got {
+                    // Property 9: after a delete returned, the key stays gone until a later put.
+                    if let Some(d) = deletes
+                        .of(key)
+                        .iter()
+                        .find(|d| d.1 <= e.start && !later_put(attempts, d.0, e.end))
+                    {
+                        out.push((
+                            key.clone(),
+                            violation(
+                                9,
+                                format!(
+                                    "Get of {} returned {} bytes after a delete ended at {} with no later put",
+                                    key.as_str(),
+                                    b.len(),
+                                    d.1 .0
+                                ),
+                            ),
+                        ));
+                        continue;
+                    }
+                    // Property 5: bytes must come from some put to this key that had started.
+                    // (An ambiguous put before this Get is judged under property 6 instead.)
                     let stores = |p: &&PutAttempt| {
                         matches!(
                             p.outcome,
@@ -171,17 +354,21 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
                     let ambiguous_before = attempts.iter().any(|p| {
                         matches!(p.outcome, Err(StorageError::Ambiguous)) && p.end <= e.start
                     });
-                    // With no Created put, an AlreadyExists answer means unseen bytes pre-existed.
+                    // With no live Created put, an AlreadyExists answer means unseen bytes
+                    // pre-existed.
                     let preexisting = created.is_none()
                         && started
                             .iter()
                             .any(|p| matches!(p.outcome, Ok(PutOutcome::AlreadyExists)));
                     if !matched && !ambiguous_before && !preexisting {
-                        return Err(violation(
-                            5,
-                            format!(
-                                "Get of {} returned bytes that no put to it wrote",
-                                key.as_str()
+                        out.push((
+                            key.clone(),
+                            violation(
+                                5,
+                                format!(
+                                    "Get of {} returned bytes that no put to it wrote",
+                                    key.as_str()
+                                ),
                             ),
                         ));
                     }
@@ -192,30 +379,61 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
                     if !key.as_str().starts_with(prefix.as_str()) || keys.contains(key) {
                         continue;
                     }
-                    for p in attempts.iter().filter(|p| p.end <= e.start) {
+                    for p in attempts
+                        .iter()
+                        .filter(|p| p.end <= e.start && !deletes.between(key, p.start, e.end))
+                    {
                         match p.outcome {
                             Ok(PutOutcome::Created) => {
-                                return Err(violation(
-                                    2,
-                                    format!(
-                                        "List {} omits created key {}",
-                                        prefix.as_str(),
-                                        key.as_str()
+                                out.push((
+                                    (*key).clone(),
+                                    violation(
+                                        deletes.blame(key, 2, p.start, e.end),
+                                        format!(
+                                            "List {} omits created key {}",
+                                            prefix.as_str(),
+                                            key.as_str()
+                                        ),
                                     ),
-                                ))
+                                ));
                             }
                             Ok(PutOutcome::AlreadyExists) => {
-                                return Err(violation(
-                                    3,
-                                    format!(
-                                        "List {} omits existing key {}",
-                                        prefix.as_str(),
-                                        key.as_str()
+                                out.push((
+                                    (*key).clone(),
+                                    violation(
+                                        deletes.blame(key, 3, p.start, e.end),
+                                        format!(
+                                            "List {} omits existing key {}",
+                                            prefix.as_str(),
+                                            key.as_str()
+                                        ),
                                     ),
-                                ))
+                                ));
                             }
                             Err(_) => {}
                         }
+                    }
+                }
+                // Property 9 for lists: a deleted key is not listed until a later put.
+                for key in keys {
+                    let attempts = puts_of(key);
+                    if let Some(d) = deletes
+                        .of(key)
+                        .iter()
+                        .find(|d| d.1 <= e.start && !later_put(attempts, d.0, e.end))
+                    {
+                        out.push((
+                            key.clone(),
+                            violation(
+                                9,
+                                format!(
+                                    "List {} contains {} after a delete ended at {} with no later put",
+                                    prefix.as_str(),
+                                    key.as_str(),
+                                    d.1 .0
+                                ),
+                            ),
+                        ));
                     }
                 }
             }
@@ -224,10 +442,10 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
     }
 
     // Property 6. After an ambiguous put A, Gets that start after it and end before the next
-    // Created or Ambiguous attempt could take effect must be all-None or all-exactly-A's bytes.
-    // Bytes of an earlier Created or Ambiguous put (a different object that may already hold the
-    // key) are also acceptable and do not count either way. Only Created or Ambiguous attempts
-    // can change what Gets see, so only they end the window.
+    // Created or Ambiguous attempt (or a delete) could take effect must be all-None or
+    // all-exactly-A's bytes. Bytes of an earlier Created or Ambiguous put (a different object
+    // that may already hold the key) are also acceptable and do not count either way. Only
+    // Created or Ambiguous attempts can change what Gets see, so only they end the window.
     for (key, attempts) in &puts {
         for a in attempts
             .iter()
@@ -244,6 +462,13 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
                 .filter(|p| p.idx != a.idx && p.end > a.start)
                 .filter(can_change)
                 .map(|p| p.start)
+                .chain(
+                    deletes
+                        .of(key)
+                        .iter()
+                        .filter(|d| d.1 > a.start)
+                        .map(|d| d.0),
+                )
                 .min();
             let earlier: Vec<&PutAttempt> = attempts
                 .iter()
@@ -263,28 +488,40 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
                 let present = match got {
                     None => false,
                     Some(b) if b.as_ref() == slice_range(a.bytes, range) => true,
-                    Some(b) if earlier.iter().any(|p| b.as_ref() == slice_range(p.bytes, range)) => {
+                    Some(b)
+                        if earlier
+                            .iter()
+                            .any(|p| b.as_ref() == slice_range(p.bytes, range)) =>
+                    {
                         continue
                     }
                     Some(_) => {
-                        return Err(violation(
-                            6,
-                            format!(
-                                "Get of {} after an ambiguous put returned bytes that are not the put's",
-                                key.as_str()
+                        out.push((
+                            (*key).clone(),
+                            violation(
+                                6,
+                                format!(
+                                    "Get of {} after an ambiguous put returned bytes that are not the put's",
+                                    key.as_str()
+                                ),
                             ),
-                        ))
+                        ));
+                        break;
                     }
                 };
                 match seen {
                     Some(prev) if prev != present => {
-                        return Err(violation(
-                            6,
-                            format!(
-                            "Gets of {} after an ambiguous put disagree on whether it took effect",
-                            key.as_str()
-                        ),
-                        ))
+                        out.push((
+                            (*key).clone(),
+                            violation(
+                                6,
+                                format!(
+                                    "Gets of {} after an ambiguous put disagree on whether it took effect",
+                                    key.as_str()
+                                ),
+                            ),
+                        ));
+                        break;
                     }
                     _ => seen = Some(present),
                 }
@@ -292,9 +529,9 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
         }
     }
 
-    // Property 7: monotonic visibility. Objects are create-only and never disappear, so once a
-    // Get returned bytes or a List contained the key, every call starting after that call ended
-    // must see the key too (a full Get must return the same bytes).
+    // Property 7: monotonic visibility. Objects are create-only, so until a delete of the key
+    // starts, once a Get returned bytes or a List contained the key, every call starting after
+    // that call ended must see the key too (a full Get must return the same bytes).
     for obs in trace {
         let (key, bytes): (&Key, Option<&Bytes>) = match (&obs.req, &obs.resp) {
             (StorageRequest::Get { key, range: None }, StorageResponse::Get(Ok(Some(b)))) => {
@@ -306,24 +543,47 @@ fn check_events(trace: &[TraceEvent]) -> Result<(), Violation> {
                     (&obs.req, &obs.resp)
                 {
                     for key in keys {
-                        check_monotonic(trace, obs, key, None)?;
+                        check_monotonic(trace, deletes, obs, key, None, &mut out);
                     }
                 }
                 continue;
             }
         };
-        check_monotonic(trace, obs, key, bytes)?;
+        check_monotonic(trace, deletes, obs, key, bytes, &mut out);
     }
-    Ok(())
+    out
+}
+
+/// Whether some put to the key could take effect after a delete that began at `after` and before
+/// a read that ended at `before`. An `AlreadyExists` answer counts: the object it found was put
+/// by someone this trace did not see.
+fn later_put(attempts: &[PutAttempt], after: Instant, before: Instant) -> bool {
+    attempts.iter().any(|p| {
+        p.end > after
+            && p.start <= before
+            && matches!(
+                p.outcome,
+                Ok(PutOutcome::Created)
+                    | Ok(PutOutcome::AlreadyExists)
+                    | Err(StorageError::Ambiguous)
+            )
+    })
 }
 
 fn check_monotonic(
     trace: &[TraceEvent],
+    deletes: &Deletes,
     obs: &TraceEvent,
     key: &Key,
     bytes: Option<&Bytes>,
-) -> Result<(), Violation> {
+    out: &mut Vec<(Key, Violation)>,
+) {
     for e in trace.iter().filter(|e| e.start >= obs.end) {
+        // A delete that could fall between the observation and this call explains anything.
+        if deletes.between(key, obs.start, e.end) {
+            continue;
+        }
+        let prop = deletes.blame(key, 7, obs.start, e.end);
         match (&e.req, &e.resp) {
             (StorageRequest::Get { key: k, range }, StorageResponse::Get(Ok(got))) if k == key => {
                 let bad = match (got, bytes) {
@@ -332,30 +592,37 @@ fn check_monotonic(
                     (Some(_), None) => false,
                 };
                 if bad {
-                    return Err(violation(
-                        7,
-                        format!(
-                            "Get of {} after it was already observed returned {:?}",
-                            key.as_str(),
-                            got
+                    out.push((
+                        key.clone(),
+                        violation(
+                            prop,
+                            format!(
+                                "Get of {} after it was already observed returned {:?}",
+                                key.as_str(),
+                                got
+                            ),
                         ),
                     ));
+                    return;
                 }
             }
             (StorageRequest::List { prefix }, StorageResponse::List(Ok(keys)))
                 if key.as_str().starts_with(prefix.as_str()) && !keys.contains(key) =>
             {
-                return Err(violation(
-                    7,
-                    format!(
-                        "List {} omits {} after it was already observed",
-                        prefix.as_str(),
-                        key.as_str()
+                out.push((
+                    key.clone(),
+                    violation(
+                        prop,
+                        format!(
+                            "List {} omits {} after it was already observed",
+                            prefix.as_str(),
+                            key.as_str()
+                        ),
                     ),
                 ));
+                return;
             }
             _ => {}
         }
     }
-    Ok(())
 }

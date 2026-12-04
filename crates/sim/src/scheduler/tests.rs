@@ -378,3 +378,27 @@ fn forced_corrupt_checkpoint_on_existing_key_is_inapplicable() {
         "{status:?}"
     );
 }
+
+/// A delete request maps to the `delete` op, names its key, and its Ok reply is `deleted`.
+/// (Nothing issues Delete yet; the sim storage model gains it later, so this checks the
+/// pure mappings only.)
+#[test]
+fn delete_maps_to_the_delete_op() {
+    let key = Key::new("ns/ckpt/00000000000000000001".to_owned()).unwrap();
+    let request = StorageRequest::Delete { key: key.clone() };
+    assert_eq!(request_op(&request), ReqOp::Delete);
+    assert_eq!(request_key(&request), &key);
+    assert_eq!(op_name(&request), "delete");
+    assert_eq!(
+        reply_result(&StorageResponse::Delete(Ok(())), Fault::None),
+        ReplyResult::Deleted
+    );
+    assert_eq!(
+        serde_json::to_value(ReqOp::Delete).unwrap(),
+        json!("delete")
+    );
+    assert_eq!(
+        serde_json::to_value(ReplyResult::Deleted).unwrap(),
+        json!({"result": "deleted"})
+    );
+}

@@ -246,6 +246,7 @@ impl StorageModel {
                 });
                 StorageResponse::Get(Ok(got))
             }
+            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
             StorageRequest::List { prefix } => {
                 let keys = self
                     .objects
@@ -285,5 +286,6 @@ fn transient(request: &StorageRequest) -> StorageResponse {
         StorageRequest::PutIfAbsent { .. } => StorageResponse::Put(Err(e)),
         StorageRequest::Get { .. } => StorageResponse::Get(Err(e)),
         StorageRequest::List { .. } => StorageResponse::List(Err(e)),
+        StorageRequest::Delete { .. } => StorageResponse::Delete(Err(e)),
     }
 }
