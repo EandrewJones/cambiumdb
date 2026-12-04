@@ -35,6 +35,10 @@ fn owner_config_defaults_match_spec() {
         ),
         (50_000, 8 << 20, 10_000, 16 << 10)
     );
+    assert_eq!(
+        (c.max_put_rate, c.target_ops_per_segment, c.window_max_us),
+        (None, None, 1_000_000)
+    );
     assert_eq!(c.op_deadline_us, 30_000_000);
     assert_eq!(
         c.checkpoint,

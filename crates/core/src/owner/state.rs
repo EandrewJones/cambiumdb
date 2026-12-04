@@ -199,9 +199,10 @@ pub(crate) struct Pacing {
     pub(crate) last_freeze: Option<Instant>,
     /// The previous `Submit`'s arrival; kept only with `target_ops_per_segment`.
     pub(crate) last_arrival: Option<Instant>,
-    /// An exponentially weighted estimate (new weight 1/4) of the arrival rate, in
-    /// thousandths of an op per second; 0 until two arrivals have been seen.
-    pub(crate) rate_milli_per_s: u64,
+    /// An exponentially weighted mean (new weight 1/16) of the gap between arrivals, in
+    /// nanoseconds; `None` until two arrivals have been seen. Averaging gaps, not rates, keeps
+    /// the estimate unbiased for irregular arrivals.
+    pub(crate) gap_ns: Option<u64>,
 }
 
 /// The batch accepting ops. Seqs are provisional here; they are assigned when it is frozen.

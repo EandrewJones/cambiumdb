@@ -363,7 +363,6 @@ impl Owner {
     }
 
     fn on_submit(&mut self, op: Op, tag: ClientTag) {
-        self.note_arrival();
         match self.phase {
             // Never opened: acked at once.
             Phase::Closed => {

@@ -141,7 +141,7 @@ impl Owner {
             // Frozen when the in-flight batch commits, not on a timer.
             return None;
         }
-        let full = self.building_full(&st.building);
+        let full = self.building_full(&st.building) || self.room_blocked();
         let due = st.building.due?;
         // A full batch freezes as soon as the rate cap allows, the rest at their window's end.
         Some(if full {
@@ -153,34 +153,36 @@ impl Owner {
 
     // ---- adaptive group commit ----------------------------------------------------------
 
-    /// Folds this submission's arrival into the rate estimate. Only with
+    /// With a rate cap, an op queued for room means the building batch should freeze as soon
+    /// as the cap allows, not wait out its window (the byte cap can overflow before the op cap).
+    fn room_blocked(&self) -> bool {
+        self.config.max_put_rate.is_some() && !self.queued_submits.is_empty()
+    }
+
+    /// Folds an op that reached the building batch into the arrival-gap estimate. Only with
     /// `target_ops_per_segment`, so that otherwise no state changes.
-    pub(super) fn note_arrival(&mut self) {
+    fn note_arrival(&mut self) {
         if self.config.target_ops_per_segment.is_none() {
             return;
         }
         let p = &mut self.pacing;
         if let Some(prev) = p.last_arrival {
-            // Instantaneous rate in milli-ops/s: 1e9 / gap in us; a zero gap counts as 1 us.
-            let gap = self.now.0.saturating_sub(prev.0).max(1);
-            let inst = 1_000_000_000 / gap;
-            p.rate_milli_per_s = if p.rate_milli_per_s == 0 {
-                inst
-            } else {
-                (3 * p.rate_milli_per_s + inst) / 4
-            };
+            let gap = self.now.0.saturating_sub(prev.0).saturating_mul(1_000);
+            p.gap_ns = Some(match p.gap_ns {
+                None => gap,
+                Some(g) => (g.saturating_mul(15).saturating_add(gap)) / 16,
+            });
         }
         p.last_arrival = Some(self.now);
     }
 
-    /// How long the first op of a batch waits: `window_us`, stretched to
-    /// `target / arrival rate` (capped at `window_max_us`) while ops are arriving.
+    /// How long the first op of a batch waits: `window_us`, stretched to `target` mean gaps
+    /// (capped at `window_max_us`) while ops are arriving.
     fn effective_window_us(&self) -> u64 {
         let c = &self.config;
-        match c.target_ops_per_segment {
-            Some(target) if self.pacing.rate_milli_per_s > 0 => {
-                // target ops at rate/1000 ops/s take target * 1e9 / rate us.
-                let want = u64::from(target) * 1_000_000_000 / self.pacing.rate_milli_per_s;
+        match (c.target_ops_per_segment, self.pacing.gap_ns) {
+            (Some(target), Some(gap_ns)) => {
+                let want = u64::from(target).saturating_mul(gap_ns) / 1_000;
                 want.min(c.window_max_us).max(c.window_us)
             }
             _ => c.window_us,
@@ -309,6 +311,7 @@ impl Owner {
     }
 
     fn add_to_building(&mut self, op: Op, tag: ClientTag, verdict: Verdict, size: u64) {
+        self.note_arrival();
         let due = Instant(self.now.0.saturating_add(self.effective_window_us()));
         let committed_seq = self.index.last_seq();
         let Some(st) = self.serving() else {
@@ -403,7 +406,9 @@ impl Owner {
         if st.inflight.is_some() || b.is_empty() {
             return;
         }
-        if now >= self.freeze_gate() && (b.due.is_some_and(|d| d <= now) || self.building_full(b)) {
+        if now >= self.freeze_gate()
+            && (b.due.is_some_and(|d| d <= now) || self.building_full(b) || self.room_blocked())
+        {
             self.freeze();
         }
     }

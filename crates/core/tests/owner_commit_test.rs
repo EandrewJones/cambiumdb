@@ -1533,3 +1533,94 @@ fn defaults_unchanged_behaviour_when_none() {
     s.advance_to(&mut owner, 2 * WINDOW);
     assert_eq!(segment_sizes(&s), vec![1, 1]);
 }
+
+/// Mean ops per segment (settled ones) for arrivals with the given repeating gaps.
+fn mean_ops_per_segment(gaps: &[u64], n: u64) -> f64 {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: 1_000,
+        target_ops_per_segment: Some(10),
+        ..cfg()
+    });
+    let mut t = 0;
+    for i in 0..n {
+        s.advance_to(&mut owner, t);
+        s.submit(&mut owner, put_op(i as u32, "a", b"x"), ClientTag(i));
+        t += gaps[i as usize % gaps.len()];
+    }
+    s.advance_to(&mut owner, t + 2_000_000);
+    let sizes = segment_sizes(&s);
+    assert_eq!(sizes.iter().sum::<usize>(), n as usize);
+    n as f64 / sizes.len() as f64
+}
+
+/// Irregular arrivals with a 1 ms mean gap: an estimator averaging instantaneous rates reads
+/// the rate high and gets about 5 ops per segment; averaging gaps gets about 10.
+#[test]
+fn target_ops_holds_under_irregular_arrivals() {
+    let alternating = mean_ops_per_segment(&[100, 1_900], 2_000);
+    assert!(
+        (9.0..=12.0).contains(&alternating),
+        "alternating: {alternating}"
+    );
+    // A fixed exponential-ish sequence (inverse CDF at a stride through the unit interval).
+    let gaps: Vec<u64> = (0..97u64)
+        .map(|i| {
+            let u = ((i * 61 + 7) % 97 + 1) as f64 / 98.0;
+            (-(1.0 - u).ln() * 1_000.0).max(1.0) as u64
+        })
+        .collect();
+    let mean = gaps.iter().sum::<u64>() as f64 / gaps.len() as f64;
+    assert!((800.0..1_200.0).contains(&mean), "mean gap {mean}");
+    let expo = mean_ops_per_segment(&gaps, 5_000);
+    assert!((8.0..=13.0).contains(&expo), "exponential-ish: {expo}");
+}
+
+/// Resubmits acked at once do not count as arrivals.
+#[test]
+fn target_ops_ignores_ops_that_never_reach_the_batch() {
+    let cfg = OwnerConfig {
+        window_us: 1_000,
+        target_ops_per_segment: Some(10),
+        ..cfg()
+    };
+    let (mut s, mut owner) = serving_with(cfg.clone());
+    s.submit(&mut owner, put_op(1, "a", b"x"), ClientTag(1));
+    s.advance_to(&mut owner, 1_000);
+    for i in 0..50u64 {
+        s.advance_to(&mut owner, 2_000 + i);
+        s.submit(&mut owner, put_op(1, "a", b"x"), ClientTag(100 + i));
+    }
+    // The gap is between the two real arrivals (0 and 10 ms), so the window is 10 gaps.
+    s.advance_to(&mut owner, 10_000);
+    s.submit(&mut owner, put_op(2, "a", b"y"), ClientTag(2));
+    assert_eq!(s.wakes.last(), Some(&Instant(110_000)));
+}
+
+/// An op that overflows the byte cap while the rate cap holds the freeze does not wait out the
+/// window: the batch freezes as soon as the cap allows.
+#[test]
+fn byte_overflow_under_rate_cap_freezes_at_the_gate() {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: 500_000,
+        max_put_rate: Some(10),
+        max_batch_bytes: 1_000,
+        ..cfg()
+    });
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.advance_to(&mut owner, 500_000); // freezes; the next may freeze from 600,000
+    s.advance_to(&mut owner, 510_000);
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(2));
+    s.advance_to(&mut owner, 520_000);
+    s.submit(&mut owner, put_op(3, "c", &[7u8; 900]), ClientTag(3));
+    assert_eq!(
+        s.wakes.last(),
+        Some(&Instant(600_000)),
+        "the gate, not the window"
+    );
+    s.advance_to(&mut owner, 600_000);
+    assert_eq!(
+        segment_sizes(&s),
+        vec![1, 1],
+        "op 2 froze alone at the gate"
+    );
+}
