@@ -10,18 +10,33 @@
 //!    read-back). Anything else gives up.
 //! 5. Read back: Get the key and compare with what was put. A mismatch gives up.
 //! 6. Only then put the summary, `sum/<segment>-<last_seq>`.
-//! 7. Thinning: List `ckpt/` and `sum/`, and delete every checkpoint older than the newest
-//!    `keep_checkpoints` *eligible* ones (0 counts as 1; `u32::MAX` turns thinning off). A
-//!    checkpoint is eligible when a summary for its segment is listed; one without (the
-//!    compactor stopped between the two puts) never counts toward the kept ones. The newest
-//!    listed checkpoint is never deleted, and nothing but checkpoints is. At most
-//!    `probe_window` deletes are outstanding at once, oldest first.
+//! 7. Thinning: of the checkpoints step 3 listed, plus ours, delete every one older than the
+//!    newest `keep_checkpoints` *eligible* ones (0 counts as 1; `u32::MAX` turns thinning
+//!    off), each followed by its summary once the checkpoint's delete has landed (checkpoint
+//!    first, spec section 3.2). Concurrent additions missed by that listing are safe: only
+//!    listed checkpoints are deleted, and only below kept ones. The newest is never deleted,
+//!    nor anything but checkpoints and their summaries. At most `probe_window` deletes are
+//!    outstanding at once, oldest first.
+//!
+//!    **Eligibility** (spec section 2.3: a summary exists and its sha256 matches the
+//!    checkpoint) is decided from memory, with no extra request: a checkpoint is eligible only
+//!    if this compactor read it back and put its summary itself (`Compactor::summarised`), so
+//!    the summary carries the sha of the bytes read back. A checkpoint this compactor did not
+//!    summarise (written before a restart, by another compactor, or summarised by an earlier
+//!    attempt that answered `AlreadyExists`) is not eligible: it never counts toward the kept
+//!    ones, so thinning keeps more, never fewer, good checkpoints; it is still deleted once it
+//!    falls below the cut. Summary keys carry a `last_seq` too, but eligibility goes by
+//!    segment and sha.
+//!
+//!    So a steady-state checkpoint costs one List (step 3). `sum/` is listed only when a
+//!    checkpoint to delete has a summary key this compactor does not know (one it did not
+//!    write); that listing also finds orphaned summaries below the cut, which are deleted.
 //! 8. `Released`, with the index resident.
 //!
 //! Giving up writes no summary and keeps the index; no checkpoint is attempted again until the
 //! tail passes the one given up on. Storage errors retry with backoff and `Permanent` closes,
 //! as everywhere in the compactor.
-use super::state::{Phase, Purpose, Write};
+use super::state::{DeleteJob, Phase, Purpose, Write};
 use super::Compactor;
 use crate::encoding::{classify_checkpoint, decode_checkpoint, encode_checkpoint, encode_summary};
 use crate::index::Index;
@@ -53,10 +68,12 @@ impl Compactor {
             counted_bytes: self.tail.bytes(),
             read_back: false,
             summarised: false,
-            thin_checkpoints: None,
-            thin_summaries: None,
+            listed: None,
+            doomed: Vec::new(),
+            cut: SegNo(0),
             to_delete: Vec::new(),
             deleting: 0,
+            summaries_of: std::collections::BTreeMap::new(),
         })));
         if !verified {
             return self.close(CloseReason::Corrupt(format!(
@@ -120,33 +137,21 @@ impl Compactor {
                 }
             }
             (Purpose::PutSummary, StorageResponse::Put(r)) => {
-                if self.take_read(purpose, request, r).is_some() {
-                    // `AlreadyExists`: an earlier attempt's summary of this same checkpoint.
-                    if let Some(w) = self.write_mut() {
-                        w.summarised = true;
-                    }
-                    self.next_step();
-                }
-            }
-            (Purpose::ThinCheckpoints, StorageResponse::List(r)) => {
-                if let Some(listed) = self.take_read(purpose, request, r) {
-                    let found = numbers(&listed, keys::parse_number);
-                    if let Some(w) = self.write_mut() {
-                        w.thin_checkpoints = Some(found);
-                    }
-                    self.maybe_delete();
+                if let Some(outcome) = self.take_read(purpose, request, r) {
+                    self.on_summary_put(outcome);
                 }
             }
             (Purpose::ThinSummaries, StorageResponse::List(r)) => {
                 if let Some(listed) = self.take_read(purpose, request, r) {
-                    let found = numbers(&listed, |k| keys::parse_sum(k).map(|(s, _)| s.0));
-                    if let Some(w) = self.write_mut() {
-                        w.thin_summaries = Some(found);
-                    }
-                    self.maybe_delete();
+                    self.on_summaries_listed(&listed);
                 }
             }
-            (Purpose::Delete(_), StorageResponse::Delete(r)) => {
+            (Purpose::DeleteCheckpoint(s), StorageResponse::Delete(r)) => {
+                if self.take_read(purpose, request, r).is_some() {
+                    self.on_checkpoint_deleted(s);
+                }
+            }
+            (Purpose::DeleteSummary(..), StorageResponse::Delete(r)) => {
                 if self.take_read(purpose, request, r).is_some() {
                     self.on_deleted();
                 }
@@ -162,7 +167,11 @@ impl Compactor {
         let Some(segment) = self.write().map(|w| w.segment) else {
             return;
         };
-        let newest = numbers(listed, keys::parse_number).last().copied();
+        let found = numbers(listed, keys::parse_number);
+        let newest = found.last().copied();
+        if let Some(w) = self.write_mut() {
+            w.listed = Some(found);
+        }
         if let Some(n) = newest {
             self.newest_checkpoint = self.newest_checkpoint.max(n.0);
             if n >= segment {
@@ -266,44 +275,107 @@ impl Compactor {
         self.send(Purpose::PutSummary, request);
     }
 
-    /// Step 7: list `ckpt/` and `sum/`.
-    fn thin(&mut self) {
-        if self.config.checkpoint.keep_checkpoints == u32::MAX {
-            return self.finish_write();
-        }
-        let (ckpt, sum) = (keys::ckpt_prefix(&self.ns), keys::sum_prefix(&self.ns));
-        self.send(
-            Purpose::ThinCheckpoints,
-            StorageRequest::List { prefix: ckpt },
-        );
-        self.send(Purpose::ThinSummaries, StorageRequest::List { prefix: sum });
-    }
-
-    /// Once both listings are in: delete every checkpoint below the oldest kept eligible one.
-    fn maybe_delete(&mut self) {
-        let keep = (self.config.checkpoint.keep_checkpoints as usize).max(1);
+    /// The summary is stored. Only one this compactor created makes its checkpoint eligible:
+    /// `AlreadyExists` (an earlier attempt's, or another compactor's) is not verified.
+    fn on_summary_put(&mut self, outcome: PutOutcome) {
         let Some(w) = self.write_mut() else {
             return;
         };
-        let (Some(listed), Some(summarised)) = (&w.thin_checkpoints, &w.thin_summaries) else {
+        w.summarised = true;
+        if outcome == PutOutcome::Created {
+            let (segment, last_seq) = (w.segment, w.index.last_seq());
+            let sha: [u8; 32] = Sha256::digest(&w.bytes).into();
+            self.summarised.insert(segment, (last_seq, sha));
+        }
+        self.next_step();
+    }
+
+    /// Step 7: pick what to delete from the step-3 listing plus ours.
+    fn thin(&mut self) {
+        let keep = self.config.checkpoint.keep_checkpoints;
+        if keep == u32::MAX {
+            return self.finish_write();
+        }
+        let keep = (keep as usize).max(1);
+        let Phase::Write(w) = &mut self.phase else {
             return;
         };
+        let mut listed = w.listed.clone().unwrap_or_default();
+        listed.push(w.segment);
+        listed.sort_unstable();
+        listed.dedup();
+        if w.listed.is_some() {
+            // What the listing lacks below ours was deleted: forget it.
+            let segment = w.segment;
+            self.summarised
+                .retain(|s, _| *s >= segment || listed.binary_search(s).is_ok());
+        }
         let eligible: Vec<SegNo> = listed
             .iter()
-            .filter(|s| summarised.binary_search(s).is_ok())
+            .filter(|s| self.summarised.contains_key(s))
             .copied()
             .collect();
         // The oldest of the newest `keep` eligible ones; with fewer, nothing is deleted. It is
-        // at most the newest listed, so the newest is never below it.
+        // at most ours, the newest listed, so the newest is never below it.
         #[allow(unused_mut)]
         let mut cut = eligible.len().checked_sub(keep).map(|i| eligible[i]);
         #[cfg(feature = "mutation-testing")]
         if crate::mutation::on(crate::mutation::Mutation::ThinningDeletesNewest) {
             cut = listed.last().map(|s| SegNo(s.0 + 1));
         }
-        if let Some(cut) = cut {
-            w.to_delete = listed.iter().rev().filter(|s| **s < cut).copied().collect();
+        let Some(cut) = cut else {
+            return self.finish_write();
+        };
+        w.cut = cut;
+        w.doomed = listed.into_iter().filter(|s| *s < cut).collect();
+        for s in &w.doomed {
+            if let Some((seq, _)) = self.summarised.get(s) {
+                w.summaries_of.entry(*s).or_default().push(*seq);
+            }
         }
+        if w.doomed.iter().all(|s| self.summarised.contains_key(s)) {
+            self.start_deletes(Vec::new());
+        } else {
+            let prefix = keys::sum_prefix(&self.ns);
+            self.send(Purpose::ThinSummaries, StorageRequest::List { prefix });
+        }
+    }
+
+    /// The `sum/` listing: the summary keys of the checkpoints to delete, and orphaned
+    /// summaries below the cut (their checkpoint already gone), deleted at once.
+    fn on_summaries_listed(&mut self, listed: &[Key]) {
+        let Some(w) = self.write_mut() else {
+            return;
+        };
+        let mut orphans = Vec::new();
+        for (s, seq) in listed.iter().filter_map(keys::parse_sum) {
+            if s >= w.cut {
+                continue;
+            }
+            if w.doomed.binary_search(&s).is_ok() {
+                let seqs = w.summaries_of.entry(s).or_default();
+                if !seqs.contains(&seq) {
+                    seqs.push(seq);
+                }
+            } else {
+                orphans.push(DeleteJob::Summary(s, seq));
+            }
+        }
+        orphans.sort_unstable_by_key(|j| match j {
+            DeleteJob::Checkpoint(s) | DeleteJob::Summary(s, _) => *s,
+        });
+        self.start_deletes(orphans);
+    }
+
+    /// Queues the doomed checkpoints, oldest first, after `first`.
+    fn start_deletes(&mut self, first: Vec<DeleteJob>) {
+        let Some(w) = self.write_mut() else {
+            return;
+        };
+        let mut jobs = first;
+        jobs.extend(w.doomed.iter().map(|s| DeleteJob::Checkpoint(*s)));
+        jobs.reverse();
+        w.to_delete = jobs;
         self.send_deletes();
     }
 
@@ -317,16 +389,33 @@ impl Compactor {
             if w.deleting >= window {
                 return;
             }
-            let Some(s) = w.to_delete.pop() else {
+            let Some(job) = w.to_delete.pop() else {
                 if w.deleting == 0 {
                     self.finish_write();
                 }
                 return;
             };
             w.deleting += 1;
-            let key = keys::ckpt(&self.ns, s);
-            self.send(Purpose::Delete(s), StorageRequest::Delete { key });
+            let (purpose, key) = match job {
+                DeleteJob::Checkpoint(s) => (Purpose::DeleteCheckpoint(s), keys::ckpt(&self.ns, s)),
+                DeleteJob::Summary(s, seq) => {
+                    (Purpose::DeleteSummary(s, seq), keys::sum(&self.ns, s, seq))
+                }
+            };
+            self.send(purpose, StorageRequest::Delete { key });
         }
+    }
+
+    /// A checkpoint is gone: its summaries go next.
+    fn on_checkpoint_deleted(&mut self, s: SegNo) {
+        self.summarised.remove(&s);
+        let Some(w) = self.write_mut() else {
+            return;
+        };
+        for seq in w.summaries_of.remove(&s).unwrap_or_default() {
+            w.to_delete.push(DeleteJob::Summary(s, seq));
+        }
+        self.on_deleted();
     }
 
     fn on_deleted(&mut self) {

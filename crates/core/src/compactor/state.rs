@@ -78,13 +78,24 @@ pub(crate) struct Write {
     pub(crate) read_back: bool,
     /// The summary is stored.
     pub(crate) summarised: bool,
-    /// Thinning's two listings, as they arrive.
-    pub(crate) thin_checkpoints: Option<Vec<SegNo>>,
-    pub(crate) thin_summaries: Option<Vec<SegNo>>,
-    /// Thinning's deletes not yet sent, newest first (so `pop` sends the oldest), and the
+    /// The checkpoints step 3 listed, ascending; `None` if it did not list.
+    pub(crate) listed: Option<Vec<SegNo>>,
+    /// Thinning: the checkpoints to delete, ascending, and the segment below which they are.
+    pub(crate) doomed: Vec<SegNo>,
+    pub(crate) cut: SegNo,
+    /// Thinning's deletes not yet sent, in reverse order (so `pop` sends the next), and the
     /// number sent and not yet answered.
-    pub(crate) to_delete: Vec<SegNo>,
+    pub(crate) to_delete: Vec<DeleteJob>,
     pub(crate) deleting: u32,
+    /// The summary keys (by `last_seq`) to delete once their checkpoint's delete has landed.
+    pub(crate) summaries_of: BTreeMap<SegNo, Vec<Seq>>,
+}
+
+/// One delete of thinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DeleteJob {
+    Checkpoint(SegNo),
+    Summary(SegNo, Seq),
 }
 
 /// What an outstanding storage request is for.
@@ -107,10 +118,11 @@ pub(crate) enum Purpose {
     ReadBack,
     /// Step 6: the summary's put.
     PutSummary,
-    /// Step 7: thinning's listings of `ckpt/` and `sum/`, and its delete of one checkpoint.
-    ThinCheckpoints,
+    /// Step 7: thinning's listing of `sum/` (only when a doomed checkpoint's summary key is
+    /// not known), and its deletes of one checkpoint or one summary.
     ThinSummaries,
-    Delete(SegNo),
+    DeleteCheckpoint(SegNo),
+    DeleteSummary(SegNo, Seq),
 }
 
 /// A request to (re)issue once `due` has passed.

@@ -148,6 +148,10 @@ pub struct Compactor {
     /// The highest checkpoint segment known to exist (listed, loaded or written; 0 for none).
     /// No checkpoint is written at or below it, nor a grant asked for until the tail passes it.
     newest_checkpoint: u64,
+    /// Checkpoints this compactor wrote (or found present), read back and summarised itself:
+    /// segment to the summary's `last_seq` and the checkpoint's sha256, which the summary
+    /// carries. Only these are eligible for thinning's `keep_checkpoints` (see `write`).
+    summarised: BTreeMap<SegNo, (Seq, [u8; 32])>,
     /// When the fallback poll is due; `None` unless idle with no poll running.
     poll_due: Option<Instant>,
     outbox: VecDeque<CompactorOutput>,
@@ -179,6 +183,7 @@ impl Compactor {
             ahead: Ahead::default(),
             tail: Tail::default(),
             newest_checkpoint: 0,
+            summarised: BTreeMap::new(),
             poll_due: None,
             outbox: VecDeque::new(),
             next_req: 0,

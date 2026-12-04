@@ -652,12 +652,14 @@ impl Harness {
             .count()
     }
 
-    /// The checkpoint numbers deleted, ascending; panics on a delete of anything else.
+    /// The checkpoint numbers deleted, ascending; panics on a delete of anything but a
+    /// checkpoint or a summary.
     fn deleted(&self) -> Vec<u64> {
         let mut out: Vec<u64> = self
             .issued
             .iter()
             .filter_map(|r| match r {
+                StorageRequest::Delete { key } if key.as_str().contains("/sum/") => None,
                 StorageRequest::Delete { key } => {
                     assert!(key.as_str().contains("/ckpt/"), "deleted {key:?}");
                     keys::parse_number(key)
@@ -776,8 +778,6 @@ fn writes_checkpoint_then_readback_then_summary() {
                 key: sum.clone(),
                 bytes: h.objects[&sum].clone(),
             },
-            list(keys::ckpt_prefix(&ns())), // thinning
-            list(keys::sum_prefix(&ns())),
         ]
     );
     let released_at = h
@@ -990,24 +990,6 @@ fn already_exists_same_or_decodable_is_present() {
     }
 }
 
-/// `ckpt/1` and `ckpt/6` have no summary; `ckpt/2` and `ckpt/4` do; the compactor loads
-/// `ckpt/6` and writes `ckpt/8` with its summary.
-fn thinning_run(keep: u32) -> Harness {
-    let mut h = Harness::new();
-    let log = log_of(8);
-    h.store_log(&log);
-    for s in [1, 2, 4, 6] {
-        h.store_checkpoint(&log, s);
-    }
-    for s in [2, 4] {
-        h.store_summary(&log, s);
-    }
-    h.start(with_keep(2, keep));
-    assert!(h.objects.contains_key(&sum_key(&log, 8)));
-    assert!(h.closed.is_none());
-    h
-}
-
 fn ckpts_left(h: &Harness) -> Vec<u64> {
     h.objects
         .keys()
@@ -1016,36 +998,120 @@ fn ckpts_left(h: &Harness) -> Vec<u64> {
         .collect()
 }
 
+fn summaries_left(h: &Harness) -> Vec<u64> {
+    h.objects
+        .keys()
+        .filter_map(keys::parse_sum)
+        .map(|(s, _)| s.0)
+        .collect()
+}
+
+/// Lands `slots` with notices and lets the compactor act on them.
+fn land(h: &mut Harness, c: &mut Compactor, log: &[Built], slots: std::ops::RangeInclusive<u64>) {
+    for s in slots {
+        let b = &log[s as usize - 1];
+        h.store_log(std::slice::from_ref(b));
+        h.input(c, committed(b, true));
+        h.settle(c);
+    }
+}
+
 #[test]
 fn thinning_in_compactor_keeps_newest_eligible() {
-    // Eligible: 2, 4, 8. Keeping two, everything below 4 goes; 6, without a summary, stays
-    // above the cut, and the summaries and the log are untouched.
-    let h = thinning_run(2);
-    assert_eq!(h.deleted(), vec![1, 2]);
-    assert_eq!(ckpts_left(&h), vec![4, 6, 8]);
+    let mut h = Harness::new();
+    let log = log_of(8);
+    // From before this compactor: ckpt/1, with no summary.
+    h.store_log(&log[..2]);
+    h.store_checkpoint(&log, 1);
+    let mut c = h.start(with_keep(2, 2));
+    land(&mut h, &mut c, &log, 3..=3);
     assert_eq!(
-        h.objects
-            .keys()
-            .filter(|k| k.as_str().contains("/sum/"))
-            .count(),
-        3
+        ckpts_left(&h),
+        vec![1, 3],
+        "one eligible of two kept: nothing goes"
+    );
+    land(&mut h, &mut c, &log, 4..=5);
+    assert_eq!(ckpts_left(&h), vec![3, 5], "below the kept 3 and 5");
+    assert_eq!(
+        h.lists_of(&keys::sum_prefix(&ns())),
+        1,
+        "ckpt/1's summary key is unknown: one listing"
+    );
+    land(&mut h, &mut c, &log, 6..=7);
+    assert_eq!(ckpts_left(&h), vec![5, 7]);
+    assert_eq!(
+        summaries_left(&h),
+        vec![5, 7],
+        "ckpt/3's summary went with it"
     );
     assert_eq!(
-        h.objects
-            .keys()
-            .filter(|k| k.as_str().contains("/log/"))
-            .count(),
-        8
+        h.lists_of(&keys::sum_prefix(&ns())),
+        1,
+        "its summary key was known"
     );
+    assert_eq!(
+        h.lists_of(&keys::ckpt_prefix(&ns())),
+        4,
+        "the load, then one per checkpoint"
+    );
+    assert_eq!(h.deleted(), vec![1, 3]);
+    let order: Vec<&str> = h
+        .issued
+        .iter()
+        .filter_map(|r| match r {
+            StorageRequest::Delete { key } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ckpt_key(1).as_str(),
+            ckpt_key(3).as_str(),
+            sum_key(&log, 3).as_str()
+        ],
+        "checkpoint first"
+    );
+    assert!(h.closed.is_none());
+}
 
-    // 0 counts as 1: the newest stays.
-    let h = thinning_run(0);
-    assert_eq!(h.deleted(), vec![1, 2, 4, 6]);
-    assert_eq!(ckpts_left(&h), vec![8]);
+/// `ckpt/1` and `ckpt/2` with summaries this compactor did not write, and a summary for a
+/// segment 3 whose checkpoint is gone; the compactor loads `ckpt/2` and writes `ckpt/4`.
+fn unknown_summaries_run(keep: u32) -> Harness {
+    let mut h = Harness::new();
+    let log = log_of(4);
+    h.store_log(&log);
+    for s in [1, 2] {
+        h.store_checkpoint(&log, s);
+        h.store_summary(&log, s);
+    }
+    h.objects
+        .insert(sum_key(&log, 3), Bytes::from_static(b"orphan"));
+    h.start(with_keep(2, keep));
+    assert!(h.objects.contains_key(&sum_key(&log, 4)));
+    assert!(h.closed.is_none());
+    h
+}
 
-    // Fewer eligible than kept: nothing goes.
-    let h = thinning_run(5);
+#[test]
+fn unknown_summaries_are_not_eligible() {
+    // Counting ckpt/1 and ckpt/2 would cut at 2 and delete ckpt/1; unverified, they count
+    // for nothing, so with one eligible of two kept nothing goes.
+    let h = unknown_summaries_run(2);
     assert!(h.deleted().is_empty());
+    assert_eq!(h.lists_of(&keys::sum_prefix(&ns())), 0);
+    assert_eq!(ckpts_left(&h), vec![1, 2, 4]);
+
+    // 0 counts as 1: everything below ours goes, with its summaries and the orphan.
+    let h = unknown_summaries_run(0);
+    assert_eq!(h.deleted(), vec![1, 2]);
+    assert_eq!(ckpts_left(&h), vec![4]);
+    assert_eq!(summaries_left(&h), vec![4]);
+
+    // u32::MAX turns thinning off.
+    let h = unknown_summaries_run(u32::MAX);
+    assert!(h.deleted().is_empty());
+    assert_eq!(summaries_left(&h), vec![1, 2, 3, 4]);
 
     // At most `probe_window` deletes at once.
     let mut h = Harness::new();
@@ -1060,12 +1126,8 @@ fn thinning_in_compactor_keeps_newest_eligible() {
         ..with_keep(1, 1)
     });
     assert_eq!(h.deleted(), (1..=7).collect::<Vec<_>>());
+    assert_eq!(summaries_left(&h), vec![8]);
     assert_eq!(h.max_deletes_outstanding, 2);
-
-    // u32::MAX turns thinning off: no listing either.
-    let h = thinning_run(u32::MAX);
-    assert!(h.deleted().is_empty());
-    assert_eq!(h.lists_of(&keys::sum_prefix(&ns())), 0);
 }
 
 #[test]

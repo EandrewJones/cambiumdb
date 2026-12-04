@@ -90,6 +90,8 @@ impl FaultProfile {
         owner_config()
     }
 
+    /// Kept for the simulator's compactors (Task 18 of issue #9), which nothing runs yet.
+    ///
     /// When checkpoints are written: within 4 to 8 segments, so recovery from checkpoints is
     /// exercised (runs are tens of segments); with checkpoint damage every 2 segments, so many
     /// are written.

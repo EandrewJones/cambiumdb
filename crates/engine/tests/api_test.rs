@@ -303,7 +303,8 @@ async fn retry_after_conflict_needs_a_fresh_op_id() {
 
 #[tokio::test]
 async fn state_at_returns_past_value_after_overwrite() {
-    // The checkpoint policy the test needs; the engine attaches no compactor to apply it.
+    // The checkpoint policy the test needs, kept for the engine's compaction pool (Task 20 of
+    // issue #9); the engine attaches no compactor to apply it yet.
     let _checkpoint = CheckpointPolicy {
         min_segments: 2,
         max_segments: 2,
@@ -583,7 +584,8 @@ async fn ckpt_fixture_keeping(
     Vec<Seq>,
     Vec<(u64, Seq)>,
 ) {
-    // The checkpoint policy the test needs; the engine attaches no compactor to apply it.
+    // The checkpoint policy the test needs, kept for the engine's compaction pool (Task 20 of
+    // issue #9); the engine attaches no compactor to apply it yet.
     let _checkpoint = CheckpointPolicy {
         min_segments: 1,
         max_segments: 1,
@@ -828,7 +830,8 @@ async fn recovery_timings_cover_each_recovery_phase() {
 
 #[tokio::test]
 async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
-    // The checkpoint policy the test needs; the engine attaches no compactor to apply it.
+    // The checkpoint policy the test needs, kept for the engine's compaction pool (Task 20 of
+    // issue #9); the engine attaches no compactor to apply it yet.
     let _checkpoint = CheckpointPolicy {
         min_segments: 1,
         max_segments: 1,
