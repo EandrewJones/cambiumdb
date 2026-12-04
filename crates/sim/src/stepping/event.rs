@@ -7,7 +7,9 @@
 //! the whole run and, unlike an epoch, unique.
 use serde::{Deserialize, Serialize};
 
-/// The version of the JSON the page sees. Appears in every snapshot.
+/// The version of the JSON the page sees. Appears in every snapshot. It versions the page's
+/// event and snapshot format only; [`crate::scenario::SCHEMA_VERSION`] versions the scenario
+/// file format, and the two may diverge.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Why an owner was started.
@@ -27,7 +29,7 @@ pub enum StartCause {
 }
 
 /// The kind of a storage request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReqOp {
     Put,
@@ -36,7 +38,7 @@ pub enum ReqOp {
 }
 
 /// What a storage key names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyClass {
     Epoch,

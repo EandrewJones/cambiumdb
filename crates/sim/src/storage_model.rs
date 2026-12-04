@@ -76,7 +76,10 @@ impl LatencyProfile {
 /// What the model decided about a request when it was issued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Issued {
+    /// When the reply arrives, counted from the issue: the base latency plus any stall.
     pub latency_us: u64,
+    /// The drawn latency before any stall, which a forced fault keeps.
+    pub base_latency_us: u64,
     pub fault: Fault,
 }
 
@@ -149,7 +152,8 @@ impl StorageModel {
             _ => (false, false),
         };
         let mut fault = roll(&self.faults, rng, is_put, is_ckpt_put);
-        let mut latency_us = self.latency.sample_us(rng, is_put);
+        let base_latency_us = self.latency.sample_us(rng, is_put);
+        let mut latency_us = base_latency_us;
         match fault {
             Fault::Stall => {
                 latency_us += STALL_MIN_US + rng.next_u64() % (STALL_MAX_US - STALL_MIN_US + 1);
@@ -161,7 +165,11 @@ impl StorageModel {
             }
             _ => {}
         }
-        Issued { latency_us, fault }
+        Issued {
+            latency_us,
+            base_latency_us,
+            fault,
+        }
     }
 
     /// Applies the request at its completion time, records the trace event and returns the

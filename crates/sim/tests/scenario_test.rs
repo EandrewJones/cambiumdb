@@ -1,7 +1,11 @@
 //! Scenario JSON: defaults, field overrides, error messages and the shipped examples.
 use cambiumdb_sim::genome::{Genome, Latency};
+use cambiumdb_sim::real::RealRun;
 use cambiumdb_sim::real::{sim_config, FaultProfile};
-use cambiumdb_sim::scenario::Scenario;
+use cambiumdb_sim::scenario::{Scenario, DEFAULT_STALL_US};
+use cambiumdb_sim::stepping::{
+    AckOutcome, Event, KeyClass, OverrideState, ReplyResult, ReqOp, Run, Snapshot, Step,
+};
 
 fn parse(text: &str) -> Scenario {
     Scenario::from_json(text).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -92,4 +96,315 @@ fn example_files_parse() {
         }
     }
     assert!(n >= 3);
+}
+
+#[test]
+fn rejects_rates_outside_unit_interval() {
+    rejects(
+        r#"{"schema":1,"run":{"seed":1,"crash_rate":1.5}}"#,
+        "crash_rate",
+    );
+    rejects(
+        r#"{"schema":1,"run":{"seed":1,"pause_rate":-0.1}}"#,
+        "pause_rate",
+    );
+    for field in [
+        "put_lands_but_ambiguous",
+        "put_ambiguous_not_landed",
+        "transient",
+        "stall",
+        "corrupt_checkpoint",
+    ] {
+        let mut rates = serde_json::json!({
+            "put_lands_but_ambiguous": 0.0,
+            "put_ambiguous_not_landed": 0.0,
+            "transient": 0.0,
+            "stall": 0.0,
+            "corrupt_checkpoint": 0.0,
+        });
+        rates[field] = serde_json::json!(2.0);
+        let json =
+            serde_json::json!({"schema": 1, "run": {"seed": 1, "fault_rates": rates}}).to_string();
+        rejects(&json, &format!("fault_rates.{field}"));
+    }
+    // The bounds themselves are fine.
+    parse(r#"{"schema":1,"run":{"seed":1,"crash_rate":1.0,"pause_rate":0.0}}"#);
+}
+
+// Forced request faults. Every test uses a quiet seed-only run (no random faults, crashes or
+// pauses), so whatever happens to the matched request is the override's doing.
+
+/// A seed-only scenario with `ops: 20`, nothing random, and `overrides` (a JSON array).
+fn forced(faults: &str, overrides: serde_json::Value) -> Scenario {
+    let json = serde_json::json!({
+        "schema": 1,
+        "run": {
+            "seed": 1,
+            "faults": faults,
+            "ops": 20,
+            "crash_rate": 0.0,
+            "pause_rate": 0.0,
+            "fault_rates": {
+                "put_lands_but_ambiguous": 0.0,
+                "put_ambiguous_not_landed": 0.0,
+                "transient": 0.0,
+                "stall": 0.0,
+                "corrupt_checkpoint": 0.0,
+            },
+        },
+        "overrides": overrides,
+    });
+    parse(&json.to_string())
+}
+
+/// A run stepped to the end: every step, the final snapshot, and the finished run.
+struct Done {
+    steps: Vec<Step>,
+    snap: Snapshot,
+    real: RealRun,
+}
+
+fn run_all(s: Scenario) -> Done {
+    let mut run = Run::new(s);
+    let steps: Vec<Step> = std::iter::from_fn(|| run.step()).collect();
+    let snap = run.snapshot();
+    Done {
+        steps,
+        snap,
+        real: run.finish(),
+    }
+}
+
+impl Done {
+    fn events(&self) -> impl Iterator<Item = &Event> {
+        self.steps.iter().flat_map(|s| s.events.iter())
+    }
+
+    /// The `(owner, req)` of the one request sent with `forced: true`.
+    fn forced_request(&self) -> (usize, u64) {
+        let forced: Vec<(usize, u64)> = self
+            .events()
+            .filter_map(|e| match e {
+                Event::RequestSent {
+                    owner,
+                    req,
+                    forced: true,
+                    ..
+                } => Some((*owner, *req)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forced.len(), 1, "{forced:?}");
+        forced[0]
+    }
+
+    /// The reply to the forced request: its result and `created`.
+    fn forced_reply(&self) -> (ReplyResult, bool) {
+        let (o, r) = self.forced_request();
+        self.events()
+            .find_map(|e| match e {
+                Event::Reply {
+                    owner,
+                    req,
+                    result,
+                    created,
+                    ..
+                } if (*owner, *req) == (o, r) => Some((result.clone(), *created)),
+                _ => None,
+            })
+            .expect("the forced request got a reply")
+    }
+
+    fn statuses(&self) -> Vec<OverrideState> {
+        let s = &self.snap.overrides;
+        assert!(s.iter().enumerate().all(|(i, o)| o.index == i), "{s:?}");
+        s.iter().map(|o| o.state.clone()).collect()
+    }
+
+    fn applied_events(&self) -> Vec<usize> {
+        self.events()
+            .filter_map(|e| match e {
+                Event::OverrideApplied { index } => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `request_sent`, with the time it was sent.
+    fn sent(&self) -> Vec<(u64, Event)> {
+        self.steps
+            .iter()
+            .flat_map(|s| {
+                s.events
+                    .iter()
+                    .filter(|e| matches!(e, Event::RequestSent { .. }))
+                    .map(move |e| (s.now_us, e.clone()))
+            })
+            .collect()
+    }
+}
+
+fn first_log_put(owner: Option<usize>, force: &str) -> serde_json::Value {
+    let mut request = serde_json::json!({"class": "log", "op": "put", "nth": 0});
+    if let Some(o) = owner {
+        request["owner"] = serde_json::json!(o);
+    }
+    serde_json::json!([{"request": request, "force": force}])
+}
+
+fn assert_applied(d: &Done) {
+    assert!(
+        matches!(d.statuses()[..], [OverrideState::Applied { .. }]),
+        "{:?}",
+        d.statuses()
+    );
+    assert_eq!(d.applied_events(), vec![0]);
+    d.real.check().expect("invariants hold");
+}
+
+#[test]
+fn forced_ambiguous_landed() {
+    let d = run_all(forced(
+        "standard",
+        first_log_put(Some(0), "lands_but_ambiguous"),
+    ));
+    assert_eq!(
+        d.forced_reply(),
+        (ReplyResult::Ambiguous { landed: true }, true)
+    );
+    assert_applied(&d);
+}
+
+#[test]
+fn forced_ambiguous_not_landed() {
+    let d = run_all(forced(
+        "standard",
+        first_log_put(Some(0), "ambiguous_not_landed"),
+    ));
+    assert_eq!(
+        d.forced_reply(),
+        (ReplyResult::Ambiguous { landed: false }, false)
+    );
+    assert_applied(&d);
+}
+
+#[test]
+fn forced_transient() {
+    let d = run_all(forced("standard", first_log_put(Some(0), "transient")));
+    assert_eq!(d.forced_reply().0, ReplyResult::Transient);
+    assert_applied(&d);
+}
+
+#[test]
+fn forced_stall_past_deadline() {
+    let unknown = |d: &Done| {
+        d.events().any(|e| {
+            matches!(
+                e,
+                Event::Acked {
+                    outcome: AckOutcome::Unknown,
+                    ..
+                }
+            )
+        })
+    };
+    // Without the stall the run has no unknown ack, so the forced one comes from it.
+    assert!(!unknown(&run_all(forced(
+        "standard",
+        serde_json::json!([])
+    ))));
+    let d = run_all(forced("standard", first_log_put(Some(0), "stall")));
+    assert!(unknown(&d));
+    assert_applied(&d);
+}
+
+#[test]
+fn forced_corrupt_checkpoint() {
+    let d = run_all(forced(
+        "checkpoint-damage",
+        serde_json::json!([{"request": {"class": "ckpt", "op": "put", "nth": 0}, "force": "corrupt_checkpoint"}]),
+    ));
+    assert_eq!(d.real.sim.storage().corrupted().len(), 1);
+    assert!(
+        d.snap.checkpoints.iter().any(|c| c.damaged),
+        "{:?}",
+        d.snap.checkpoints
+    );
+    assert_applied(&d);
+}
+
+#[test]
+fn forced_on_wrong_kind_is_inapplicable() {
+    let d = run_all(forced(
+        "standard",
+        serde_json::json!([
+            {"request": {"class": "epoch", "op": "list", "nth": 0}, "force": "lands_but_ambiguous"},
+            {"request": {"class": "epoch", "op": "list", "nth": 9999}, "force": "lands_but_ambiguous"},
+        ]),
+    ));
+    let s = d.statuses();
+    assert!(matches!(s[0], OverrideState::Inapplicable { .. }), "{s:?}");
+    assert_eq!(s[1], OverrideState::Pending);
+    assert!(d.applied_events().is_empty());
+    assert!(d
+        .events()
+        .all(|e| !matches!(e, Event::RequestSent { forced: true, .. })));
+}
+
+#[test]
+fn draws_do_not_move() {
+    let plain = run_all(forced("standard", serde_json::json!([])));
+    let sent = plain.sent();
+    let at = sent
+        .iter()
+        .position(|(_, e)| {
+            matches!(
+                e,
+                Event::RequestSent {
+                    owner: 0,
+                    op: ReqOp::Put,
+                    class: KeyClass::Log,
+                    ..
+                }
+            )
+        })
+        .expect("owner 0 puts a log segment");
+    let Event::RequestSent { req, .. } = sent[at].1 else {
+        unreachable!()
+    };
+    let took = |(now, e): &(u64, Event)| match e {
+        Event::RequestSent { due_us, .. } => due_us - now,
+        _ => unreachable!(),
+    };
+    for force in [
+        "none",
+        "lands_but_ambiguous",
+        "ambiguous_not_landed",
+        "transient",
+        "stall",
+    ] {
+        let d = run_all(forced(
+            "standard",
+            serde_json::json!([{"request": {"owner": 0, "req": req}, "force": force}]),
+        ));
+        let got = d.sent();
+        assert_eq!(got[..at], sent[..at], "{force}: earlier requests moved");
+        let Event::RequestSent {
+            owner,
+            req: r,
+            forced,
+            ..
+        } = &got[at].1
+        else {
+            unreachable!()
+        };
+        assert_eq!((*owner, *r, *forced), (0, req, true), "{force}");
+        let extra = if force == "stall" {
+            DEFAULT_STALL_US
+        } else {
+            0
+        };
+        assert_eq!(took(&got[at]), took(&sent[at]) + extra, "{force}");
+        assert_eq!(d.applied_events(), vec![0], "{force}");
+    }
 }

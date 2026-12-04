@@ -1,9 +1,13 @@
 //! The discrete-event scheduler that drives a `StateMachine` against a `StorageModel`.
 use crate::faults::{unit, Fault, FaultRates};
 use crate::invariants::InvariantViolation;
+use crate::scenario::{ForcedFault, RequestMatch};
 use crate::stepping::event::hex;
-use crate::stepping::{AckOutcome, CheckPoint, Event, FaultName, ReplyResult, ReqOp, StartCause};
-use crate::storage_model::{classify, FaultCounts, LatencyProfile, StorageModel};
+use crate::stepping::{
+    AckOutcome, CheckPoint, Event, FaultName, KeyClass, OverrideState, OverrideStatus, ReplyResult,
+    ReqOp, StartCause,
+};
+use crate::storage_model::{classify, FaultCounts, Issued, LatencyProfile, StorageModel};
 use crate::workload;
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
@@ -97,6 +101,8 @@ enum EventKind {
         request: StorageRequest,
         fault: Fault,
         start: Instant,
+        /// A scenario override set `fault`.
+        forced: bool,
     },
     /// An input held back while its owner was paused, delivered when it resumes.
     Deliver(Input),
@@ -171,6 +177,15 @@ pub(crate) struct PendingRequest<'a> {
     pub forced: bool,
 }
 
+/// A scenario's forced fault for one storage request, and where it stands.
+struct RequestOverride {
+    /// Its position in the scenario's override list.
+    index: usize,
+    matcher: RequestMatch,
+    force: ForcedFault,
+    state: OverrideState,
+}
+
 /// Builds a machine at the given time, drawing any randomness it needs (such as a fresh
 /// instance id) from the simulation's RNG.
 type Factory<M> = Box<dyn FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>)>;
@@ -208,6 +223,12 @@ pub struct Sim<M: StateMachine> {
     resubmit_tags: BTreeSet<ClientTag>,
     recording: bool,
     events: Vec<Event>,
+    /// The scenario's request overrides, in list order.
+    request_overrides: Vec<RequestOverride>,
+    /// Requests issued so far by `(slot, class, op)`, and by `(class, op)` over all slots.
+    /// Counted only when there are request overrides.
+    issued_by_slot: BTreeMap<(usize, KeyClass, ReqOp), u32>,
+    issued_all: BTreeMap<(KeyClass, ReqOp), u32>,
 }
 
 /// Client retry delay: uniform in [1 ms, 50 ms).
@@ -234,16 +255,18 @@ impl<M: StateMachine> Sim<M> {
         make_machine: impl FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>) + 'static,
         monitor: Option<Box<dyn Monitor>>,
     ) -> Self {
-        Self::build(cfg, make_machine, monitor, false)
+        Self::build(cfg, make_machine, monitor, false, Vec::new())
     }
 
     /// As `with_monitor`; with `recording`, the construction itself (the first owner and its
-    /// first requests) is recorded too, which `set_recording` after the fact cannot do.
+    /// first requests) is recorded too, which `set_recording` after the fact cannot do. The
+    /// request overrides are in place before the first owner issues anything.
     pub(crate) fn build(
         cfg: SimConfig,
         make_machine: impl FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>) + 'static,
         monitor: Option<Box<dyn Monitor>>,
         recording: bool,
+        request_overrides: Vec<(usize, RequestMatch, ForcedFault)>,
     ) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let submissions = workload::generate(&cfg, &mut rng);
@@ -277,7 +300,11 @@ impl<M: StateMachine> Sim<M> {
             resubmit_tags: BTreeSet::new(),
             recording,
             events: Vec::new(),
+            request_overrides: Vec::new(),
+            issued_by_slot: BTreeMap::new(),
+            issued_all: BTreeMap::new(),
         };
+        sim.set_request_overrides(request_overrides);
         let primary = sim.start_owner_as(Instant(0), StartCause::Initial);
         let last_at = submissions.iter().map(|s| s.at.0).max().unwrap_or(0);
         for s in submissions {
@@ -459,6 +486,7 @@ impl<M: StateMachine> Sim<M> {
                     request,
                     fault,
                     start,
+                    forced,
                 } => Some((
                     q.seq,
                     PendingRequest {
@@ -469,8 +497,7 @@ impl<M: StateMachine> Sim<M> {
                         due: q.time,
                         stale: self.machines[q.owner].generation != q.generation,
                         fault: *fault,
-                        // Nothing forces a request yet.
-                        forced: false,
+                        forced: *forced,
                     },
                 )),
                 _ => None,
@@ -478,6 +505,86 @@ impl<M: StateMachine> Sim<M> {
             .collect();
         out.sort_by_key(|(seq, p)| (p.due, *seq));
         out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Forces the faults of the requests these match, each `(scenario index, match, fault)`.
+    /// Replaces any earlier list; only requests issued afterwards are matched (and counted
+    /// for `nth`), so it belongs before the first owner starts, as `build` does.
+    pub(crate) fn set_request_overrides(&mut self, v: Vec<(usize, RequestMatch, ForcedFault)>) {
+        self.request_overrides = v
+            .into_iter()
+            .map(|(index, matcher, force)| RequestOverride {
+                index,
+                matcher,
+                force,
+                state: OverrideState::Pending,
+            })
+            .collect();
+    }
+
+    /// Where each request override stands, in list order.
+    pub(crate) fn override_status(&self) -> Vec<OverrideStatus> {
+        self.request_overrides
+            .iter()
+            .map(|o| OverrideStatus {
+                index: o.index,
+                state: o.state.clone(),
+            })
+            .collect()
+    }
+
+    /// Counts a request just issued by `owner`, then applies the first pending override that
+    /// matches it, if any, to `issued`. The draws are already made: only the outcome changes.
+    /// Returns the override's scenario index when it applied.
+    fn force_request(
+        &mut self,
+        owner: usize,
+        req: ReqId,
+        request: &StorageRequest,
+        issued: &mut Issued,
+    ) -> Option<usize> {
+        if self.request_overrides.is_empty() {
+            return None;
+        }
+        let class = classify(request_key(request)).0;
+        let op = request_op(request);
+        let by_slot = self.issued_by_slot.entry((owner, class, op)).or_insert(0);
+        let nth_slot = *by_slot;
+        *by_slot += 1;
+        let all = self.issued_all.entry((class, op)).or_insert(0);
+        let nth_all = *all;
+        *all += 1;
+        let sim_step = self.steps;
+        let o = self.request_overrides.iter_mut().find(|o| {
+            o.state == OverrideState::Pending
+                && match o.matcher {
+                    RequestMatch::Req { owner: o, req: r } => (o, r) == (owner, req.0),
+                    RequestMatch::Nth {
+                        owner: slot,
+                        class: c,
+                        op: p,
+                        nth,
+                    } => {
+                        (c, p) == (class, op)
+                            && match slot {
+                                Some(s) => s == owner && nth == nth_slot,
+                                None => nth == nth_all,
+                            }
+                    }
+                }
+        })?;
+        match forced_outcome(&o.force, request, class, issued.base_latency_us) {
+            Ok((fault, latency_us)) => {
+                issued.fault = fault;
+                issued.latency_us = latency_us;
+                o.state = OverrideState::Applied { sim_step };
+                Some(o.index)
+            }
+            Err(why) => {
+                o.state = OverrideState::Inapplicable { sim_step, why };
+                None
+            }
+        }
     }
 
     /// Submissions that never got an ack so far.
@@ -707,6 +814,7 @@ impl<M: StateMachine> Sim<M> {
                 request,
                 fault,
                 start,
+                forced: _,
             } => {
                 // The storage effect happens whether or not the requester is still alive.
                 self.machines[owner].inflight = self.machines[owner].inflight.saturating_sub(1);
@@ -809,7 +917,9 @@ impl<M: StateMachine> Sim<M> {
         for out in outputs {
             match out {
                 Output::Storage { req, request } => {
-                    let issued = self.storage.issue(&mut self.rng, &request);
+                    let mut issued = self.storage.issue(&mut self.rng, &request);
+                    let applied = self.force_request(owner, req, &request, &mut issued);
+                    let forced = applied.is_some();
                     let at = Instant(self.now.0 + issued.latency_us);
                     self.machines[owner].inflight += 1;
                     self.emit(|| {
@@ -832,9 +942,12 @@ impl<M: StateMachine> Sim<M> {
                             bytes,
                             due_us: at.0,
                             planned_fault: FaultName::from(issued.fault),
-                            forced: false,
+                            forced,
                         }
                     });
+                    if let Some(index) = applied {
+                        self.emit(|| Event::OverrideApplied { index });
+                    }
                     self.schedule(
                         owner,
                         at,
@@ -843,6 +956,7 @@ impl<M: StateMachine> Sim<M> {
                             request,
                             fault: issued.fault,
                             start: self.now,
+                            forced,
                         },
                     );
                 }
@@ -932,6 +1046,61 @@ pub(crate) fn request_op(request: &StorageRequest) -> ReqOp {
         StorageRequest::PutIfAbsent { .. } => ReqOp::Put,
         StorageRequest::Get { .. } => ReqOp::Get,
         StorageRequest::List { .. } => ReqOp::List,
+    }
+}
+
+/// The fault and latency `force` gives a request of `class` whose drawn base latency is
+/// `base_latency_us`, or why it cannot apply to that request.
+fn forced_outcome(
+    force: &ForcedFault,
+    request: &StorageRequest,
+    class: KeyClass,
+    base_latency_us: u64,
+) -> Result<(Fault, u64), String> {
+    let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
+    let fault = match *force {
+        ForcedFault::None => Fault::None,
+        ForcedFault::Transient => Fault::Transient,
+        ForcedFault::Stall { stall_us } => {
+            return Ok((Fault::Stall, base_latency_us.saturating_add(stall_us)));
+        }
+        ForcedFault::LandsButAmbiguous if is_put => Fault::PutLandsButAmbiguous,
+        ForcedFault::AmbiguousNotLanded if is_put => Fault::PutAmbiguousNotLanded,
+        ForcedFault::LandsButAmbiguous | ForcedFault::AmbiguousNotLanded => {
+            return Err(format!(
+                "an ambiguous put cannot be forced on a {}",
+                op_name(request)
+            ));
+        }
+        ForcedFault::CorruptCheckpoint { byte } if is_put && class == KeyClass::Ckpt => {
+            Fault::CorruptCheckpoint { pick: byte }
+        }
+        ForcedFault::CorruptCheckpoint { .. } => {
+            return Err(format!(
+                "a corrupt checkpoint needs a checkpoint put, not a {} {}",
+                class_name(class),
+                op_name(request)
+            ));
+        }
+    };
+    Ok((fault, base_latency_us))
+}
+
+fn op_name(request: &StorageRequest) -> &'static str {
+    match request_op(request) {
+        ReqOp::Put => "put",
+        ReqOp::Get => "get",
+        ReqOp::List => "list",
+    }
+}
+
+fn class_name(class: KeyClass) -> &'static str {
+    match class {
+        KeyClass::Epoch => "epoch",
+        KeyClass::Log => "log",
+        KeyClass::Ckpt => "ckpt",
+        KeyClass::Blob => "blob",
+        KeyClass::Other => "other",
     }
 }
 

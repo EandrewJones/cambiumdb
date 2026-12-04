@@ -14,7 +14,7 @@ pub use snapshot::{
 
 use crate::invariants::LogChecker;
 use crate::real::{check_parts, namespace, RealRun};
-use crate::scenario::Scenario;
+use crate::scenario::{Override, Scenario};
 use crate::scheduler::{Sim, SimReport};
 use cambiumdb_core::owner::Owner;
 use cambiumdb_core::types::{InstanceId, Instant};
@@ -61,8 +61,15 @@ impl Run {
             owner,
             overrides,
         } = scenario;
-        // Parsed but not yet applied: forcing requests, crashes and pauses comes later.
-        let _ = overrides;
+        // Request overrides are the scheduler's to match; forced crashes and pauses come later.
+        let requests = overrides
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, o)| match o {
+                Override::Request { matcher, force } => Some((i, matcher, force)),
+                Override::Action { .. } => None,
+            })
+            .collect();
         let instances = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::clone(&instances);
         let sim = Sim::build(
@@ -75,6 +82,7 @@ impl Run {
             },
             Some(Box::new(LogChecker::new(namespace()))),
             recording,
+            requests,
         );
         let mut run = Run {
             sim,
@@ -172,13 +180,14 @@ impl Run {
         self.sim.set_recording(false);
         while self.step().is_some() {}
         let instances = self.instances.borrow().clone();
+        let overrides = self.sim.override_status();
         RealRun {
             report: self.report.expect("a finished run has its report"),
             sim: self.sim,
             instances,
             final_owner: self.final_owner,
             final_start: self.final_start,
-            overrides: Vec::new(),
+            overrides,
         }
     }
 

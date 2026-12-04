@@ -7,7 +7,9 @@ use crate::stepping::event::{KeyClass, ReqOp};
 use cambiumdb_core::types::OwnerConfig;
 use serde::Deserialize;
 
-/// The scenario file format version.
+/// The scenario file format version. It versions scenario files only;
+/// [`crate::stepping::SCHEMA_VERSION`] versions the JSON the page reads, and the two may
+/// diverge.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The default extra latency of a forced stall, past the 30 s op deadline.
@@ -219,18 +221,22 @@ impl RunJson {
             cfg.paths = v;
         }
         if let Some(v) = self.crash_rate {
-            cfg.crash_rate = v;
+            cfg.crash_rate = probability("run.crash_rate", v)?;
         }
         if let Some(v) = self.pause_rate {
-            cfg.pause_rate = v;
+            cfg.pause_rate = probability("run.pause_rate", v)?;
         }
         if let Some(f) = self.fault_rates {
+            let p = |name: &str, v: f64| probability(&format!("run.fault_rates.{name}"), v);
             cfg.faults = FaultRates {
-                put_lands_but_ambiguous: f.put_lands_but_ambiguous,
-                put_ambiguous_not_landed: f.put_ambiguous_not_landed,
-                transient: f.transient,
-                stall: f.stall,
-                corrupt_checkpoint: f.corrupt_checkpoint,
+                put_lands_but_ambiguous: p("put_lands_but_ambiguous", f.put_lands_but_ambiguous)?,
+                put_ambiguous_not_landed: p(
+                    "put_ambiguous_not_landed",
+                    f.put_ambiguous_not_landed,
+                )?,
+                transient: p("transient", f.transient)?,
+                stall: p("stall", f.stall)?,
+                corrupt_checkpoint: p("corrupt_checkpoint", f.corrupt_checkpoint)?,
             };
         }
         if let Some(v) = self.max_resubmits {
@@ -240,6 +246,15 @@ impl RunJson {
             cfg.max_steps = v;
         }
         Ok((cfg, profile.owner_config()))
+    }
+}
+
+/// `v`, if it is a probability; otherwise an error naming `field`.
+fn probability(field: &str, v: f64) -> Result<f64, String> {
+    if (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{field}: {v} is not a probability in [0, 1]"))
     }
 }
 

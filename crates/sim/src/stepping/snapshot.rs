@@ -368,7 +368,7 @@ impl Run {
                 }),
                 end: b.end.clone().unwrap_or(EndCheck::Pending),
             },
-            overrides: Vec::new(),
+            overrides: self.sim.override_status(),
         }
     }
 

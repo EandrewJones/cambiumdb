@@ -73,7 +73,7 @@ fn recording_sim_with(cfg: SimConfig) -> Sim<Mock> {
             vec![],
         )
     };
-    Sim::build(cfg, mk, None, true)
+    Sim::build(cfg, mk, None, true, Vec::new())
 }
 
 fn kinds(events: &[Event]) -> Vec<String> {
