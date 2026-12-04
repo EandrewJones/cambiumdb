@@ -5,6 +5,7 @@ use crate::invariants::{
     check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, LogChecker, RunContext,
 };
 use crate::scheduler::{Sim, SimConfig, SimReport};
+use crate::stepping::StartCause;
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
@@ -244,10 +245,20 @@ impl RealRun {
 /// with crashes and pauses off, starts one more
 /// owner on the finished log and runs until it has recovered and gone idle.
 pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
+    simulate_with(cfg, owner, false)
+}
+
+/// As [`simulate`], recording events. Temporary, for the golden test of Task 4; `Run` replaces it.
+#[doc(hidden)]
+pub fn simulate_recording(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
+    simulate_with(cfg, owner, true)
+}
+
+fn simulate_with(cfg: SimConfig, owner: OwnerConfig, recording: bool) -> RealRun {
     let instances = Rc::new(RefCell::new(Vec::new()));
     let ids = Rc::clone(&instances);
     let monitor = Box::new(LogChecker::new(namespace()));
-    let mut sim = Sim::with_monitor(
+    let mut sim = Sim::build(
         cfg,
         move |now, rng| {
             let mut id = [0u8; 16];
@@ -256,12 +267,13 @@ pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
             Owner::new(owner.clone(), namespace(), InstanceId(id), now)
         },
         Some(monitor),
+        recording,
     );
     sim.run();
     sim.set_crash_rate(0.0);
     sim.set_pause_rate(0.0);
     let final_start = sim.now();
-    let final_owner = sim.start_owner(final_start);
+    let final_owner = sim.start_owner_as(final_start, StartCause::Final);
     let report = sim.run();
     let instances = instances.borrow().clone();
     RealRun {

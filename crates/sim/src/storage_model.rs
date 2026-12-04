@@ -1,7 +1,9 @@
 //! In-memory object store with latency and fault injection that records a conformance trace.
 use crate::faults::{roll, unit, Fault, FaultRates, STALL_MAX_US, STALL_MIN_US};
+use crate::stepping::KeyClass;
 use bytes::Bytes;
 use cambiumdb_core::conformance::TraceEvent;
+use cambiumdb_core::keys;
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::Instant;
 use rand_chacha::rand_core::RngCore;
@@ -245,6 +247,26 @@ impl StorageModel {
                 StorageResponse::List(Ok(keys))
             }
         }
+    }
+}
+
+/// What a key names, and its number for epoch, log and checkpoint keys.
+pub(crate) fn classify(key: &Key) -> (KeyClass, Option<u64>) {
+    let k = key.as_str();
+    let class = if k.contains("/epoch/") {
+        KeyClass::Epoch
+    } else if k.contains("/log/") {
+        KeyClass::Log
+    } else if k.contains("/ckpt/") {
+        KeyClass::Ckpt
+    } else if k.contains("/blob/") {
+        KeyClass::Blob
+    } else {
+        return (KeyClass::Other, None);
+    };
+    match class {
+        KeyClass::Blob => (class, None),
+        _ => (class, keys::parse_number(key)),
     }
 }
 

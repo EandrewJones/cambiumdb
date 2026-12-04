@@ -6,7 +6,7 @@
 //! Debug-build time of this test: about 3.5 s (under the 60 s limit, so it is not ignored).
 use cambiumdb_core::types::OwnerConfig;
 use cambiumdb_sim::genome::Genome;
-use cambiumdb_sim::real::{self, simulate, FaultProfile};
+use cambiumdb_sim::real::{self, simulate, simulate_recording, FaultProfile};
 use cambiumdb_sim::scheduler::SimConfig;
 use cambiumdb_sim::storage_model::LatencyProfile;
 
@@ -93,4 +93,17 @@ fn fingerprints_match_golden() {
         "fingerprints differ from the golden file:\n{}",
         differing.join("\n")
     );
+}
+
+/// Recording events must not touch the random stream.
+#[test]
+fn fingerprints_unchanged_with_recording() {
+    let golden = include_str!("golden/fingerprints.txt");
+    for ((label, cfg, owner), line) in runs().into_iter().zip(golden.lines()).take(8) {
+        let got = format!(
+            "{label} {:016x}",
+            simulate_recording(cfg, owner).fingerprint()
+        );
+        assert_eq!(got, line);
+    }
 }

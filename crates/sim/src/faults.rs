@@ -1,4 +1,5 @@
 //! Fault injection rates and the per-request fault roll.
+use crate::stepping::FaultName;
 use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha8Rng;
 
@@ -48,6 +49,19 @@ pub enum Fault {
     CorruptCheckpoint {
         pick: u64,
     },
+}
+
+impl From<Fault> for FaultName {
+    fn from(f: Fault) -> FaultName {
+        match f {
+            Fault::None => FaultName::None,
+            Fault::PutLandsButAmbiguous => FaultName::LandsButAmbiguous,
+            Fault::PutAmbiguousNotLanded => FaultName::AmbiguousNotLanded,
+            Fault::Transient => FaultName::Transient,
+            Fault::Stall => FaultName::Stall,
+            Fault::CorruptCheckpoint { .. } => FaultName::CorruptCheckpoint,
+        }
+    }
 }
 
 /// Uniform in [0, 1).

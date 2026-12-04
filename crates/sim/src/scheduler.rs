@@ -1,11 +1,13 @@
 //! The discrete-event scheduler that drives a `StateMachine` against a `StorageModel`.
 use crate::faults::{unit, Fault, FaultRates};
 use crate::invariants::InvariantViolation;
-use crate::storage_model::{FaultCounts, LatencyProfile, StorageModel};
+use crate::stepping::event::hex;
+use crate::stepping::{AckOutcome, CheckPoint, Event, FaultName, ReplyResult, ReqOp, StartCause};
+use crate::storage_model::{classify, FaultCounts, LatencyProfile, StorageModel};
 use crate::workload;
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
-use cambiumdb_core::storage::{Key, StorageRequest};
+use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId};
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -176,6 +178,10 @@ pub struct Sim<M: StateMachine> {
     lost: Vec<ClientTag>,
     monitor: Option<Box<dyn Monitor>>,
     violation: Option<InvariantViolation>,
+    /// Tags made by a client retry or by a resumed owner's traffic, for `Submitted::resubmit`.
+    resubmit_tags: BTreeSet<ClientTag>,
+    recording: bool,
+    events: Vec<Event>,
 }
 
 /// Client retry delay: uniform in [1 ms, 50 ms).
@@ -201,6 +207,17 @@ impl<M: StateMachine> Sim<M> {
         cfg: SimConfig,
         make_machine: impl FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>) + 'static,
         monitor: Option<Box<dyn Monitor>>,
+    ) -> Self {
+        Self::build(cfg, make_machine, monitor, false)
+    }
+
+    /// As `with_monitor`; with `recording`, the construction itself (the first owner and its
+    /// first requests) is recorded too, which `set_recording` after the fact cannot do.
+    pub(crate) fn build(
+        cfg: SimConfig,
+        make_machine: impl FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>) + 'static,
+        monitor: Option<Box<dyn Monitor>>,
+        recording: bool,
     ) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let submissions = workload::generate(&cfg, &mut rng);
@@ -231,8 +248,11 @@ impl<M: StateMachine> Sim<M> {
             lost: Vec::new(),
             monitor,
             violation: None,
+            resubmit_tags: BTreeSet::new(),
+            recording,
+            events: Vec::new(),
         };
-        let primary = sim.start_owner(Instant(0));
+        let primary = sim.start_owner_as(Instant(0), StartCause::Initial);
         let last_at = submissions.iter().map(|s| s.at.0).max().unwrap_or(0);
         for s in submissions {
             if cfg.zombie {
@@ -261,6 +281,10 @@ impl<M: StateMachine> Sim<M> {
     /// Builds a new machine from the factory in a fresh slot and returns its index. A zombie,
     /// or a restarted owner, is another call to this.
     pub fn start_owner(&mut self, now: Instant) -> usize {
+        self.start_owner_as(now, StartCause::Restart)
+    }
+
+    pub(crate) fn start_owner_as(&mut self, now: Instant, cause: StartCause) -> usize {
         self.now = self.now.max(now);
         let (machine, initial) = (self.make_machine)(self.now, &mut self.rng);
         let owner = self.machines.len();
@@ -272,6 +296,7 @@ impl<M: StateMachine> Sim<M> {
             inflight: 0,
             paused_until: None,
         });
+        self.emit(|| Event::OwnerStarted { owner, cause });
         self.process_outputs(owner, initial);
         owner
     }
@@ -289,6 +314,10 @@ impl<M: StateMachine> Sim<M> {
         let open = std::mem::take(&mut slot.open);
         self.dead.push(machine);
         self.crashes += 1;
+        self.emit(|| Event::Crashed {
+            owner,
+            forced: false,
+        });
         for tag in open {
             self.lose(tag);
         }
@@ -365,6 +394,26 @@ impl<M: StateMachine> Sim<M> {
         self.now
     }
 
+    /// Turns event recording on or off. Off, no event is built.
+    // Used by `Run` (next task) and the scheduler's tests until then.
+    #[allow(dead_code)]
+    pub(crate) fn set_recording(&mut self, on: bool) {
+        self.recording = on;
+    }
+
+    /// The events recorded since the last call.
+    #[allow(dead_code)]
+    pub(crate) fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The only way an event is recorded; does nothing, and builds nothing, when off.
+    fn emit(&mut self, e: impl FnOnce() -> Event) {
+        if self.recording {
+            self.events.push(e());
+        }
+    }
+
     /// Processes the earliest event. Returns false when the queue is empty.
     fn step(&mut self) -> bool {
         let Some(Reverse(ev)) = self.queue.pop() else {
@@ -423,7 +472,7 @@ impl<M: StateMachine> Sim<M> {
         };
         let now = self.now;
         self.crash(victim, now);
-        self.start_owner(now);
+        self.start_owner_as(now, StartCause::Restart);
     }
 
     /// Freezes an idle owner (nothing in flight, nothing open) and starts a replacement, as
@@ -443,15 +492,21 @@ impl<M: StateMachine> Sim<M> {
         let until = Instant(self.now.0 + PAUSE_MIN_US + self.rng.next_u64() % PAUSE_SPREAD_US);
         self.machines[victim].paused_until = Some(until);
         self.pauses += 1;
+        self.emit(|| Event::Paused {
+            owner: victim,
+            until_us: until.0,
+            forced: false,
+        });
         self.schedule(victim, until, EventKind::Resume);
         let now = self.now;
-        self.start_owner(now);
+        self.start_owner_as(now, StartCause::PauseReplacement);
     }
 
     /// Ends a pause, then sends the owner traffic: alternately an earlier op again (same
     /// `op_id`, new tag) and a copy of one under a fresh `op_id`.
     fn resume(&mut self, owner: usize) {
         self.machines[owner].paused_until = None;
+        self.emit(|| Event::Resumed { owner });
         if self.machines[owner].machine.is_none() || self.submissions.is_empty() {
             return;
         }
@@ -464,6 +519,7 @@ impl<M: StateMachine> Sim<M> {
                 self.rng.fill_bytes(&mut op.op_id.0);
             }
             let new_tag = ClientTag(self.next_tag);
+            self.resubmit_tags.insert(new_tag);
             let at = Instant(self.now.0 + 1_000 * (i + 1));
             self.submit(owner, at, new_tag, op);
         }
@@ -499,15 +555,22 @@ impl<M: StateMachine> Sim<M> {
     /// Keeps the first violation, stamped with the step and time it was seen.
     fn observe(&mut self, r: Result<(), InvariantViolation>) {
         if let (Err(v), None) = (r, &self.violation) {
-            self.violation = Some(InvariantViolation {
+            let violation = InvariantViolation {
                 id: v.id,
                 detail: format!("step {} at {}us: {}", self.steps, self.now.0, v.detail),
+            };
+            self.emit(|| Event::InvariantBroken {
+                id: violation.id,
+                detail: violation.detail.clone(),
+                at: CheckPoint::PerStep,
             });
+            self.violation = Some(violation);
         }
     }
 
     fn lose(&mut self, tag: ClientTag) {
         self.lost.push(tag);
+        self.emit(|| Event::Lost { tag: tag.0 });
         self.resubmit(tag);
     }
 
@@ -527,9 +590,16 @@ impl<M: StateMachine> Sim<M> {
         }
         *used += 1;
         self.resubmits += 1;
-        let tag = ClientTag(self.next_tag);
+        let new_tag = ClientTag(self.next_tag);
         let delay = RESUBMIT_MIN_US + self.rng.next_u64() % RESUBMIT_SPREAD_US;
         let at = Instant(self.now.0 + delay);
+        self.resubmit_tags.insert(new_tag);
+        self.emit(|| Event::ResubmitScheduled {
+            tag: tag.0,
+            new_tag: new_tag.0,
+            at_us: at.0,
+        });
+        let tag = new_tag;
         self.register(tag, &op);
         self.schedule(0, at, EventKind::Submit { tag, op, any: true });
     }
@@ -558,20 +628,35 @@ impl<M: StateMachine> Sim<M> {
                     }
                     _ => None,
                 };
+                let reply_key = self
+                    .recording
+                    .then(|| request_key(&request).as_str().to_owned());
                 let resp = self.storage.complete(request, fault, start, now);
-                if let Some(key) = created.filter(|k| self.storage.contains(k)) {
+                let created = created.filter(|k| self.storage.contains(k));
+                let delivered = current(self);
+                self.emit(|| Event::Reply {
+                    owner,
+                    req: req.0,
+                    key: reply_key.unwrap_or_default(),
+                    result: reply_result(&resp, fault),
+                    created: created.is_some(),
+                    delivered,
+                });
+                if let Some(key) = created {
                     if let Some(m) = self.monitor.as_mut() {
                         let r = m.on_landed(&key, &self.storage, start, now);
                         self.observe(r);
                     }
                 }
-                if !current(self) {
+                if !delivered {
                     return;
                 }
                 (owner, Input::Storage { req, resp })
             }
             EventKind::Tick => {
-                if !current(self) {
+                let delivered = current(self);
+                self.emit(|| Event::TimerFired { owner, delivered });
+                if !delivered {
                     return;
                 }
                 (owner, Input::Tick)
@@ -583,7 +668,7 @@ impl<M: StateMachine> Sim<M> {
                 (owner, input)
             }
             EventKind::StartOwner => {
-                self.start_owner(now);
+                self.start_owner_as(now, StartCause::Zombie);
                 return;
             }
             EventKind::Resume => {
@@ -601,11 +686,23 @@ impl<M: StateMachine> Sim<M> {
                     return;
                 };
                 self.machines[target].open.insert(tag);
+                let resubmit = self.resubmit_tags.contains(&tag);
+                self.emit(|| Event::Submitted {
+                    owner: target,
+                    tag: tag.0,
+                    op_id: hex(&op.op_id.0),
+                    paths: op_paths(&op),
+                    resubmit,
+                });
                 (target, Input::Submit { op, tag })
             }
         };
         if let Some(until) = self.machines[owner].paused_until {
             // Frozen: hold the input until the owner resumes.
+            self.emit(|| Event::Held {
+                owner,
+                until_us: until.0,
+            });
             self.schedule(owner, until, EventKind::Deliver(input));
             return;
         }
@@ -627,6 +724,29 @@ impl<M: StateMachine> Sim<M> {
                     let issued = self.storage.issue(&mut self.rng, &request);
                     let at = Instant(self.now.0 + issued.latency_us);
                     self.machines[owner].inflight += 1;
+                    self.emit(|| {
+                        let key = request_key(&request);
+                        let (class, number) = classify(key);
+                        let (op, bytes) = match &request {
+                            StorageRequest::PutIfAbsent { bytes, .. } => {
+                                (ReqOp::Put, u32::try_from(bytes.len()).unwrap_or(u32::MAX))
+                            }
+                            StorageRequest::Get { .. } => (ReqOp::Get, 0),
+                            StorageRequest::List { .. } => (ReqOp::List, 0),
+                        };
+                        Event::RequestSent {
+                            owner,
+                            req: req.0,
+                            op,
+                            class,
+                            number,
+                            key: key.as_str().to_owned(),
+                            bytes,
+                            due_us: at.0,
+                            planned_fault: FaultName::from(issued.fault),
+                            forced: false,
+                        }
+                    });
                     self.schedule(
                         owner,
                         at,
@@ -645,6 +765,22 @@ impl<M: StateMachine> Sim<M> {
                         self.observe(r);
                     }
                     let retry = matches!(outcome, Outcome::Unknown | Outcome::NotCommitted);
+                    let op_id = self.submissions[&tag].op_id;
+                    self.emit(|| {
+                        let (outcome, seq) = match &outcome {
+                            Outcome::Committed { seq } => (AckOutcome::Committed, Some(seq.0)),
+                            Outcome::Conflict { .. } => (AckOutcome::Conflict, None),
+                            Outcome::NotCommitted => (AckOutcome::NotCommitted, None),
+                            Outcome::Unknown => (AckOutcome::Unknown, None),
+                        };
+                        Event::Acked {
+                            owner,
+                            tag: tag.0,
+                            op_id: hex(&op_id.0),
+                            outcome,
+                            seq,
+                        }
+                    });
                     self.acks.push((tag, outcome, self.now));
                     self.ack_owners.push(owner);
                     if retry {
@@ -653,10 +789,29 @@ impl<M: StateMachine> Sim<M> {
                 }
                 Output::Closed { reason } => {
                     self.machines[owner].closed = true;
+                    self.emit(|| Event::Closed {
+                        owner,
+                        reason: match &reason {
+                            CloseReason::Fenced => "fenced".to_owned(),
+                            CloseReason::Corrupt(why) => format!("corrupt: {why}"),
+                            CloseReason::StoragePermanent(why) => {
+                                format!("storage_permanent: {why}")
+                            }
+                        },
+                    });
                     self.closed.push(reason);
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
-                Output::Notice(n) => self.notices.push((owner, n)),
+                Output::Notice(n) => {
+                    self.emit(|| match &n {
+                        Notice::CheckpointSkipped { segment, reason } => Event::CheckpointSkipped {
+                            owner,
+                            segment: segment.0,
+                            reason: reason.clone(),
+                        },
+                    });
+                    self.notices.push((owner, n));
+                }
             }
         }
     }
@@ -674,3 +829,47 @@ impl<M: StateMachine> Sim<M> {
         }));
     }
 }
+
+/// The key a request names: a list's prefix stands in for it.
+fn request_key(request: &StorageRequest) -> &Key {
+    match request {
+        StorageRequest::PutIfAbsent { key, .. } | StorageRequest::Get { key, .. } => key,
+        StorageRequest::List { prefix } => prefix,
+    }
+}
+
+/// Every path an op touches, sorted.
+fn op_paths(op: &Op) -> Vec<String> {
+    let all: BTreeSet<&str> = op
+        .requirements
+        .keys()
+        .chain(op.updates.keys())
+        .chain(op.reads.keys())
+        .map(|p| p.as_str())
+        .collect();
+    all.into_iter().map(str::to_owned).collect()
+}
+
+fn reply_result(resp: &StorageResponse, fault: Fault) -> ReplyResult {
+    match resp {
+        StorageResponse::Put(Ok(PutOutcome::Created)) => ReplyResult::Created,
+        StorageResponse::Put(Ok(PutOutcome::AlreadyExists)) => ReplyResult::AlreadyExists,
+        StorageResponse::Put(Err(StorageError::Ambiguous)) => ReplyResult::Ambiguous {
+            landed: fault == Fault::PutLandsButAmbiguous,
+        },
+        StorageResponse::Get(Ok(Some(b))) => ReplyResult::Found {
+            bytes: u32::try_from(b.len()).unwrap_or(u32::MAX),
+        },
+        StorageResponse::Get(Ok(None)) => ReplyResult::NotFound,
+        StorageResponse::List(Ok(keys)) => ReplyResult::Listed {
+            keys: keys.iter().map(|k| k.as_str().to_owned()).collect(),
+        },
+        // The model injects no permanent errors.
+        StorageResponse::Put(Err(_))
+        | StorageResponse::Get(Err(_))
+        | StorageResponse::List(Err(_)) => ReplyResult::Transient,
+    }
+}
+
+#[cfg(test)]
+mod tests;

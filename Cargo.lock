@@ -1204,6 +1204,8 @@ dependencies = [
  "crc32c",
  "libm",
  "rand_chacha 0.9.0",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
