@@ -60,12 +60,14 @@ impl LatencyProfile {
             (self.get_p50_us, self.get_p99_us)
         };
         let (p50, p99) = (p50.max(1) as f64, p99.max(p50) as f64);
-        let sigma = (p99 / p50).ln() / Z99;
+        // libm, not std: std's ln/exp/cos come from glibc natively and from Rust's libm port on
+        // wasm, and can differ in the last bit. libm everywhere keeps draws identical.
+        let sigma = libm::log(p99 / p50) / Z99;
         // Box-Muller, always two draws.
         let u1 = 1.0 - unit(rng);
         let u2 = unit(rng);
-        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-        ((p50 * (sigma * z).exp()).round() as u64).max(1)
+        let z = libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(std::f64::consts::TAU * u2);
+        ((p50 * libm::exp(sigma * z)).round() as u64).max(1)
     }
 }
 
