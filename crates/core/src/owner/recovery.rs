@@ -1,12 +1,13 @@
 //! Recovery, S1-S4 (spec section 5.5): claim an epoch, load the latest checkpoint, probe and
 //! replay the log tail, then write a fence segment.
-use super::state::{FenceState, LoadState, Phase, ProbeState, Purpose, ServingState};
+use super::state::{FenceState, LoadState, Phase, Purpose, ServingState};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
 use crate::coverage::Transition;
 use crate::encoding::{decode_checkpoint, decode_segment, encode_segment, segment_hash};
 use crate::index::Index;
 use crate::keys;
 use crate::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
+use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
 
@@ -257,7 +258,7 @@ impl Owner {
         self.checkpointer
             .start_tail(index.last_segment().0, ckpt_len);
         self.index = index;
-        self.enter(Phase::ProbeTail(ProbeState::new(first)));
+        self.enter(Phase::ProbeTail(TailReader::new(first)));
         self.pump_probe();
     }
 
@@ -265,47 +266,15 @@ impl Owner {
         self.index.last_segment().0 + 1
     }
 
-    /// Issues Gets while the window and the byte budget allow. Each outstanding Get reserves
-    /// the largest segment seen so far against `probe_bytes`; `next_replay` is exempt from the
-    /// budget because it is replayed on arrival, never buffered, so the probe cannot stall.
+    /// Issues the Gets the tail reader allows (see `TailReader::issue`).
     fn pump_probe(&mut self) {
         let next_replay = self.next_replay();
-        let window = self.config.probe_window.max(1) as usize;
+        let window = self.config.probe_window;
         let budget = self.config.probe_bytes;
-        loop {
-            let Phase::ProbeTail(p) = &mut self.phase else {
-                return;
-            };
-            // `next_replay` is never buffered (it replays on arrival), so the buffer alone must
-            // respect the budget.
-            debug_assert!(
-                p.buffered_bytes <= budget && !p.buffer.contains_key(&next_replay),
-                "probe buffer {} over budget {budget}",
-                p.buffered_bytes
-            );
-            if p.outstanding.len() >= window {
-                return;
-            }
-            let slot = match p.refetch.first() {
-                Some(&r) => r.min(p.next_issue),
-                None => p.next_issue,
-            };
-            if p.first_none.is_some_and(|n| slot >= n) {
-                return;
-            }
-            if slot != next_replay {
-                let Some(est) = p.largest_seen else {
-                    return;
-                };
-                let reserved = (p.outstanding.len() as u64 + 1).saturating_mul(est);
-                if p.buffered_bytes.saturating_add(reserved) > budget {
-                    return;
-                }
-            }
-            if !p.refetch.remove(&slot) {
-                p.next_issue += 1;
-            }
-            p.outstanding.insert(slot);
+        let Phase::ProbeTail(p) = &mut self.phase else {
+            return;
+        };
+        for slot in p.issue(next_replay, window, budget) {
             let s = SegNo(slot);
             self.send(
                 Purpose::Probe(s),
@@ -323,41 +292,7 @@ impl Owner {
         let Phase::ProbeTail(p) = &mut self.phase else {
             return;
         };
-        if !p.outstanding.remove(&slot) {
-            return;
-        }
-        let mut replay_now = None;
-        match got {
-            None => {
-                if p.first_none.is_none_or(|n| slot < n) {
-                    p.first_none = Some(slot);
-                    // Anything above the end of the log is a racing writer's; the fence will
-                    // meet it through the slot rule.
-                    let dropped = p.buffer.split_off(&slot);
-                    p.buffered_bytes -= dropped.values().map(|b| b.len() as u64).sum::<u64>();
-                    p.refetch.retain(|&r| r < slot);
-                }
-            }
-            Some(bytes) => {
-                let len = bytes.len() as u64;
-                p.largest_seen = Some(p.largest_seen.map_or(len, |l| l.max(len)));
-                if p.first_none.is_some_and(|n| slot >= n) {
-                    // Beyond the end of the log: not needed.
-                } else if slot == next_replay {
-                    replay_now = Some(bytes);
-                } else if p.buffered_bytes + len > budget {
-                    p.refetch.insert(slot);
-                } else {
-                    p.buffered_bytes += len;
-                    p.buffer.insert(slot, bytes);
-                }
-            }
-        }
-        if let Some(bytes) = replay_now {
-            if let Err(reason) = self.replay_slot(slot, &bytes) {
-                return self.close_as(Transition::T6, reason);
-            }
-        }
+        p.arrived(slot, next_replay, budget, got);
         if let Err(reason) = self.drain_probe_buffer() {
             return self.close_as(Transition::T6, reason);
         }
@@ -365,7 +300,7 @@ impl Owner {
         let Phase::ProbeTail(p) = &self.phase else {
             return;
         };
-        if p.first_none == Some(next_replay) {
+        if p.ended_at(next_replay).is_some() {
             self.coverage.record(Transition::T5);
             self.start_fence();
         } else {
@@ -373,17 +308,16 @@ impl Owner {
         }
     }
 
-    /// Replays buffered slots while the next one is present.
+    /// Replays arrived slots while the next one is present.
     fn drain_probe_buffer(&mut self) -> Result<(), CloseReason> {
         loop {
             let slot = self.next_replay();
             let Phase::ProbeTail(p) = &mut self.phase else {
                 return Ok(());
             };
-            let Some(bytes) = p.buffer.remove(&slot) else {
+            let Some(bytes) = p.take(slot) else {
                 return Ok(());
             };
-            p.buffered_bytes -= bytes.len() as u64;
             self.replay_slot(slot, &bytes)?;
         }
     }

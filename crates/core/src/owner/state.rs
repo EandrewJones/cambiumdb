@@ -4,6 +4,7 @@
 //! may end in `Closed`, which is terminal. Entering a phase forgets every outstanding request and
 //! retry timer of the previous one, so a late response to an abandoned request is ignored.
 use crate::storage::StorageRequest;
+use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,7 @@ pub(crate) enum Phase {
     /// ones and finally to an empty index.
     LoadCheckpoint(LoadState),
     /// S3: windowed parallel Gets of the log tail, replayed in slot order.
-    ProbeTail(ProbeState),
+    ProbeTail(TailReader),
     /// S4: put our empty fence segment at the next slot.
     WriteFence(FenceState),
     /// S5-S8: group commit (see `commit`).
@@ -101,40 +102,6 @@ impl Backoff {
     }
     pub(crate) fn reset(&mut self) {
         self.next_us = None;
-    }
-}
-
-/// The tail probe. Slots are segment numbers; `next_replay` (owned by the index, as
-/// `last_segment + 1`) is the only slot that may be replayed next.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ProbeState {
-    /// Lowest slot never issued.
-    pub(crate) next_issue: u64,
-    /// Issued with no usable result yet, including slots waiting on a retry timer.
-    pub(crate) outstanding: BTreeSet<u64>,
-    /// Slots whose bytes arrived but were dropped to stay within `probe_bytes`.
-    pub(crate) refetch: BTreeSet<u64>,
-    /// Fetched, not yet replayed. Never contains `next_replay`.
-    pub(crate) buffer: BTreeMap<u64, Bytes>,
-    pub(crate) buffered_bytes: u64,
-    /// Largest segment seen so far: the per-Get reservation against `probe_bytes`. `None`
-    /// until the first segment arrives, so only `next_replay` is fetched until then.
-    pub(crate) largest_seen: Option<u64>,
-    /// Lowest slot that returned `None`. Nothing at or above it is issued or replayed.
-    pub(crate) first_none: Option<u64>,
-}
-
-impl ProbeState {
-    pub(crate) fn new(first_slot: u64) -> Self {
-        ProbeState {
-            next_issue: first_slot,
-            outstanding: BTreeSet::new(),
-            refetch: BTreeSet::new(),
-            buffer: BTreeMap::new(),
-            buffered_bytes: 0,
-            largest_seen: None,
-            first_none: None,
-        }
     }
 }
 

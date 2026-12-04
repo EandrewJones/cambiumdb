@@ -33,6 +33,9 @@ struct Mock {
 }
 
 impl StateMachine for Mock {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, _now: Instant) {
         match input {
             Input::Submit { tag, .. } => {
@@ -282,6 +285,9 @@ struct CkptTwice {
 const CKPT_KEY: &str = "ns/sim/ckpt/00000000000000000001";
 
 impl StateMachine for CkptTwice {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, _now: Instant) {
         let put = |req| Output::Storage {
             req: ReqId(req),

@@ -199,7 +199,7 @@ struct RequestOverride {
 /// instance id) from the simulation's RNG.
 type Factory<M> = Box<dyn FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>)>;
 
-pub struct Sim<M: StateMachine> {
+pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     rng: ChaCha8Rng,
     now: Instant,
     queue: BinaryHeap<Reverse<Queued>>,
@@ -259,7 +259,7 @@ const MAX_QUEUED_EVENTS: usize = 200_000;
 /// A resumed owner is sent this many ops, 1 ms apart.
 const RESUME_TRAFFIC: u64 = 8;
 
-impl<M: StateMachine> Sim<M> {
+impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     pub fn new(
         cfg: SimConfig,
         make_machine: impl FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>) + 'static,

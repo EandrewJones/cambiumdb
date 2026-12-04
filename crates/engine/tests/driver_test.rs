@@ -29,6 +29,9 @@ impl MockMachine {
 }
 
 impl StateMachine for MockMachine {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, _now: Instant) {
         (self.script)(&input, &mut self.queue);
         self.inputs.push(input);

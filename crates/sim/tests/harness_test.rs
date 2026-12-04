@@ -60,6 +60,9 @@ fn key(n: u64) -> Key {
 }
 
 impl StateMachine for Mock {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, now: Instant) {
         match input {
             Input::Submit { tag, .. } => {

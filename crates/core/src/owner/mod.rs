@@ -90,8 +90,10 @@ pub enum SkipKind {
 }
 
 pub trait StateMachine {
-    fn handle(&mut self, input: Input, now: Instant);
-    fn poll(&mut self) -> Option<Output>;
+    type Input;
+    type Output;
+    fn handle(&mut self, input: Self::Input, now: Instant);
+    fn poll(&mut self) -> Option<Self::Output>;
     /// The expiry cutoff (Unix ms) of the newest segment this machine has frozen: an op id
     /// with a smaller time is answered `Outcome::Expired`. 0 for a machine with no cutoff. The
     /// simulator reads it to check that every `Expired` ack is justified.
@@ -427,6 +429,9 @@ fn mismatched() -> CloseReason {
 }
 
 impl StateMachine for Owner {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, now: Instant) {
         self.now = self.now.max(now);
         match input {

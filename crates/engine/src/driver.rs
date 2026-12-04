@@ -290,7 +290,7 @@ pub struct Driver;
 type StorageFuture = Pin<Box<dyn Future<Output = (ReqId, Result<StorageResponse, String>)> + Send>>;
 
 impl Driver {
-    pub fn spawn<M: StateMachine + Send + 'static>(
+    pub fn spawn<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
         machine: M,
         initial: Vec<Output>,
         storage: Arc<dyn Storage>,
@@ -301,7 +301,7 @@ impl Driver {
 
     /// Like `spawn`, and also records wall and in-`handle` time per phase, as named by
     /// `phase_of`, until it first returns `"serving"` or `"closed"`.
-    pub fn spawn_with_phases<M: StateMachine + Send + 'static>(
+    pub fn spawn_with_phases<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
         machine: M,
         initial: Vec<Output>,
         storage: Arc<dyn Storage>,
@@ -311,7 +311,7 @@ impl Driver {
         Self::spawn_inner(machine, initial, storage, clock, Some(phase_of))
     }
 
-    fn spawn_inner<M: StateMachine + Send + 'static>(
+    fn spawn_inner<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
         machine: M,
         initial: Vec<Output>,
         storage: Arc<dyn Storage>,
@@ -372,7 +372,7 @@ struct Task<M> {
     wake: Option<Instant>,
 }
 
-impl<M: StateMachine + Send + 'static> Task<M> {
+impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
     /// Handles one output. `Some(reason)` means the driver must stop.
     fn apply(&mut self, out: Output) -> Option<ClosedBy> {
         match out {
