@@ -144,6 +144,7 @@ pub struct AckSummary {
     pub conflict: u32,
     pub not_committed: u32,
     pub unknown: u32,
+    pub expired: u32,
     /// Submissions that never got an ack.
     pub lost: u32,
     /// The last 20 `acked` events, oldest first.
@@ -222,6 +223,7 @@ pub(super) struct Book {
     conflict: u32,
     not_committed: u32,
     unknown: u32,
+    expired: u32,
     recent: VecDeque<Event>,
     /// Why each slot closed, by slot.
     closed: Vec<Option<String>>,
@@ -252,6 +254,7 @@ impl Run {
                         AckOutcome::Conflict => b.conflict += 1,
                         AckOutcome::NotCommitted => b.not_committed += 1,
                         AckOutcome::Unknown => b.unknown += 1,
+                        AckOutcome::Expired => b.expired += 1,
                     }
                     if b.recent.len() == RECENT_ACKS {
                         b.recent.pop_front();
@@ -375,6 +378,7 @@ impl Run {
                 conflict: b.conflict,
                 not_committed: b.not_committed,
                 unknown: b.unknown,
+                expired: b.expired,
                 lost: u32::try_from(self.sim.lost_count()).unwrap_or(u32::MAX),
                 recent: b.recent.iter().cloned().collect(),
             },

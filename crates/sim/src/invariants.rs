@@ -514,7 +514,8 @@ impl LogChecker {
                     format!("op {id} acked Conflict, but the stored log has {other:?}"),
                 ),
             },
-            Outcome::NotCommitted | Outcome::Unknown => Ok(()),
+            // `Expired` is never logged; invariant 11 checks it against the cutoff.
+            Outcome::NotCommitted | Outcome::Unknown | Outcome::Expired => Ok(()),
         }
     }
 
@@ -949,7 +950,8 @@ fn check_resolution(
                     }
                 }
             }
-            Outcome::NotCommitted => {}
+            // Neither resolves the op.
+            Outcome::NotCommitted | Outcome::Expired => {}
         }
     }
     for tag in ctx.lost {

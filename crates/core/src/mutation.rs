@@ -19,6 +19,12 @@ pub enum Mutation {
     HigherEpochAbsorbable,
     /// Closes Corrupt on a bad checkpoint instead of falling back.
     CloseOnBadCheckpoint,
+    /// Computes a frozen segment's expiry cutoff without the `max` with the frozen cutoff, so
+    /// a header may record a lower cutoff than the segment before it.
+    ExpiryCutoffNotMonotone,
+    /// Skips admission's expiry check: an op id below the frozen cutoff is evaluated and
+    /// logged instead of acked `Expired`.
+    ExpiryIgnoredOnAdmit,
 }
 
 thread_local! {

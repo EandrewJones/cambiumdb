@@ -67,9 +67,10 @@ Counts for seeds 0..10000, `s3-standard` (2026-12-02; 17 s, 28 s and 21 s wall o
 | outcome:Conflict | 1447962 | 1613074 | 1442085 |
 | outcome:NotCommitted | 74522 | 395661 | 70061 |
 | outcome:Unknown | 24554 | 56923 | 22962 |
+| outcome:Expired | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | distinct pairs | 74 | 75 | 80 |
 
-Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`), and T26 without `--faults checkpoint-damage` (nothing else damages a checkpoint).
+Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`), T26 without `--faults checkpoint-damage` (nothing else damages a checkpoint), and `outcome:Expired` everywhere (the simulator sends no wall clock and stays under `max_outcomes`, so no expiry cutoff is raised).
 
 ## Stepping and scenarios
 

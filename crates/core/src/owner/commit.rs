@@ -1,11 +1,28 @@
 //! Serving, S5-S8 (spec section 5.5, group commit): immediate validation, batching, blobs,
 //! the segment put, acks and exactly-once delivery.
 //!
-//! - **Admission.** An op is validated on arrival, checked for a duplicate `op_id` (the index's
-//!   outcomes, then `waiters`, which holds every op of the in-flight and building batches), and
-//!   its requirements are decided against committed state, then the in-flight batch, then
-//!   earlier ops of the building batch. The verdict is final for that batch, but is acked only
-//!   once the segment recording it is durable.
+//! - **Admission**, in order (spec section 1.1):
+//!   1. a known `op_id` (the index's outcomes) gets its stored outcome;
+//!   2. a pending one (`waiters`, every op of the in-flight and building batches) attaches to
+//!      the original;
+//!   3. an id whose time is below the frozen cutoff (the in-flight segment's, else the
+//!      index's) is acked `Expired` and not logged;
+//!   4. an id stamped more than `max_future_ms` past the owner's wall clock is acked
+//!      `NotCommitted`;
+//!   5. otherwise the op is validated and its requirements are decided against committed
+//!      state, then the in-flight batch, then earlier ops of the building batch. The verdict is
+//!      final for that batch, but is acked only once the segment recording it is durable.
+//! - **The expiry cutoff.** Each frozen segment (a batch here, the fence in recovery) records
+//!   `max(frozen_cutoff, wall_ms - op_retention_ms, count_cutoff)`; applying it prunes the
+//!   outcomes below it. It never makes an op apply twice. Say op X with id time `t` was logged
+//!   in segment `s` and is resubmitted later. Header cutoffs never decrease along the log, as
+//!   each is a `max` with the one before. If X's outcome is still in the index, step 1 returns
+//!   it. If it was pruned, some applied cutoff `c' > t`, so the frozen cutoff is at least `c'`
+//!   and step 3 answers `Expired` before anything is evaluated. Every owner's index is a
+//!   replay of the same log, so this holds across owners. Wall time and `max_outcomes` only
+//!   choose which outcomes are kept: clock skew gives a spurious `Expired` or longer
+//!   retention, never a second application. An op admitted before a raise is still logged
+//!   (the log check uses the cutoff before its segment) and acked `Committed`.
 //! - **Batches.** The first op of a batch arms the window. A batch closes when the window
 //!   passes or when the next op would exceed `max_batch_ops` / `max_batch_bytes` (it closes at
 //!   once when it is exactly full). Closing freezes it only when no batch is in flight: exactly
@@ -146,6 +163,25 @@ impl Owner {
             tags.push(tag);
             return Ok(());
         }
+        let t = op.op_id.unix_ms();
+        #[cfg(feature = "mutation-testing")]
+        let check_expiry = !crate::mutation::on(crate::mutation::Mutation::ExpiryIgnoredOnAdmit);
+        #[cfg(not(feature = "mutation-testing"))]
+        let check_expiry = true;
+        if check_expiry && t < self.frozen_cutoff() {
+            // Its outcome, if it had one, may have been pruned: evaluating it could apply it
+            // twice. Not logged.
+            self.ack(tag, Outcome::Expired);
+            return Ok(());
+        }
+        if self
+            .wall_ms
+            .is_some_and(|w| t > w.saturating_add(self.config.max_future_ms))
+        {
+            // Stamped by a clock far ahead of ours: it would outlive the retention window.
+            self.ack(tag, Outcome::NotCommitted);
+            return Ok(());
+        }
         if op.validate().is_err() {
             // Malformed and unknown: it can never be logged, so it is definitely not committed.
             self.ack(tag, Outcome::NotCommitted);
@@ -256,6 +292,46 @@ impl Owner {
         b.ops.push(BatchOp { op, verdict });
     }
 
+    // ---- the expiry cutoff --------------------------------------------------------------
+
+    /// The cutoff of the newest frozen segment: the in-flight one if any, else the index's.
+    pub(super) fn frozen_cutoff(&self) -> u64 {
+        self.serving()
+            .and_then(|st| st.inflight.as_ref())
+            .map_or(self.index.expiry_cutoff_ms(), |f| {
+                f.segment.header.expiry_cutoff_ms
+            })
+    }
+
+    /// The cutoff to record in a segment frozen now (a batch or the fence):
+    /// `max(frozen_cutoff, wall_ms - op_retention_ms, count_cutoff)`. The wall term is skipped
+    /// before the first `WallClock` and when retention is unbounded; `count_cutoff` is the id
+    /// time of the oldest of the newest `max_outcomes` outcomes, when there are more.
+    pub(super) fn next_cutoff(&self) -> u64 {
+        let wall = match self.wall_ms {
+            Some(w) if self.config.op_retention_ms != u64::MAX => {
+                w.saturating_sub(self.config.op_retention_ms)
+            }
+            _ => 0,
+        };
+        let outcomes = self.index.outcomes();
+        let excess = (outcomes.len() as u64).saturating_sub(self.config.max_outcomes);
+        let count = if excess > 0 {
+            // Walks only the excess.
+            outcomes
+                .keys()
+                .nth(excess as usize)
+                .map_or(0, OpId::unix_ms)
+        } else {
+            0
+        };
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::ExpiryCutoffNotMonotone) {
+            return wall.max(count);
+        }
+        self.frozen_cutoff().max(wall).max(count)
+    }
+
     // ---- freezing and putting -----------------------------------------------------------
 
     fn flush_if_due(&mut self) {
@@ -285,7 +361,7 @@ impl Owner {
             batch: self.batch_counter,
         };
         let (ns, epoch) = (self.ns.clone(), self.epoch);
-        let expiry_cutoff_ms = self.index.expiry_cutoff_ms();
+        let expiry_cutoff_ms = self.next_cutoff();
         let Some(st) = self.serving_mut() else {
             return;
         };
@@ -360,7 +436,6 @@ impl Owner {
                 first_seq,
                 last_seq: Seq(seq),
                 prev_hash,
-                // The index's current cutoff for now; the freeze-time rule replaces this.
                 expiry_cutoff_ms,
             },
             entries,

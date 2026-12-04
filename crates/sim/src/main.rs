@@ -275,6 +275,7 @@ struct Totals {
     conflicts: u64,
     unknown: u64,
     not_committed: u64,
+    expired: u64,
     fenced: u64,
     corrupted_checkpoints: u64,
     skipped_checkpoints: u64,
@@ -303,6 +304,7 @@ impl Totals {
                 Outcome::Conflict { .. } => self.conflicts += 1,
                 Outcome::Unknown => self.unknown += 1,
                 Outcome::NotCommitted => self.not_committed += 1,
+                Outcome::Expired => self.expired += 1,
             }
         }
     }
@@ -349,7 +351,8 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
     );
     println!(
         "  steps {}, crashes {}, pauses {}, resubmits {}, closes {}; acks: committed {}, \
-         conflict {}, unknown {}, not-committed {}; checkpoints: corrupted {}, skipped {}",
+         conflict {}, unknown {}, not-committed {}, expired {}; checkpoints: corrupted {}, \
+         skipped {}",
         t.steps,
         t.crashes,
         t.pauses,
@@ -359,6 +362,7 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
         t.conflicts,
         t.unknown,
         t.not_committed,
+        t.expired,
         t.corrupted_checkpoints,
         t.skipped_checkpoints
     );

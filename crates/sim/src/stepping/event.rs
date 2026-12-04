@@ -82,6 +82,9 @@ pub enum AckOutcome {
     Conflict,
     NotCommitted,
     Unknown,
+    /// The op id's time was below the owner's expiry cutoff: its outcome, if any, was
+    /// forgotten. Not logged and not retried.
+    Expired,
 }
 
 /// When an invariant was checked.

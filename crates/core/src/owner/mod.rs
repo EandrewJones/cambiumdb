@@ -31,6 +31,11 @@ pub enum Input {
         tag: ClientTag,
     },
     Tick,
+    /// The driver's wall clock, in Unix milliseconds, sent before each `Submit` and `Tick`. The
+    /// owner keeps the largest it saw; it only moves the expiry cutoff, never safety.
+    WallClock {
+        unix_ms: u64,
+    },
     Storage {
         req: ReqId,
         resp: StorageResponse,
@@ -85,6 +90,8 @@ pub struct Owner {
     index: Index,
     phase: Phase,
     now: Instant,
+    /// The largest `Input::WallClock` seen, in Unix milliseconds; `None` until the first.
+    wall_ms: Option<u64>,
     /// The `batch` half of the next writer token we freeze.
     batch_counter: u64,
     outbox: VecDeque<Output>,
@@ -169,6 +176,7 @@ impl Owner {
             index,
             phase,
             now,
+            wall_ms: None,
             batch_counter: 0,
             outbox: VecDeque::new(),
             next_req: 0,
@@ -395,6 +403,9 @@ impl StateMachine for Owner {
         match input {
             Input::Submit { op, tag } => self.on_submit(op, tag),
             Input::Tick => self.armed = None,
+            Input::WallClock { unix_ms } => {
+                self.wall_ms = Some(self.wall_ms.map_or(unix_ms, |w| w.max(unix_ms)))
+            }
             Input::Storage { req, resp } => self.on_storage(req, resp),
         }
         if !matches!(self.phase, Phase::Closed) {

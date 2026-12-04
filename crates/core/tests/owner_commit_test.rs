@@ -6,8 +6,8 @@ use bytes::Bytes;
 use cambiumdb_core::encoding::{decode_segment, segment_hash};
 use cambiumdb_core::index::fetch_for;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Owner};
-use cambiumdb_core::storage::{PutOutcome, StorageError, StorageResponse};
+use cambiumdb_core::owner::{CloseReason, Input, Owner, StateMachine};
+use cambiumdb_core::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1106,4 +1106,275 @@ fn each_frozen_segment_gets_a_fresh_writer_token() {
         tokens.iter().map(|t| t.batch).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
+}
+
+// ---- expiry: admission against the cutoff, max_outcomes ------------------------------------
+
+/// Retention 1 s, ids at most 100 ms ahead of the owner's wall clock, at most 3 outcomes kept.
+fn expiry_cfg() -> OwnerConfig {
+    OwnerConfig {
+        op_retention_ms: 1_000,
+        max_future_ms: 100,
+        max_outcomes: 3,
+        ..cfg()
+    }
+}
+
+/// Op id `n` stamped with Unix time `unix_ms`.
+fn oid_at(unix_ms: u64, n: u32) -> OpId {
+    let mut id = [0xB0; 10];
+    id[..4].copy_from_slice(&n.to_le_bytes());
+    OpId::new(unix_ms, id)
+}
+
+/// A put of `p` with op id `n` stamped `unix_ms`.
+fn put_at(unix_ms: u64, n: u32, p: &str) -> Op {
+    Op {
+        op_id: oid_at(unix_ms, n),
+        ..put_op(n, p, b"x")
+    }
+}
+
+fn wall_clock(s: &mut ScriptedStorage, owner: &mut Owner, unix_ms: u64) {
+    owner.handle(Input::WallClock { unix_ms }, s.now);
+    s.drain(owner);
+}
+
+/// Submits `op` and runs the owner to quiescence, past the window.
+fn commit(s: &mut ScriptedStorage, owner: &mut Owner, op: Op, tag: u64) {
+    s.submit(owner, op, ClientTag(tag));
+    s.run(owner);
+}
+
+/// Every log segment the owner put, decoded, in issue order.
+fn segments_put(s: &ScriptedStorage) -> Vec<Segment> {
+    let prefix = keys::log_prefix(&ns());
+    s.issued
+        .iter()
+        .filter_map(|r| match r {
+            StorageRequest::PutIfAbsent { key, bytes }
+                if key.as_str().starts_with(prefix.as_str()) =>
+            {
+                Some(decode_segment(bytes).expect("segment decodes"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many entries of the segments put carry `id` (a re-put of one segment counts again).
+fn times_logged(s: &ScriptedStorage, id: OpId) -> usize {
+    segments_put(s)
+        .iter()
+        .flat_map(|seg| &seg.entries)
+        .filter(|e| e.op_id == id)
+        .count()
+}
+
+/// Commits op 1 at t = 9_500 under wall clock 10_000 (slot 2, cutoff 9_000), then, under wall
+/// clock 20_000, submits op 2 at t = 20_000 and freezes it with its segment put (slot 3,
+/// cutoff 19_000) held in flight.
+fn with_raise_in_flight() -> (ScriptedStorage, Owner) {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    wall_clock(&mut s, &mut owner, 10_000);
+    commit(&mut s, &mut owner, put_at(9_500, 1, "a"), 1);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
+    wall_clock(&mut s, &mut owner, 20_000);
+    s.on(move |r| is_put_to(r, &log_key(3)), Action::Hold);
+    commit(&mut s, &mut owner, put_at(20_000, 2, "b"), 2);
+    assert_eq!(s.held_count(), 1, "slot 3 is in flight");
+    let inflight = segments_put(&s).pop().expect("slot 3 put");
+    assert_eq!(inflight.header.expiry_cutoff_ms, 19_000);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
+    (s, owner)
+}
+
+#[test]
+fn wall_clock_sets_cutoff_in_next_segment() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    assert_eq!(
+        seg_at(&s, 1).header.expiry_cutoff_ms,
+        0,
+        "no wall clock yet"
+    );
+    wall_clock(&mut s, &mut owner, 10_000);
+    commit(&mut s, &mut owner, put_at(10_000, 1, "a"), 1);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    assert_eq!(seg_at(&s, 2).header.expiry_cutoff_ms, 9_000);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
+
+    // The owner keeps the largest wall clock it saw.
+    wall_clock(&mut s, &mut owner, 5_000);
+    commit(&mut s, &mut owner, put_at(10_000, 2, "a"), 2);
+    assert_eq!(seg_at(&s, 3).header.expiry_cutoff_ms, 9_000);
+}
+
+#[test]
+fn old_id_acked_expired_and_not_logged() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    wall_clock(&mut s, &mut owner, 10_000);
+    commit(&mut s, &mut owner, put_at(10_000, 1, "a"), 1);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
+
+    s.submit(&mut owner, put_at(8_999, 2, "b"), ClientTag(2));
+    assert_eq!(
+        s.acks.last(),
+        Some(&(ClientTag(2), Outcome::Expired)),
+        "acked at once"
+    );
+    // At the cutoff itself the id is still admitted.
+    commit(&mut s, &mut owner, put_at(9_000, 3, "c"), 3);
+    assert_eq!(s.acks.last(), Some(&(ClientTag(3), committed(2))));
+
+    assert_eq!(times_logged(&s, oid_at(8_999, 2)), 0);
+    assert_eq!(owner.index().version(&path("b")), Seq(0));
+    assert_eq!(owner.outcome(&oid_at(8_999, 2)), None);
+}
+
+#[test]
+fn known_outcome_wins_over_expiry() {
+    let (mut s, mut owner) = with_raise_in_flight();
+    // Op 1 (t = 9_500) is below the in-flight cutoff, but its outcome is still known.
+    s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(3));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(3), committed(1))));
+
+    // Once slot 3 lands its outcome is pruned, and the same id is expired.
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 19_000);
+    assert_eq!(owner.outcome(&oid_at(9_500, 1)), None);
+    s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(4));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(4), Outcome::Expired)));
+    assert_eq!(times_logged(&s, oid_at(9_500, 1)), 1);
+}
+
+#[test]
+fn inflight_cutoff_governs_admission() {
+    let (mut s, mut owner) = with_raise_in_flight();
+    // Above the index's cutoff (9_000) but below the in-flight segment's (19_000).
+    s.submit(&mut owner, put_at(15_000, 3, "c"), ClientTag(3));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(3), Outcome::Expired)));
+    // At the in-flight cutoff: admitted into the building batch.
+    s.submit(&mut owner, put_at(19_000, 4, "d"), ClientTag(4));
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(s.acks.last(), Some(&(ClientTag(4), committed(3))));
+    assert_eq!(times_logged(&s, oid_at(15_000, 3)), 0);
+}
+
+/// The first op of the in-flight batch is pending across the raise: it was admitted under the
+/// old cutoff, is still logged and acked `Committed`, and a later resubmit is expired.
+#[test]
+fn pending_across_raise_commits_then_expires() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    wall_clock(&mut s, &mut owner, 10_000);
+    s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(1));
+    // The wall clock moves before the batch freezes: its segment records cutoff 19_000.
+    wall_clock(&mut s, &mut owner, 20_000);
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    assert_eq!(seg_at(&s, 2).header.expiry_cutoff_ms, 19_000);
+    s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(2));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(2), Outcome::Expired)));
+}
+
+#[test]
+fn far_future_id_not_committed() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    wall_clock(&mut s, &mut owner, 10_000);
+    s.submit(&mut owner, put_at(10_101, 1, "a"), ClientTag(1));
+    assert_eq!(s.acks, vec![(ClientTag(1), Outcome::NotCommitted)]);
+    commit(&mut s, &mut owner, put_at(10_100, 2, "a"), 2);
+    assert_eq!(s.acks.last(), Some(&(ClientTag(2), committed(1))));
+    assert_eq!(times_logged(&s, oid_at(10_101, 1)), 0);
+    assert_eq!(owner.outcome(&oid_at(10_101, 1)), None);
+}
+
+#[test]
+fn slow_client_clock_expires_never_reapplies() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    wall_clock(&mut s, &mut owner, 10_000);
+    // A client clock 900 ms slow: its op is admitted and commits once.
+    let x = put_at(9_100, 1, "a");
+    commit(&mut s, &mut owner, x.clone(), 1);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    wall_clock(&mut s, &mut owner, 10_200);
+    commit(&mut s, &mut owner, put_at(10_200, 2, "b"), 2);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 9_200);
+
+    // Its resubmit (the ack was lost, say) is expired, not applied again.
+    commit(&mut s, &mut owner, x.clone(), 3);
+    assert_eq!(s.acks.last(), Some(&(ClientTag(3), Outcome::Expired)));
+    assert_eq!(times_logged(&s, x.op_id), 1);
+    assert_eq!(owner.index().version(&path("a")), Seq(1));
+    assert_eq!(owner.index().last_seq(), Seq(2));
+
+    // A fresh op stamped by the slow clock is spuriously expired, and never logged.
+    commit(&mut s, &mut owner, put_at(9_150, 4, "c"), 4);
+    assert_eq!(s.acks.last(), Some(&(ClientTag(4), Outcome::Expired)));
+    assert_eq!(times_logged(&s, oid_at(9_150, 4)), 0);
+}
+
+#[test]
+fn no_wall_clock_never_expires() {
+    let config = OwnerConfig {
+        op_retention_ms: 1_000,
+        max_future_ms: 100,
+        ..cfg()
+    };
+    let (mut s, mut owner) = serving_with(config);
+    let far = 1u64 << 47;
+    let ids = [oid_at(0, 1), oid_at(far, 2), oid_at(5, 3)];
+    for (i, id) in ids.iter().enumerate() {
+        let op = Op {
+            op_id: *id,
+            ..put_op(i as u32 + 1, "a", b"x")
+        };
+        commit(&mut s, &mut owner, op, i as u64 + 1);
+    }
+    assert_eq!(
+        s.acks,
+        vec![
+            (ClientTag(1), committed(1)),
+            (ClientTag(2), committed(2)),
+            (ClientTag(3), committed(3)),
+        ]
+    );
+    assert!(segments_put(&s)
+        .iter()
+        .all(|seg| seg.header.expiry_cutoff_ms == 0));
+    assert_eq!(owner.index().expiry_cutoff_ms(), 0);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(owner.outcome(id), Some(committed(i as u64 + 1)));
+    }
+}
+
+#[test]
+fn max_outcomes_caps_set() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    for t in 1..=5u64 {
+        s.submit(&mut owner, put_at(t, t as u32, "a"), ClientTag(t));
+    }
+    s.run(&mut owner);
+    assert_eq!(s.acks.len(), 5);
+    assert_eq!(
+        owner.index().outcomes().len(),
+        5,
+        "the cutoff is set at freeze"
+    );
+
+    // The next batch's segment drops all but the newest 3 earlier outcomes.
+    commit(&mut s, &mut owner, put_at(6, 6, "a"), 6);
+    assert_eq!(seg_at(&s, 3).header.expiry_cutoff_ms, 3);
+    let kept: Vec<u64> = owner.index().outcomes().keys().map(OpId::unix_ms).collect();
+    assert_eq!(kept, vec![3, 4, 5, 6]);
+    s.submit(&mut owner, put_at(1, 1, "a"), ClientTag(7));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(7), Outcome::Expired)));
+
+    // A successor's fence is a freeze too: it caps the set it recovered at 3.
+    let next = s.start(expiry_cfg(), &ns(), InstanceId([0x22; 16]));
+    assert_eq!(seg_at(&s, 4).header.expiry_cutoff_ms, 4);
+    assert!(next.index().outcomes().len() <= 3);
 }

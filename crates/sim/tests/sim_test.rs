@@ -38,6 +38,7 @@ fn seeds_0_to_200_pass_all_invariants() {
                 Outcome::Conflict { .. } => conflicts += 1,
                 Outcome::Unknown => unknown += 1,
                 Outcome::NotCommitted => not_committed += 1,
+                Outcome::Expired => {}
             }
         }
         let faults = run.sim.storage().fault_counts();

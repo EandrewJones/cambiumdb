@@ -44,7 +44,7 @@ impl StateMachine for Mock {
                     },
                 });
             }
-            Input::Tick => {}
+            Input::Tick | Input::WallClock { .. } => {}
             Input::Storage { req, .. } => {
                 let tag = self.tags.iter().find(|(r, _)| *r == req).unwrap().1;
                 self.out.push_back(Output::Ack {

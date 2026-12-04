@@ -237,7 +237,7 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 26 + 7 + 4);
+    assert_eq!(all.len(), 26 + 7 + 5);
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::SlotCase(SlotCase::Ours));
     assert_eq!(all[33], Item::Outcome(OutcomeKind::Committed));

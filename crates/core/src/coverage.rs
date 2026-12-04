@@ -209,14 +209,16 @@ pub enum OutcomeKind {
     Conflict,
     NotCommitted,
     Unknown,
+    Expired,
 }
 
 impl OutcomeKind {
-    pub const ALL: [OutcomeKind; 4] = [
+    pub const ALL: [OutcomeKind; 5] = [
         OutcomeKind::Committed,
         OutcomeKind::Conflict,
         OutcomeKind::NotCommitted,
         OutcomeKind::Unknown,
+        OutcomeKind::Expired,
     ];
 
     pub fn of(o: &Outcome) -> OutcomeKind {
@@ -225,6 +227,7 @@ impl OutcomeKind {
             Outcome::Conflict { .. } => OutcomeKind::Conflict,
             Outcome::NotCommitted => OutcomeKind::NotCommitted,
             Outcome::Unknown => OutcomeKind::Unknown,
+            Outcome::Expired => OutcomeKind::Expired,
         }
     }
 }

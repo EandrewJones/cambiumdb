@@ -1067,6 +1067,7 @@ impl<M: StateMachine> Sim<M> {
                             Outcome::Conflict { .. } => (AckOutcome::Conflict, None),
                             Outcome::NotCommitted => (AckOutcome::NotCommitted, None),
                             Outcome::Unknown => (AckOutcome::Unknown, None),
+                            Outcome::Expired => (AckOutcome::Expired, None),
                         };
                         Event::Acked {
                             owner,

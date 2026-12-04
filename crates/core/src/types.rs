@@ -194,6 +194,10 @@ pub enum Outcome {
     },
     NotCommitted,
     Unknown,
+    /// The op id is older than the namespace remembers: its time is below the expiry cutoff,
+    /// so its outcome, if it had one, was forgotten. It may have committed; inspect state
+    /// rather than resubmit. Not logged.
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -311,6 +315,16 @@ pub struct OwnerConfig {
     pub probe_bytes: u64,
     pub backoff_initial_us: u64,
     pub backoff_max_us: u64,
+    /// How long, by the owner's wall clock (`Input::WallClock`), an op id's outcome is kept.
+    /// Each frozen segment records a cutoff at least `wall_ms - op_retention_ms`. `u64::MAX`
+    /// keeps outcomes forever (subject to `max_outcomes`).
+    pub op_retention_ms: u64,
+    /// The most outcomes kept: a frozen segment's cutoff drops all but the newest
+    /// `max_outcomes` of the owner's outcome set (same-millisecond ties may keep a few more).
+    pub max_outcomes: u64,
+    /// An op id stamped more than this far past the owner's wall clock is acked
+    /// `NotCommitted`, which bounds how long a fast client clock extends retention.
+    pub max_future_ms: u64,
 }
 
 impl Default for OwnerConfig {
@@ -327,6 +341,9 @@ impl Default for OwnerConfig {
             probe_bytes: 64 << 20,
             backoff_initial_us: 10_000,
             backoff_max_us: 1_000_000,
+            op_retention_ms: 3_600_000,
+            max_outcomes: 1_000_000,
+            max_future_ms: 300_000,
         }
     }
 }
