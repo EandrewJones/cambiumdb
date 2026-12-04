@@ -23,10 +23,13 @@
 //! - **Writing** (module `write`) follows a build that finds the trigger due: encode, verify
 //!   the encoding, List `ckpt/` (reload instead if one at or above ours exists), put, read
 //!   back, put the summary, thin, then `Released`.
+//! - **Garbage collection** (module `gc`) follows a finished write when `log_retention` is
+//!   set: choose a summary-witnessed floor and delete what is below it.
 //! - **Errors.** Storage errors retry with backoff; `Permanent` closes the compactor, handing
 //!   back a held grant first. An encoding that does not decode to itself closes it `Corrupt`.
 //!   A segment that fails its checks, or a slot a notice named that turns out empty, emits
 //!   `Notice::CompactorReloaded` and drops the index.
+mod gc;
 mod state;
 mod write;
 
@@ -37,10 +40,12 @@ use crate::encoding::{classify_checkpoint, decode_segment_at, segment_hash};
 use crate::index::Index;
 use crate::keys;
 use crate::owner::{CloseReason, Notice, SkipKind, StateMachine};
+use crate::retention::LogRetention;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use state::{Ahead, Build, LoadState, Phase, Purpose, Tail, Timer};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -114,6 +119,47 @@ pub struct CompactorConfig {
     ///
     /// Unit: microseconds. Default: 1,000,000.
     pub backoff_max_us: u64,
+    /// Log retention: delete history below a summary-witnessed floor, keeping at least
+    /// `keep_checkpoints` eligible checkpoints (spec section 3.1). `None` deletes no log
+    /// segment and no blob; only thinning deletes checkpoints.
+    ///
+    /// Default: `None`. Safe range: `keep_checkpoints` 2 to 10; 0 is rejected by
+    /// [`CompactorConfig::validate`].
+    ///
+    /// Trades: history horizon against log storage.
+    pub log_retention: Option<LogRetention>,
+    /// With log retention on, every this many GC passes (and on the first pass after the
+    /// compactor starts) GC lists `log/` and `blob/` below the floor and sweeps strays; the
+    /// passes between delete by number and need no `log/` List. 0 counts as 1.
+    ///
+    /// Unit: passes. Default: 100. Safe range: 10 to 1,000.
+    ///
+    /// Trades: stray lifetime against LIST cost.
+    pub gc_sweep_every: u32,
+}
+
+/// Why a [`CompactorConfig`] was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidConfig(pub String);
+
+impl std::fmt::Display for InvalidConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl CompactorConfig {
+    /// Rejects settings that have no sensible meaning: `log_retention` keeping 0 checkpoints
+    /// (the floor is the oldest of the newest `keep_checkpoints`, so at least one is kept;
+    /// asking for none is a mistake, not a request for the most aggressive retention).
+    pub fn validate(&self) -> Result<(), InvalidConfig> {
+        if self.log_retention.is_some_and(|r| r.keep_checkpoints == 0) {
+            return Err(InvalidConfig(
+                "log_retention.keep_checkpoints must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for CompactorConfig {
@@ -125,6 +171,8 @@ impl Default for CompactorConfig {
             probe_bytes: 64 << 20,
             backoff_initial_us: 10_000,
             backoff_max_us: 1_000_000,
+            log_retention: None,
+            gc_sweep_every: 100,
         }
     }
 }
@@ -169,6 +217,19 @@ pub struct Compactor {
     /// segment to the summary's `last_seq` and the checkpoint's sha256, which the summary
     /// carries. Only these are eligible for thinning's `keep_checkpoints` (see `write`).
     summarised: BTreeMap<SegNo, (Seq, [u8; 32])>,
+    /// With log retention on: the sha256 of each checkpoint's bytes as this compactor knows
+    /// them, from writing and reading it back or from loading it. GC's eligibility compares
+    /// summaries with these (module `gc`).
+    known_sha: BTreeMap<(SegNo, Seq), [u8; 32]>,
+    /// With log retention on: the summaries GC holds, its own and those it read.
+    summaries: BTreeMap<(SegNo, Seq), CheckpointSummary>,
+    /// The floor of the last GC pass carried out; `None` until one is, so the first pass
+    /// after a start is a sweep.
+    prev_floor: Option<CheckpointSummary>,
+    /// GC passes that found a floor, for `gc_sweep_every`.
+    gc_passes: u64,
+    /// With log retention on: slot sizes seen (notices and Gets), for `GcPass::pinned_bytes`.
+    seg_sizes: BTreeMap<SegNo, u64>,
     /// When the fallback poll is due; `None` unless idle with no poll running.
     poll_due: Option<Instant>,
     outbox: VecDeque<CompactorOutput>,
@@ -227,6 +288,11 @@ impl Compactor {
             tail: Tail::default(),
             newest_checkpoint: 0,
             summarised: BTreeMap::new(),
+            known_sha: BTreeMap::new(),
+            summaries: BTreeMap::new(),
+            prev_floor: None,
+            gc_passes: 0,
+            seg_sizes: BTreeMap::new(),
             poll_due: None,
             outbox: VecDeque::new(),
             next_req: 0,
@@ -247,7 +313,7 @@ impl Compactor {
         index + self.ahead.bytes()
     }
 
-    /// `idle`, `waiting`, `load`, `follow`, `write` or `closed`.
+    /// `idle`, `waiting`, `load`, `follow`, `write`, `gc` or `closed`.
     pub fn phase_name(&self) -> &'static str {
         self.phase.name()
     }
@@ -394,6 +460,9 @@ impl Compactor {
     fn on_committed(&mut self, segment: SegNo, bytes: Option<Bytes>) {
         self.tail
             .landed(segment.0, bytes.as_ref().map(|b| b.len() as u64));
+        if let Some(b) = &bytes {
+            self.note_size(segment.0, b.len() as u64);
+        }
         if self.poll_due.is_some() {
             self.restart_poll_timer();
         }
@@ -467,8 +536,8 @@ impl Compactor {
 
     fn on_evict(&mut self) {
         // A build holds its index in the phase; `Released` reports it, and the pool evicts
-        // after that.
-        if matches!(self.phase, Phase::Idle | Phase::Waiting) {
+        // after that. A GC pass holds no grant and keeps the index resident.
+        if matches!(self.phase, Phase::Idle | Phase::Waiting | Phase::Gc(_)) {
             self.drop_index();
         }
     }
@@ -479,6 +548,7 @@ impl Compactor {
         }
         match got {
             Some(b) => {
+                self.note_size(slot, b.len() as u64);
                 self.offer(slot, b);
                 self.follow_resident();
             }
@@ -504,6 +574,7 @@ impl Compactor {
             Some(b) => {
                 self.coverage.record_compactor(C10);
                 self.tail.landed(slot, Some(b.len() as u64));
+                self.note_size(slot, b.len() as u64);
                 if self.index.is_some() {
                     self.offer(slot, b);
                     self.follow_resident();
@@ -631,6 +702,11 @@ impl Compactor {
         match classify_checkpoint(&self.ns, s, seq, got.as_deref()) {
             Ok(ck) => {
                 self.coverage.record_compactor(C5);
+                if self.config.log_retention.is_some() {
+                    if let Some(b) = &got {
+                        self.known_sha.insert((s, seq), Sha256::digest(b).into());
+                    }
+                }
                 let len = got.map_or(0, |b| b.len() as u64);
                 self.tail.reset(s.0, len);
                 self.start_follow(Index::from_checkpoint(&ck), s.0 + 1);
@@ -693,6 +769,7 @@ impl Compactor {
                 Err(reason) => return self.abandon_build(reason),
             }
             self.tail.landed(next, Some(bytes.len() as u64));
+            self.note_size(next, bytes.len() as u64);
             self.backoff.reset();
         }
         let Phase::Follow(b) = &self.phase else {
@@ -754,6 +831,9 @@ impl Compactor {
             }
             (purpose, resp) if matches!(self.phase, Phase::Write(_)) => {
                 self.on_write_response(purpose, request, resp)
+            }
+            (purpose, resp) if matches!(self.phase, Phase::Gc(_)) => {
+                self.on_gc_response(purpose, request, resp)
             }
             _ => self.close(CloseReason::StoragePermanent(
                 "response kind does not match request".into(),

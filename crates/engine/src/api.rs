@@ -24,6 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use crate::compaction::CompactionStats;
 pub use cambiumdb_core::compactor::CompactorConfig;
 pub use cambiumdb_core::cost::{BucketKind, Preset};
+pub use cambiumdb_core::retention::LogRetention;
 
 pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
 
@@ -84,6 +85,9 @@ pub enum OpenError {
     /// restarts no readable checkpoint covers it.
     #[error("no readable checkpoint covers the trimmed history")]
     HistoryTrimmed,
+    /// The engine's configuration is invalid (`CompactorConfig::validate`).
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     /// The driver stopped before recovery finished (a panic in the owner or the backend).
     #[error("driver stopped: {0}")]
     Driver(String),
@@ -117,6 +121,13 @@ pub enum ReadError {
     /// `state_at` was asked for a seq this owner has not committed.
     #[error("seq {requested:?} is beyond the last committed seq {last:?}")]
     BeyondLastSeq { requested: Seq, last: Seq },
+    /// Log retention deleted history this read needed: the floor has passed its seq (spec
+    /// section 3.5). `oldest` is the `last_seq` of the oldest checkpoint above that seq that
+    /// a summary witnesses; a `state_at` at or above the floor succeeds, and the floor is at
+    /// or above `oldest`. Only an engine whose compactor runs log retention reports it (a
+    /// missing object is damage otherwise, `Corrupt`).
+    #[error("history before seq {oldest:?} was trimmed by log retention")]
+    Trimmed { oldest: Seq },
 }
 
 impl From<CorruptError> for ReadError {
@@ -233,6 +244,9 @@ struct Fetcher {
     cache: Arc<Mutex<ContentCache>>,
     backoff_initial_us: u64,
     backoff_max_us: u64,
+    /// This engine runs log retention: a missing object or failed check below the floor is
+    /// `ReadError::Trimmed`. Without it nothing is trimmed, so such a failure is damage.
+    trims: bool,
 }
 
 fn retryable(resp: &StorageResponse) -> bool {
@@ -357,12 +371,8 @@ impl Fetcher {
         Ok((seg, segment_hash(&bytes)))
     }
 
-    /// The newest checkpoint with `last_seq <= seq`, downloading only that one.
-    ///
-    /// A checkpoint's key is `ckpt/<segment>-<last_seq>`, and `last_seq` never decreases with
-    /// the segment, so the listing alone locates it: no segment is read to decide which
-    /// checkpoint to fetch.
-    async fn checkpoint_at(&self, seq: Seq) -> Result<Option<Checkpoint>, ReadError> {
+    /// The `ckpt/` keys, as (segment, last_seq), ascending.
+    async fn list_checkpoints(&self) -> Result<Vec<(SegNo, Seq)>, ReadError> {
         let mut listed: Vec<(SegNo, Seq)> = self
             .list(keys::ckpt_prefix(&self.ns))
             .await?
@@ -371,6 +381,20 @@ impl Fetcher {
             .collect();
         listed.sort_unstable();
         listed.dedup();
+        Ok(listed)
+    }
+
+    /// The newest intact checkpoint among `listed` with `last_seq <= seq`, downloading only
+    /// that one (and older ones while they are bad).
+    ///
+    /// A checkpoint's key is `ckpt/<segment>-<last_seq>`, and `last_seq` never decreases with
+    /// the segment, so the listing alone locates it: no segment is read to decide which
+    /// checkpoint to fetch.
+    async fn checkpoint_at(
+        &self,
+        listed: &[(SegNo, Seq)],
+        seq: Seq,
+    ) -> Result<Option<Checkpoint>, ReadError> {
         let qualifying = listed.partition_point(|(_, last)| *last <= seq);
         // Walk down from the newest qualifying checkpoint to the newest that is intact.
         for &(s, last) in listed[..qualifying].iter().rev() {
@@ -388,9 +412,43 @@ impl Fetcher {
 
     /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
     /// log replayed up to the segment containing `seq`, whose later entries are dropped.
+    ///
+    /// With log retention a replay can meet a deleted slot in two ways. A compactor may have
+    /// checkpointed past the checkpoint used and trimmed below its new floor meanwhile: a
+    /// re-list then shows a newer qualifying checkpoint, and the read starts again from it.
+    /// Or `seq` is below the floor: `ReadError::Trimmed`.
     async fn index_at(&self, seq: Seq) -> Result<Index, ReadError> {
+        let mut listed = self.list_checkpoints().await?;
+        for _ in 0..READ_ATTEMPTS {
+            let newest = listed[..listed.partition_point(|(_, last)| *last <= seq)]
+                .last()
+                .copied();
+            let err = match self.replay_to(&listed, seq).await {
+                Ok(index) => return Ok(index),
+                Err(e @ ReadError::Corrupt(_)) => e,
+                Err(e) => return Err(e),
+            };
+            let relisted = self.list_checkpoints().await?;
+            let renewed = relisted[..relisted.partition_point(|(_, last)| *last <= seq)]
+                .last()
+                .copied();
+            if renewed > newest {
+                listed = relisted;
+                continue;
+            }
+            return Err(self.trimmed_or(seq, &relisted, err).await);
+        }
+        let relisted = self.list_checkpoints().await?;
+        let err = ReadError::Corrupt(format!(
+            "state at seq {} kept moving under {READ_ATTEMPTS} attempts",
+            seq.0
+        ));
+        Err(self.trimmed_or(seq, &relisted, err).await)
+    }
+
+    async fn replay_to(&self, listed: &[(SegNo, Seq)], seq: Seq) -> Result<Index, ReadError> {
         let mut index = self
-            .checkpoint_at(seq)
+            .checkpoint_at(listed, seq)
             .await?
             .as_ref()
             .map_or_else(Index::empty, Index::from_checkpoint);
@@ -420,6 +478,41 @@ impl Fetcher {
             index.apply_segment(&cut)?;
         }
         Ok(index)
+    }
+
+    /// A read at `seq` met a missing object or failed check (`err`): `Trimmed` if a re-list
+    /// shows the floor has passed `seq`, else `err`.
+    ///
+    /// GC deletes only what no state at or above its floor needs, and the floor's checkpoint
+    /// and summary stay until a newer eligible checkpoint exists. So when retention deleted
+    /// what a read at `seq` needs, a checkpoint above `seq` with its summary is listed. Without
+    /// one, nothing was trimmed under this read: the failure is damage, reported as such.
+    async fn trimmed_or(&self, seq: Seq, ckpts: &[(SegNo, Seq)], err: ReadError) -> ReadError {
+        if !self.trims {
+            return err;
+        }
+        let Ok(sums) = self.list(keys::sum_prefix(&self.ns)).await else {
+            return err;
+        };
+        let sums: std::collections::BTreeSet<(SegNo, Seq)> =
+            sums.iter().filter_map(keys::parse_sum).collect();
+        ckpts
+            .iter()
+            .filter(|c| c.1 > seq && sums.contains(c))
+            .map(|c| c.1)
+            .min()
+            .map_or(err, |oldest| ReadError::Trimmed { oldest })
+    }
+
+    /// A snapshot's read at `seq`: its value, or `Trimmed` when retention deleted it.
+    async fn value_at(&self, seq: Seq, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
+        match self.value(entry).await {
+            Err(err @ ReadError::Corrupt(_)) if self.trims => {
+                let ckpts = self.list_checkpoints().await?;
+                Err(self.trimmed_or(seq, &ckpts, err).await)
+            }
+            other => other,
+        }
     }
 }
 
@@ -575,6 +668,7 @@ impl Opener {
             cache: self.cache.clone(),
             backoff_initial_us: self.owner.backoff_initial_us,
             backoff_max_us: self.owner.backoff_max_us,
+            trims: self.compactor.is_some_and(|c| c.log_retention.is_some()),
         }
     }
 
@@ -676,6 +770,10 @@ impl Engine {
     /// `tokio::time::timeout`; dropping the future stops the new owner.
     pub async fn open(&self, name: &str) -> Result<NamespaceHandle, OpenError> {
         let ns = Namespace::new(name).map_err(OpenError::InvalidName)?;
+        if let Some(c) = &self.opener.compactor {
+            c.validate()
+                .map_err(|e| OpenError::InvalidConfig(e.to_string()))?;
+        }
         let slot = self
             .registry
             .lock()
@@ -935,6 +1033,7 @@ fn closed_by(e: OpenError) -> ClosedBy {
         OpenError::HistoryTrimmed => ClosedBy::Owner(CloseReason::HistoryTrimmed),
         OpenError::Driver(m) => ClosedBy::Driver(m),
         OpenError::InvalidName(e) => ClosedBy::Driver(e.to_string()),
+        OpenError::InvalidConfig(m) => ClosedBy::Driver(m),
     }
 }
 
@@ -1062,7 +1161,8 @@ impl NamespaceHandle {
     }
 
     /// The committed state as of `seq`, rebuilt from storage. `seq` must not be beyond this
-    /// owner's last committed seq.
+    /// owner's last committed seq. With log retention on, `ReadError::Trimmed` when `seq` is
+    /// below the floor.
     pub async fn state_at(&self, seq: Seq) -> Result<Snapshot, ReadError> {
         let last = self
             .query(|o| o.index().last_seq())
@@ -1181,10 +1281,13 @@ impl Snapshot {
         self.index.get(&Path::new(path).ok()?).map(value_info)
     }
 
-    /// The live value at `path` as of `seq`.
+    /// The live value at `path` as of `seq`. `ReadError::Trimmed` if log retention has since
+    /// deleted it (the floor passed `seq`).
     pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        self.fetch.value(self.index.get(&path).cloned()).await
+        self.fetch
+            .value_at(self.seq, self.index.get(&path).cloned())
+            .await
     }
 }
 

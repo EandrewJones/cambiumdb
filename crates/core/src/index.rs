@@ -132,6 +132,15 @@ impl Index {
         }
     }
 
+    /// The bytes of every live value (tombstones excluded), inline or blob.
+    pub fn live_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .filter(|e| !matches!(e.location, Location::Tombstone))
+            .map(|e| e.size)
+            .sum()
+    }
+
     /// Paths with an entry, tombstones included.
     pub fn path_count(&self) -> usize {
         self.entries.len()

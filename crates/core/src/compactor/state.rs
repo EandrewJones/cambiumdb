@@ -5,7 +5,7 @@
 //! the previous one, so a late response to an abandoned request is ignored.
 use crate::checkpoint_policy::TriggerState;
 use crate::index::Index;
-use crate::storage::StorageRequest;
+use crate::storage::{Key, StorageRequest};
 use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
@@ -24,6 +24,9 @@ pub(crate) enum Phase {
     Follow(Box<Build>),
     /// Granted: writing a checkpoint of the built index, its summary, then thinning.
     Write(Box<Write>),
+    /// No grant (released when the write finished): a garbage-collection pass, with log
+    /// retention on (module `gc`).
+    Gc(Box<Gc>),
     Closed,
 }
 
@@ -35,6 +38,7 @@ impl Phase {
             Phase::Load(_) => "load",
             Phase::Follow(_) => "follow",
             Phase::Write(_) => "write",
+            Phase::Gc(_) => "gc",
             Phase::Closed => "closed",
         }
     }
@@ -91,6 +95,34 @@ pub(crate) struct Write {
     pub(crate) summaries_of: BTreeMap<SegNo, Vec<Seq>>,
 }
 
+/// One garbage-collection pass (spec sections 3.1 to 3.3): what it listed and loaded, the
+/// floor it chose, and the deletes of its plan.
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Gc {
+    /// The `sum/` listing, taken before the `ckpt/` one.
+    pub(crate) sums: Vec<Key>,
+    /// The `ckpt/` listing.
+    pub(crate) ckpts: Vec<Key>,
+    /// Summaries to Get (not yet sent), and the number of Gets outstanding.
+    pub(crate) to_load: Vec<(SegNo, Seq)>,
+    pub(crate) loading: u32,
+    /// The floor's summary, once chosen.
+    pub(crate) floor: Option<CheckpointSummary>,
+    /// A sweep's Lists not yet sent, the number outstanding, and the keys they found.
+    pub(crate) to_list: Vec<Key>,
+    pub(crate) listing: u32,
+    pub(crate) found_log: Vec<Key>,
+    pub(crate) found_blobs: Vec<Key>,
+    /// The plan's deletes not yet sent, in reverse order (so `pop` sends the next): log slots,
+    /// blobs and checkpoints first; the summaries only once all of those have landed, so each
+    /// checkpoint goes before its summary.
+    pub(crate) to_delete: Vec<Key>,
+    pub(crate) then_delete: Vec<Key>,
+    pub(crate) deleting: u32,
+    /// Deletes answered `Ok`.
+    pub(crate) deleted: u64,
+}
+
 /// One delete of thinning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeleteJob {
@@ -123,6 +155,26 @@ pub(crate) enum Purpose {
     ThinSummaries,
     DeleteCheckpoint(SegNo, Seq),
     DeleteSummary(SegNo, Seq),
+    /// Garbage collection: its Lists of `sum/` and `ckpt/`, a summary's Get, a sweep's List
+    /// of one prefix of `log/` or `blob/`, and one delete of its plan.
+    GcListSummaries,
+    GcListCheckpoints,
+    GcGetSummary(SegNo, Seq),
+    GcSweepList,
+    GcDelete,
+}
+
+impl Purpose {
+    pub(crate) fn is_gc(self) -> bool {
+        matches!(
+            self,
+            Purpose::GcListSummaries
+                | Purpose::GcListCheckpoints
+                | Purpose::GcGetSummary(..)
+                | Purpose::GcSweepList
+                | Purpose::GcDelete
+        )
+    }
 }
 
 /// A request to (re)issue once `due` has passed.

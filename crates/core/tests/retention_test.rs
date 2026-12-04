@@ -138,16 +138,16 @@ fn unsummarised_checkpoint_not_eligible() {
 
 #[test]
 fn range_keeps_fences_and_pins() {
-    let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[]);
+    let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[], None);
     // 1..10 minus the pins {3, 7} and the fences {1, 5}, by number; the floor's own slot 10
     // stays.
     assert_eq!(logs(&p), vec![2, 4, 6, 8, 9]);
     assert_eq!(p.pinned_segments, 2);
 
     // Only the previous floor's slot and those above it (5 is a fence anyway).
-    let p = plan_range(&ns(), SegNo(5), &floor(), &[older()], &[], &[]);
+    let p = plan_range(&ns(), SegNo(5), &floor(), &[older()], &[], &[], None);
     assert_eq!(logs(&p), vec![6, 8, 9]);
-    let p = plan_range(&ns(), SegNo(4), &floor(), &[older()], &[], &[]);
+    let p = plan_range(&ns(), SegNo(4), &floor(), &[older()], &[], &[], None);
     assert_eq!(
         logs(&p),
         vec![4, 6, 8, 9],
@@ -155,23 +155,50 @@ fn range_keeps_fences_and_pins() {
     );
 
     // Nothing new below the floor: nothing to delete.
-    let p = plan_range(&ns(), SegNo(10), &floor(), &[older()], &[], &[]);
+    let p = plan_range(&ns(), SegNo(10), &floor(), &[older()], &[], &[], None);
     assert!(p.delete.is_empty(), "{:?}", p.delete);
 }
 
 #[test]
 fn range_deletes_written_blobs_not_pinned() {
-    let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[]);
+    let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[], None);
     // Written: (2,4) (4,1) (6,5) (8,3) (9,2); pinned: (4,1) (9,2).
     assert_eq!(blobs(&p), vec![(2, 4), (6, 5), (8, 3)]);
 
-    let p = plan_range(&ns(), SegNo(5), &floor(), &[older()], &[], &[]);
+    let p = plan_range(&ns(), SegNo(5), &floor(), &[older()], &[], &[], None);
     assert_eq!(blobs(&p), vec![(6, 5), (8, 3)]);
 
     // A blob written above the floor stays.
     let above = summary(14, &[], &[], &[1], &[(13, 6)]);
-    let p = plan_range(&ns(), SegNo(0), &floor(), &[older(), above], &[], &[]);
+    let p = plan_range(&ns(), SegNo(0), &floor(), &[older(), above], &[], &[], None);
     assert_eq!(blobs(&p), vec![(2, 4), (6, 5), (8, 3)]);
+}
+
+/// Ruling R34: what the previous floor pinned and this one does not (the values were
+/// overwritten since) goes in a steady pass too, rather than waiting for the next sweep.
+#[test]
+fn range_deletes_what_the_previous_floor_pinned() {
+    // The previous floor (6) pinned segments 2 and 3 and blobs (4,1) and (2,7). The floor
+    // (10) still pins 3 and (4,1); 1 and 5 are fences.
+    let prev = summary(6, &[1, 2, 3, 5], &[(4, 1), (2, 7)], &[1, 5], &[]);
+    let p = plan_range(&ns(), SegNo(6), &floor(), &[], &[], &[], Some(&prev));
+    assert_eq!(
+        logs(&p),
+        vec![2, 6, 8, 9],
+        "2 is no longer pinned; 3, 1 and 5 stay"
+    );
+    assert_eq!(
+        blobs(&p),
+        vec![(2, 7), (8, 3)],
+        "(2,7) unpinned; (4,1) still pinned"
+    );
+
+    // A previous floor above this one (the eligible set moved down) still adds only what is
+    // below this floor and unpinned by it.
+    let prev = summary(14, &[2, 11, 13], &[(12, 9)], &[1, 5, 12], &[]);
+    let p = plan_range(&ns(), SegNo(14), &floor(), &[], &[], &[], Some(&prev));
+    assert_eq!(logs(&p), vec![2]);
+    assert!(blobs(&p).is_empty());
 }
 
 #[test]
@@ -179,11 +206,11 @@ fn range_deletes_checkpoints_below_floor_checkpoint_first() {
     let ckpts = [ckpt(20), ckpt(6), ckpt(10), ckpt(2)];
     // sum(3) has lost its checkpoint already.
     let sums = [sum(10), sum(3), sum(6), sum(20), sum(2)];
-    let p = plan_range(&ns(), SegNo(10), &floor(), &[], &ckpts, &sums);
+    let p = plan_range(&ns(), SegNo(10), &floor(), &[], &ckpts, &sums, None);
     assert_eq!(p.delete, vec![ckpt(2), sum(2), sum(3), ckpt(6), sum(6)]);
 
     // Log slots and blobs come before checkpoints and summaries.
-    let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &ckpts, &sums);
+    let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &ckpts, &sums, None);
     let first_ckpt = p.delete.iter().position(|k| *k == ckpt(2)).unwrap();
     let last_data = p
         .delete
@@ -248,7 +275,7 @@ mod mutations {
         let (range, sweep) = with(Mutation::GcDeletesFences, || {
             let listed: Vec<Key> = (1..=12).map(log).collect();
             (
-                plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[]),
+                plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[], None),
                 plan_sweep(&ns(), &floor(), &listed, &[]),
             )
         });
@@ -263,7 +290,7 @@ mod mutations {
         let (range, sweep) = with(Mutation::GcIgnoresPins, || {
             let listed: Vec<Key> = (1..=12).map(log).collect();
             (
-                plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[]),
+                plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[], None),
                 plan_sweep(&ns(), &floor(), &listed, &[blob(4, 1), blob(9, 2)]),
             )
         });

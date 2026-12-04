@@ -1285,6 +1285,9 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                                 reason: reason.clone(),
                             })
                         }
+                        // No profile turns log retention on yet, so no pass happens; the
+                        // notice is kept with the others below.
+                        Notice::GcPass { .. } => {}
                     }
                     self.compactor_notices.push((c, n));
                 }

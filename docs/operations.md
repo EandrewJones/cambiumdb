@@ -72,6 +72,8 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 |---|---|---|---|---|
 | `fallback_poll_us` | µs | 300,000,000 (5 min) | 60 s to 1 h | idle GETs against checkpoint staleness if notices are lost |
 | `probe_window` / `probe_bytes` | segments / B | 32 / 64 MiB | 32 to 256 / 32 MiB to 256 MiB | build latency against memory |
+| `log_retention` | `Option<LogRetention { keep_checkpoints }>` | none (no log deletion) | `keep_checkpoints` 2 to 10; 0 is rejected at open (`OpenError::InvalidConfig`) | history horizon against log storage: segments and blobs below the floor (the oldest of the newest `keep_checkpoints` summarised checkpoints) are deleted unless still live or a kept fence; `state_at` below the floor returns `ReadError::Trimmed` |
+| `gc_sweep_every` | GC passes | 100 | 10 to 1,000 | stray lifetime against LIST cost: every this many passes (and the first after a start) GC lists `log/` and `blob/` below the floor |
 
 ### Engine (`EngineConfig`)
 
@@ -89,7 +91,7 @@ A compactor starts once its owner serves, seeded from the owner's recovery, so a
 
 ### Coming later
 
-These are part of the design (compaction-retention spec §4) but not implemented yet, so they have no effect today: `log_retention`, `gc_sweep_every` and `max_recovery_restarts`.
+`max_recovery_restarts` (`OwnerConfig`, default 3, safe range 1 to 10) is not in the tables yet: it bounds how many times recovery restarts after finding its fence in history log retention deleted, before the open fails `HistoryTrimmed`. The full log retention guide comes with the rest of PR 3's documentation.
 
 ### How to read the knobs
 

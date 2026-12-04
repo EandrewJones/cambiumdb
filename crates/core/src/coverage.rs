@@ -46,9 +46,9 @@
 //!
 //! # Compactor transitions
 //!
-//! The compactor's phases are `Idle`, `Waiting`, `Load`, `Follow`, `Write` and `Closed`.
-//! Its transitions are counted as items only: no pairs, and they do not move the owner's
-//! previous-transition pointer. C12 to C14 (garbage collection) are added with GC.
+//! The compactor's phases are `Idle`, `Waiting`, `Load`, `Follow`, `Write`, `Gc` and
+//! `Closed`. Its transitions are counted as items only: no pairs, and they do not move the
+//! owner's previous-transition pointer.
 //!
 //! | C | From -> to | Trigger |
 //! |---|---|---|
@@ -63,6 +63,9 @@
 //! | C9 | any -> Idle | chain or decode failure; `CompactorReloaded`; index dropped |
 //! | C10 | Idle -> Idle | fallback poll found new slots |
 //! | C11 | any -> Closed | `Permanent` storage error |
+//! | C12 | Write -> Gc | a finished write with `log_retention` set; garbage collection starts |
+//! | C13 | Gc -> Idle | a floor was chosen and its plan carried out; `Notice::GcPass` |
+//! | C14 | Gc -> Idle | nothing to trim (fewer eligible checkpoints than kept) or aborted (the floor's summary is not at hand) |
 //!
 //! Recorded by trigger, where the compactor commits to it:
 //!
@@ -81,6 +84,9 @@
 //! - **C11** is recorded for every close, not only `Permanent`: a compactor also closes
 //!   `Corrupt` on an encoding that does not decode to itself, and on a response of the wrong
 //!   kind.
+//! - **C12** follows C7: a finished write records C7, then C12 when log retention is on. A
+//!   write that gives up or reloads (C8) runs no GC.
+//! - **C13** counts a pass whose plan was empty too: it still reports `Notice::GcPass`.
 //!
 //! # Where each is recorded, and the calls made
 //!
@@ -239,12 +245,15 @@ pub enum CompactorTransition {
     C9,
     C10,
     C11,
+    C12,
+    C13,
+    C14,
 }
 
 impl CompactorTransition {
-    pub const ALL: [CompactorTransition; 11] = {
+    pub const ALL: [CompactorTransition; 14] = {
         use CompactorTransition::*;
-        [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11]
+        [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14]
     };
 
     /// The trigger, as in the module docs' table.
@@ -262,6 +271,9 @@ impl CompactorTransition {
             C9 => "chain or decode failure; CompactorReloaded; index dropped",
             C10 => "fallback poll found new slots",
             C11 => "a storage error that is Permanent (or another close)",
+            C12 => "a finished write with log retention on; garbage collection starts",
+            C13 => "a GC pass carried out its plan; GcPass",
+            C14 => "a GC pass with nothing to trim, or aborted",
         }
     }
 }

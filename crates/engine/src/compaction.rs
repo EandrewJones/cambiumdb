@@ -529,6 +529,21 @@ impl Task {
             CompactorOutput::Notice(Notice::CompactorReloaded { reason }) => {
                 tracing::warn!(ns = self.ns.as_str(), %reason, "compactor reloaded its index")
             }
+            CompactorOutput::Notice(Notice::GcPass {
+                floor,
+                deleted,
+                pinned_segments,
+                pinned_bytes,
+                live_bytes,
+            }) => tracing::info!(
+                ns = self.ns.as_str(),
+                floor = floor.0,
+                deleted,
+                pinned_segments,
+                pinned_bytes,
+                live_bytes,
+                "garbage collection pass"
+            ),
             CompactorOutput::WantGrant => self.pool.update(|s| s.want(id)),
             CompactorOutput::Released { resident_bytes } => {
                 self.pool.update(|s| s.release(id, resident_bytes))

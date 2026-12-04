@@ -421,10 +421,11 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
             }) => {
                 tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
             }
-            // Only compactors emit this; their own task logs it (`compaction`).
+            // Only compactors emit these two; their own task logs them (`compaction`).
             Output::Notice(Notice::CompactorReloaded { reason }) => {
                 tracing::warn!(%reason, "compactor reloaded its index")
             }
+            Output::Notice(Notice::GcPass { .. }) => {}
             Output::Committed { segment, bytes } => {
                 if let Some(sink) = &mut self.sink {
                     sink.committed(segment, bytes);

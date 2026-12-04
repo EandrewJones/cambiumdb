@@ -12,7 +12,8 @@
 //! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
 //!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
 //!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
-//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
+//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), the blob half of 14
+//!   (every blob a live entry refers to is stored; `live_blobs`), 9 (every `Unknown`
 //!   resolves) and 5 (every owner's and compactor's checkpoint skip is of a damaged
 //!   checkpoint, or of one deleted under it, the final owner skips exactly the damaged ones
 //!   newest first, every intact checkpoint equals core's replay of the log up to it and every
@@ -38,6 +39,8 @@ use cambiumdb_core::types::{
     Segment, Seq, Update, MAX_METADATA_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+mod live_blobs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvariantViolation {
@@ -752,7 +755,9 @@ fn modelled_entries(
                         if *hash != segment_hash(content) || *size != content.len() as u64 {
                             return bad("blob reference does not match the content".into());
                         }
-                        if storage.objects().get(&keys::blob(ns, SegNo(slot), hash))
+                        // As it landed: GC may delete a blob no longer live (14 checks
+                        // that every live one is still stored).
+                        if landed_bytes(storage, &keys::blob(ns, SegNo(slot), hash))
                             != Some(content)
                         {
                             return bad(format!(
@@ -894,6 +899,7 @@ pub fn check_invariants(
     if let Some(v) = checker.model_violation.take() {
         return Err(v);
     }
+    live_blobs::check_live_blobs_present(storage, ctx.ns, checker.model())?;
     check_resolution(acks, ctx, &checker)?;
     check_skip_notices(storage, trace, ctx)?;
     check_checkpoints_match_log(storage, ctx.ns)?;

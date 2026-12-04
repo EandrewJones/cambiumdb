@@ -61,6 +61,17 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
              encoding that does not decode to itself) is a bug the invariants report",
         ),
     ];
+    for c in [
+        CompactorTransition::C12,
+        CompactorTransition::C13,
+        CompactorTransition::C14,
+    ] {
+        out.push((
+            Item::Compactor(c),
+            "no profile turns log retention on, so no garbage collection runs (the trim \
+             profile will)",
+        ));
+    }
     if faults != FaultProfile::CheckpointDamage {
         out.push((
             Item::Compactor(CompactorTransition::C4),

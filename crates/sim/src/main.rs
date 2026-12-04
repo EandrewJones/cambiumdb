@@ -309,6 +309,8 @@ impl Totals {
             match n {
                 Notice::CheckpointSkipped { .. } => self.compactor_skips += 1,
                 Notice::CompactorReloaded { .. } => self.compactor_reloads += 1,
+                // No profile turns log retention on yet (Task 27's `trim` will).
+                Notice::GcPass { .. } => {}
             }
         }
         for (_, o, _) in &r.acks {
@@ -486,6 +488,7 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
                 Notice::CompactorReloaded { reason } => {
                     println!("notice owner {owner}: compactor reloaded: {reason}");
                 }
+                Notice::GcPass { .. } => println!("notice owner {owner}: {n:?}"),
             }
         }
         for (c, n) in &run.report.compactor_notices {
@@ -501,6 +504,7 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
                 Notice::CompactorReloaded { reason } => {
                     println!("notice compactor {c}: reloaded: {reason}");
                 }
+                Notice::GcPass { .. } => println!("notice compactor {c}: {n:?}"),
             }
         }
     }

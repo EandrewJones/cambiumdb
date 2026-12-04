@@ -92,6 +92,21 @@ pub enum Notice {
     /// The compactor dropped its index: a segment it followed failed its CRC, did not decode,
     /// broke the hash chain, or was missing. The next build reloads from storage.
     CompactorReloaded { reason: String },
+    /// The compactor finished a garbage-collection pass (spec section 3.3).
+    GcPass {
+        /// The floor: GC deleted below this checkpoint's segment.
+        floor: SegNo,
+        /// Objects this pass deleted (log slots, blobs, checkpoints and summaries; a delete of
+        /// an object already gone counts too).
+        deleted: u64,
+        /// Segments at or below the floor that the floor's summary pins (live inline entries).
+        pinned_segments: u64,
+        /// A lower bound on those segments' bytes: the sizes the compactor saw since it
+        /// started (notice bytes and its own Gets); a pinned segment of unknown size counts 0.
+        pinned_bytes: u64,
+        /// Bytes of the live values in the compactor's resident index (0 without one).
+        live_bytes: u64,
+    },
 }
 
 /// Why recovery skipped a listed checkpoint.

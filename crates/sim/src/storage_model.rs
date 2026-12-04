@@ -188,6 +188,12 @@ impl StorageModel {
         self.objects.insert(key, bytes);
     }
 
+    /// Removes an object outside any request, leaving no trace event (its `history` stays).
+    /// Only for tests that plant a bug in the store to prove the invariant checker notices.
+    pub fn remove_planted(&mut self, key: &Key) {
+        self.objects.remove(key);
+    }
+
     pub fn fault_counts(&self) -> FaultCounts {
         self.counts
     }

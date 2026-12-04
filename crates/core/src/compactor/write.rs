@@ -30,8 +30,12 @@
 //!
 //!    So a steady-state checkpoint costs one List (step 3). `sum/` is listed only when a
 //!    checkpoint to delete has a summary key this compactor does not know (one it did not
-//!    write); that listing also finds orphaned summaries below the cut, which are deleted.
-//! 8. `Released`, with the index resident.
+//!    write). Orphaned summaries are left to GC (see `on_summaries_listed`).
+//!
+//!    With log retention on, thinning keeps at least `log_retention.keep_checkpoints`, so its
+//!    cut is never above GC's floor.
+//! 8. `Released`, with the index resident; then, with log retention on, a GC pass (module
+//!    `gc`).
 //!
 //! Giving up writes no summary and keeps the index; no checkpoint is attempted again until the
 //! tail passes the one given up on. Storage errors retry with backoff and `Permanent` closes,
@@ -283,24 +287,36 @@ impl Compactor {
         self.send(Purpose::PutSummary, request);
     }
 
-    /// The summary is stored. Only one this compactor created makes its checkpoint eligible:
-    /// `AlreadyExists` (an earlier attempt's, or another compactor's) is not verified.
+    /// The summary is stored. Only one this compactor created makes its checkpoint eligible
+    /// for thinning: `AlreadyExists` (an earlier attempt's, or another compactor's) is not
+    /// verified. With log retention on, GC learns the checkpoint's sha either way (it was read
+    /// back) and holds a summary it created; one that already existed it reads and checks.
     fn on_summary_put(&mut self, outcome: PutOutcome) {
-        let Some(w) = self.write_mut() else {
+        let retention = self.config.log_retention.is_some();
+        let Phase::Write(w) = &mut self.phase else {
             return;
         };
         w.summarised = true;
+        let (segment, last_seq) = (w.segment, w.index.last_seq());
+        let sha: [u8; 32] = Sha256::digest(&w.bytes).into();
+        if retention {
+            self.known_sha.insert((segment, last_seq), sha);
+        }
         if outcome == PutOutcome::Created {
-            let (segment, last_seq) = (w.segment, w.index.last_seq());
-            let sha: [u8; 32] = Sha256::digest(&w.bytes).into();
             self.summarised.insert(segment, (last_seq, sha));
+            if retention {
+                let summary = w.index.summary(sha, w.covers_from, w.blobs_written.clone());
+                self.summaries.insert((segment, last_seq), summary);
+            }
         }
         self.next_step();
     }
 
-    /// Step 7: pick what to delete from the step-3 listing plus ours.
+    /// Step 7: pick what to delete from the step-3 listing plus ours. With log retention on,
+    /// at least its `keep_checkpoints` are kept.
     fn thin(&mut self) {
-        let keep = self.config.checkpoint.keep_checkpoints;
+        let retained = self.config.log_retention.map_or(0, |r| r.keep_checkpoints);
+        let keep = self.config.checkpoint.keep_checkpoints.max(retained);
         if keep == u32::MAX {
             return self.finish_write();
         }
@@ -345,46 +361,45 @@ impl Compactor {
             .iter()
             .all(|(s, _)| self.summarised.contains_key(s))
         {
-            self.start_deletes(Vec::new());
+            self.start_deletes();
         } else {
             let prefix = keys::sum_prefix(&self.ns);
             self.send(Purpose::ThinSummaries, StorageRequest::List { prefix });
         }
     }
 
-    /// The `sum/` listing: the summary keys of the checkpoints to delete, and orphaned
-    /// summaries below the cut (their checkpoint already gone), deleted at once.
+    /// The `sum/` listing: the summary keys of the checkpoints to delete.
+    ///
+    /// A listed summary below the cut whose checkpoint step 3 did not list is left alone: this
+    /// listing follows step 3's, so it may be a racing compactor's summary of a checkpoint
+    /// that landed between the two, not an orphan. With log retention on, GC deletes true
+    /// orphans below its floor (its `sum/` listing comes first); without it, an orphan left by
+    /// a compactor that stopped between a checkpoint's delete and its summary's stays.
     fn on_summaries_listed(&mut self, listed: &[Key]) {
         let Some(w) = self.write_mut() else {
             return;
         };
-        let mut orphans = Vec::new();
         for (s, seq) in listed.iter().filter_map(keys::parse_sum) {
-            if s >= w.cut {
-                continue;
-            }
-            if w.doomed.binary_search_by_key(&s, |(d, _)| *d).is_ok() {
+            if s < w.cut && w.doomed.binary_search_by_key(&s, |(d, _)| *d).is_ok() {
                 let seqs = w.summaries_of.entry(s).or_default();
                 if !seqs.contains(&seq) {
                     seqs.push(seq);
                 }
-            } else {
-                orphans.push(DeleteJob::Summary(s, seq));
             }
         }
-        orphans.sort_unstable_by_key(|j| match j {
-            DeleteJob::Checkpoint(s, _) | DeleteJob::Summary(s, _) => *s,
-        });
-        self.start_deletes(orphans);
+        self.start_deletes();
     }
 
-    /// Queues the doomed checkpoints, oldest first, after `first`.
-    fn start_deletes(&mut self, first: Vec<DeleteJob>) {
+    /// Queues the doomed checkpoints, oldest first.
+    fn start_deletes(&mut self) {
         let Some(w) = self.write_mut() else {
             return;
         };
-        let mut jobs = first;
-        jobs.extend(w.doomed.iter().map(|(s, q)| DeleteJob::Checkpoint(*s, *q)));
+        let mut jobs: Vec<DeleteJob> = w
+            .doomed
+            .iter()
+            .map(|(s, q)| DeleteJob::Checkpoint(*s, *q))
+            .collect();
         jobs.reverse();
         w.to_delete = jobs;
         self.send_deletes();
@@ -439,13 +454,19 @@ impl Compactor {
         self.send_deletes();
     }
 
-    /// Step 8.
+    /// Step 8, then garbage collection when log retention is on.
     fn finish_write(&mut self) {
         let Phase::Write(w) = std::mem::replace(&mut self.phase, Phase::Waiting) else {
             return;
         };
         self.coverage.record_compactor(C7);
-        self.settle(w.index);
+        if self.config.log_retention.is_none() {
+            return self.settle(w.index);
+        }
+        self.index = Some(w.index);
+        self.start_gc();
+        self.follow_resident();
+        self.release();
     }
 
     /// No summary for this checkpoint; nothing more is tried until the tail passes it.

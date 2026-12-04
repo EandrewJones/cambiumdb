@@ -308,7 +308,7 @@ pub struct Checkpoint {
 /// What GC needs to know about one checkpoint without reading it (spec section 2.3). Stored
 /// at `sum/<segment>-<last_seq>`; the checkpoint is eligible only while this exists and
 /// `checkpoint_sha256` matches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CheckpointSummary {
     pub segment: SegNo,
     pub last_seq: Seq,

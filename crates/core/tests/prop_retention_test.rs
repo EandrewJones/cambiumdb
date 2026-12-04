@@ -16,6 +16,8 @@ fn ns() -> Namespace {
 struct World {
     floor: CheckpointSummary,
     prev_floor: SegNo,
+    /// The previous floor's summary: what it pinned, for the range plan (ruling R34).
+    prev_pins: CheckpointSummary,
     written: Vec<CheckpointSummary>,
     listed_ckpts: Vec<Key>,
     listed_sums: Vec<Key>,
@@ -41,10 +43,24 @@ fn world() -> impl Strategy<Value = World> {
             proptest::collection::btree_set(slot.clone(), 0..8), // checkpoints
             proptest::collection::btree_set(slot.clone(), 0..8), // summaries
             proptest::collection::btree_set(slot, 0..30), // listed log slots
-            proptest::collection::vec(blob, 0..12),       // listed strays
+            proptest::collection::vec(blob.clone(), 0..12), // listed strays
+            proptest::collection::btree_set(1..=top, 0..8), // previously pinned segments
+            proptest::collection::btree_set(blob, 0..6),  // previously pinned blobs
         )
             .prop_map(
-                move |(pins, pinned_blobs, fences, written, prev, ckpts, sums, log, strays)| {
+                move |(
+                    pins,
+                    pinned_blobs,
+                    fences,
+                    written,
+                    prev,
+                    ckpts,
+                    sums,
+                    log,
+                    strays,
+                    prev_pins,
+                    prev_blobs,
+                )| {
                     let floor = CheckpointSummary {
                         segment: SegNo(f),
                         last_seq: Seq(10 * f),
@@ -93,9 +109,19 @@ fn world() -> impl Strategy<Value = World> {
                         .map(|(n, hash)| keys::blob(&ns(), n, &hash))
                         .collect();
                     listed_blobs.push(keys::epoch(&ns(), Epoch(3)));
+                    let prev_pins = CheckpointSummary {
+                        segment: SegNo(prev),
+                        pinned_segments: prev_pins.into_iter().map(SegNo).collect(),
+                        pinned_blobs: prev_blobs
+                            .into_iter()
+                            .map(|(n, b)| (SegNo(n), [b; 32]))
+                            .collect(),
+                        ..floor.clone()
+                    };
                     World {
                         floor,
                         prev_floor: SegNo(prev),
+                        prev_pins,
                         written: vec![older],
                         listed_ckpts,
                         listed_sums,
@@ -116,6 +142,7 @@ fn plans(w: &World) -> [GcPlan; 2] {
             &w.written,
             &w.listed_ckpts,
             &w.listed_sums,
+            Some(&w.prev_pins),
         ),
         plan_sweep(&ns(), &w.floor, &w.listed_log, &w.listed_blobs),
     ]
@@ -206,7 +233,8 @@ proptest! {
 
     /// The sweep deletes every listed log slot below the floor and blob at or below it that is
     /// neither pinned nor a fence; the range plan does the same for the slots from
-    /// `prev_floor` on, by number, and for blobs the summaries say were written above it.
+    /// `prev_floor` on, by number, for blobs the summaries say were written above it, and for
+    /// what the previous floor pinned.
     #[test]
     fn plans_delete_everything_unneeded(w in world()) {
         let f = &w.floor;
@@ -234,8 +262,9 @@ proptest! {
 
         let ranged: BTreeSet<&Key> = range.delete.iter().collect();
         let in_range = |n: SegNo| n > w.prev_floor;
+        let unpinned = |n: SegNo| w.prev_pins.pinned_segments.contains(&n);
         let mut want: BTreeSet<Key> = (1..=f.segment.0)
-            .filter(|&n| keep_log(n) && SegNo(n) >= w.prev_floor)
+            .filter(|&n| keep_log(n) && (SegNo(n) >= w.prev_floor || unpinned(SegNo(n))))
             .map(|n| keys::log(&ns(), SegNo(n)))
             .collect();
         for s in &w.written {
@@ -243,6 +272,11 @@ proptest! {
                 if keep_blob(b) && in_range(b.0) {
                     want.insert(keys::blob(&ns(), b.0, &b.1));
                 }
+            }
+        }
+        for b in &w.prev_pins.pinned_blobs {
+            if keep_blob(b) {
+                want.insert(keys::blob(&ns(), b.0, &b.1));
             }
         }
         for k in w.listed_ckpts.iter().chain(&w.listed_sums) {

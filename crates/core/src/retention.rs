@@ -66,7 +66,8 @@ pub struct GcPlan {
     /// Segments at or below the floor kept because they hold live inline entries.
     pub pinned_segments: u64,
     /// Bytes those pins hold. A summary carries no sizes, so the planners leave this 0 and
-    /// the caller fills it from what it knows (the index's live entries).
+    /// the caller fills it from what it knows (the compactor: the pinned segments' sizes it
+    /// has seen, a lower bound).
     pub pinned_bytes: u64,
 }
 
@@ -127,6 +128,11 @@ impl Keep {
 /// `written` are the summaries whose `blobs_written` cover the range (the floor's own is read
 /// too). Blobs orphaned by owners that lost their slot are in no summary; the sweep finds them.
 /// Listed keys that are not this namespace's checkpoints or summaries are ignored.
+///
+/// `prev_pins` is the previous floor's summary, if known: the segments and blobs it pinned
+/// that this floor no longer pins (their values were overwritten since) are deleted too, so
+/// they do not wait for the next sweep. They are below the floor and unpinned by it, so the
+/// same rule as for the range makes them safe.
 pub fn plan_range(
     ns: &Namespace,
     prev_floor: SegNo,
@@ -134,19 +140,25 @@ pub fn plan_range(
     written: &[CheckpointSummary],
     listed_ckpts: &[Key],
     listed_sums: &[Key],
+    prev_pins: Option<&CheckpointSummary>,
 ) -> GcPlan {
     let keep = Keep::new(floor);
     let in_range = |s: SegNo| s > prev_floor;
-    let mut delete: Vec<Key> = (prev_floor.0.max(1)..floor.segment.0)
+    let unpinned = prev_pins.map_or(&[][..], |p| &p.pinned_segments[..]);
+    let slots: BTreeSet<SegNo> = (prev_floor.0.max(1)..floor.segment.0)
         .map(SegNo)
+        .chain(unpinned.iter().copied())
         .filter(|&s| keep.may_delete_slot(s))
-        .map(|s| keys::log(ns, s))
         .collect();
+    let mut delete: Vec<Key> = slots.into_iter().map(|s| keys::log(ns, s)).collect();
+    let unpinned_blobs = prev_pins.map_or(&[][..], |p| &p.pinned_blobs[..]);
     let blobs: BTreeSet<(SegNo, [u8; 32])> = written
         .iter()
         .chain([floor])
         .flat_map(|s| s.blobs_written.iter().copied())
-        .filter(|b| in_range(b.0) && keep.may_delete_blob(b))
+        .filter(|b| in_range(b.0))
+        .chain(unpinned_blobs.iter().copied())
+        .filter(|b| keep.may_delete_blob(b))
         .collect();
     delete.extend(blobs.iter().map(|(s, h)| keys::blob(ns, *s, h)));
 

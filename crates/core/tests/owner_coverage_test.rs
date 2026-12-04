@@ -1,6 +1,6 @@
 //! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T27), slot-rule
 //! cases and ack outcomes it reaches, and the transition pairs it takes; the compactor counts
-//! its transitions (C1-C11).
+//! its transitions (C1-C14).
 mod support;
 
 use bytes::Bytes;
@@ -12,6 +12,7 @@ use cambiumdb_core::coverage::{
 use cambiumdb_core::encoding::encode_checkpoint;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{Owner, StateMachine};
+use cambiumdb_core::retention::LogRetention;
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::BTreeMap;
@@ -245,7 +246,7 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 27 + 7 + 5 + 11);
+    assert_eq!(all.len(), 27 + 7 + 5 + 14);
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::Transition(T27));
     assert_eq!(all[27], Item::SlotCase(SlotCase::Ours));
@@ -604,6 +605,37 @@ fn compactor_transitions_recorded() {
     });
     let d = Drive::start(objects, every(4), Some(hook));
     assert_eq!((d.count(C6), d.count(C8), d.count(C7)), (1, 1, 0));
+    assert_eq!(d.c.phase_name(), "idle");
+    total.merge(d.c.coverage());
+
+    // Log retention: each finished write starts a GC pass. Keeping 2, the first pass finds one
+    // eligible checkpoint, nothing to trim; the second chooses a floor and carries out its
+    // plan.
+    let config = CompactorConfig {
+        log_retention: Some(LogRetention {
+            keep_checkpoints: 2,
+        }),
+        ..every(2)
+    };
+    let mut objects = BTreeMap::new();
+    store(&mut objects, &log[..4]);
+    let mut d = Drive::start(objects, config, None);
+    assert_eq!(
+        (d.count(C7), d.count(C12), d.count(C14), d.count(C13)),
+        (1, 1, 1, 0)
+    );
+    for b in &log[4..6] {
+        store(&mut d.objects, std::slice::from_ref(b));
+        d.input(CompactorInput::Committed {
+            segment: b.segment.header.segment,
+            bytes: Some(b.bytes.clone()),
+        });
+        d.run_until(0);
+    }
+    assert_eq!(
+        (d.count(C7), d.count(C12), d.count(C14), d.count(C13)),
+        (2, 2, 1, 1)
+    );
     assert_eq!(d.c.phase_name(), "idle");
     total.merge(d.c.coverage());
 

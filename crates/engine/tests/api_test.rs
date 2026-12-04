@@ -6,8 +6,8 @@ use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use cambiumdb_engine::api::{
-    BucketKind, CompactorConfig, Engine, EngineConfig, NamespaceHandle, OpBuilder, OpenError,
-    Preset, ReadError, SubmitError, Value, ValueInfo,
+    BucketKind, CompactorConfig, Engine, EngineConfig, LogRetention, NamespaceHandle, OpBuilder,
+    OpenError, Preset, ReadError, SubmitError, Value, ValueInfo,
 };
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
@@ -1039,4 +1039,140 @@ fn presets_configure_the_compaction_pool() {
         assert_eq!(cf.compactor, Some(Preset::CostFirst.compactor_config()));
         assert_eq!(cf.compactor_memory_bytes, 0);
     }
+}
+
+// ---- log retention (spec section 3.5) ------------------------------------------------------
+
+/// An engine whose compactors checkpoint every segment, with log retention keeping `keep`.
+fn engine_retaining(keep: u32) -> (Engine, Arc<TestStorage>) {
+    let mut config = config_checkpointing(CheckpointPolicy {
+        min_segments: 1,
+        max_segments: 1,
+        ..CheckpointPolicy::default()
+    });
+    if let Some(c) = config.compactor.as_mut() {
+        c.log_retention = Some(LogRetention {
+            keep_checkpoints: keep,
+        });
+    }
+    let storage = Arc::new(TestStorage::default());
+    (Engine::with_config(storage.clone(), config), storage)
+}
+
+/// Waits up to 10 s for GC to delete `log/<slot>` of `ns`.
+async fn wait_trimmed(storage: &TestStorage, ns: &str, slot: u64) {
+    let key = keys::log(&Namespace::new(ns).unwrap(), SegNo(slot));
+    for _ in 0..1000 {
+        if !list(
+            &storage.inner,
+            keys::log_prefix(&Namespace::new(ns).unwrap()),
+        )
+        .await
+        .contains(&key.as_str().to_string())
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} was never trimmed", key.as_str());
+}
+
+/// Commits "a" = `i` for each `i` in `values`, one segment each; returns the seqs.
+async fn put_a(ns: &NamespaceHandle, values: std::ops::Range<u8>) -> Vec<Seq> {
+    let mut seqs = vec![];
+    for i in values {
+        let op = OpBuilder::new("t").put("a", Bytes::from(vec![i]), Metadata::new());
+        seqs.push(seq_of(&ns.submit(op).await.unwrap()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    seqs
+}
+
+#[tokio::test]
+async fn state_at_below_floor_trimmed() {
+    let (engine, storage) = engine_retaining(1);
+    let ns = engine_open(&engine, "trim").await;
+    let seqs = put_a(&ns, 0..8).await;
+    // Slot 1 is the owner's fence (kept); slot 2 holds the first "a", long overwritten.
+    wait_trimmed(&storage, "trim", 2).await;
+
+    match ns.state_at(seqs[0]).await {
+        Err(ReadError::Trimmed { oldest }) => assert!(oldest > seqs[0], "{oldest:?}"),
+        Err(e) => panic!("expected Trimmed, got {e:?}"),
+        Ok(_) => panic!("expected Trimmed, got a snapshot"),
+    }
+    // At the end of the log everything is there.
+    let last = *seqs.last().unwrap();
+    let snap = ns.state_at(last).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().content,
+        Bytes::from(vec![7u8])
+    );
+}
+
+#[tokio::test]
+async fn snapshot_overtaken_by_floor_is_trimmed() {
+    let (engine, storage) = engine_retaining(1);
+    let ns = engine_open(&engine, "overtaken").await;
+    let first = put_a(&ns, 0..1).await[0];
+    // Nothing above `first` is committed yet, so nothing it needs can be trimmed yet.
+    let snap = ns.state_at(first).await.unwrap();
+    put_a(&ns, 1..8).await;
+    wait_trimmed(&storage, "overtaken", 2).await;
+
+    // What the snapshot knows is in memory; the value itself is gone.
+    assert_eq!(snap.get("a").unwrap().version, first);
+    match snap.read("a").await {
+        Err(ReadError::Trimmed { oldest }) => assert!(oldest > first, "{oldest:?}"),
+        other => panic!("expected Trimmed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn live_read_unaffected_by_trim() {
+    let (engine, storage) = engine_retaining(1);
+    let ns = engine_open(&engine, "live").await;
+    seq_of(&ns.submit(put("keep", b"k")).await.unwrap());
+    let last = *put_a(&ns, 0..8).await.last().unwrap();
+    // Slot 3 held the first "a"; slot 2 holds "keep", still live, so it is pinned.
+    wait_trimmed(&storage, "live", 3).await;
+    let name = Namespace::new("live").unwrap();
+    assert!(list(&storage.inner, keys::log_prefix(&name))
+        .await
+        .contains(&keys::log(&name, SegNo(2)).as_str().to_string()));
+
+    assert_eq!(
+        ns.read("keep").await.unwrap().unwrap().content,
+        Bytes::from_static(b"k")
+    );
+    assert_eq!(
+        ns.read("a").await.unwrap().unwrap().content,
+        Bytes::from(vec![7u8])
+    );
+    // So does a snapshot at the end of the log, and a reopen recovers it all.
+    let snap = ns.state_at(last).await.unwrap();
+    assert_eq!(
+        snap.read("keep").await.unwrap().unwrap().content,
+        Bytes::from_static(b"k")
+    );
+    drop(snap);
+    drop(ns);
+    let ns = engine_open(&engine, "live").await;
+    assert_eq!(
+        ns.read("keep").await.unwrap().unwrap().content,
+        Bytes::from_static(b"k")
+    );
+}
+
+#[tokio::test]
+async fn log_retention_keeping_none_is_rejected() {
+    let (engine, _) = engine_retaining(0);
+    assert!(matches!(
+        engine.open("zero").await,
+        Err(OpenError::InvalidConfig(_))
+    ));
+}
+
+async fn engine_open(engine: &Engine, name: &str) -> NamespaceHandle {
+    engine.open(name).await.unwrap()
 }

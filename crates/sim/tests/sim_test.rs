@@ -351,3 +351,42 @@ fn compactor_writes_checkpoints() {
         assert!(cov.count(Item::Compactor(c)) > 0, "{c:?} never reached");
     }
 }
+
+/// The blob half of invariant 14: a deleted blob that a live entry refers to fails the run,
+/// while a deleted blob no live entry refers to (what garbage collection may delete) does
+/// not.
+#[test]
+fn deleted_live_blob_is_invariant_14() {
+    let ns = namespace();
+    for seed in 0..50 {
+        let run = simulate(standard(seed, false));
+        run.check().expect("the unmodified run passes");
+        let log = read_log(run.sim.storage(), &ns).expect("log decodes");
+        let index = cambiumdb_core::index::replay(None, log).expect("the log replays");
+        let live: Vec<_> = index
+            .pinned_blobs()
+            .into_iter()
+            .map(|(s, h)| keys::blob(&ns, s, &h))
+            .collect();
+        let dead: Vec<_> = run
+            .sim
+            .storage()
+            .objects()
+            .keys()
+            .filter(|k| k.as_str().starts_with(keys::blob_prefix(&ns).as_str()))
+            .filter(|k| !live.contains(k))
+            .cloned()
+            .collect();
+        let (Some(live), Some(dead)) = (live.first(), dead.first()) else {
+            continue;
+        };
+        let mut run = run;
+        run.sim.storage_mut().remove_planted(dead);
+        run.check().expect("a dead blob may be deleted");
+        run.sim.storage_mut().remove_planted(live);
+        let v = run.check().expect_err("a live blob is gone");
+        assert_eq!(v.id, 14, "{}", v.detail);
+        return;
+    }
+    panic!("no seed in 0..50 left both a live and a dead blob");
+}
