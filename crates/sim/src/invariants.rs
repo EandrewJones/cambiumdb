@@ -82,17 +82,25 @@ pub struct FinalOwner<'a> {
     pub outcome: &'a dyn Fn(&OpId) -> Option<Outcome>,
 }
 
-/// The log's slots 1..=n as stored. A missing slot below an existing one is invariant 2.
+/// The log's slots 1..=n as stored. A missing slot below an existing one is invariant 2. A slot
+/// a `Delete` ever removed is read as the first object that landed there (its `history`), so
+/// retention does not hide the segment from the checks; every other slot is read as stored.
 fn log_objects(
     storage: &StorageModel,
     ns: &Namespace,
 ) -> Result<Vec<(u64, Bytes)>, InvariantViolation> {
     let prefix = keys::log_prefix(ns);
     let mut log = Vec::new();
-    for (key, bytes) in storage.objects() {
+    for (key, versions) in storage.history() {
         if !key.as_str().starts_with(prefix.as_str()) {
             continue;
         }
+        let bytes = if storage.ever_deleted().contains(key) {
+            versions.first()
+        } else {
+            storage.objects().get(key)
+        };
+        let Some(bytes) = bytes else { continue };
         let Some(slot) = keys::parse_number(key) else {
             return fail(2, format!("unparseable log key {}", key.as_str()));
         };
@@ -728,6 +736,33 @@ fn modelled_entries(
     Ok(out)
 }
 
+/// Invariant 10: the trace passes the conformance checker. A key the checker could only partly
+/// check (too many separated ambiguous deletes, see `conformance::MAX_AMBIGUOUS_DELETES`) fails
+/// the run too: skipping it silently would let a violation through, and no workload comes near
+/// the cap, so a run that reaches it needs a person to look.
+pub(crate) fn check_conformance(
+    trace: &[TraceEvent],
+    exempt: &BTreeSet<Key>,
+) -> Result<(), InvariantViolation> {
+    match conformance::check_except_report(trace, exempt) {
+        Err(v) => fail(
+            10,
+            format!("conformance property {}: {}", v.property, v.detail),
+        ),
+        Ok(unchecked) if unchecked.is_empty() => Ok(()),
+        Ok(unchecked) => fail(
+            10,
+            format!(
+                "conformance check was only partial for {} key(s), first {}: more than {} \
+                 separated ambiguous deletes",
+                unchecked.len(),
+                unchecked[0].as_str(),
+                conformance::MAX_AMBIGUOUS_DELETES
+            ),
+        ),
+    }
+}
+
 /// Checks invariants 1-11 on a finished run (11 was judged per step; see [`LogChecker`]). See
 /// the module doc for the order.
 pub fn check_invariants(
@@ -747,12 +782,7 @@ pub fn check_invariants(
     }
     // 10: the storage model honoured the conformance properties, except on the keys its
     // checkpoint-damage fault corrupted on purpose.
-    if let Err(v) = conformance::check_except(trace, storage.corrupted()) {
-        return fail(
-            10,
-            format!("conformance property {}: {}", v.property, v.detail),
-        );
-    }
+    check_conformance(trace, storage.corrupted())?;
     // Honest storage never corrupts the log and never fails permanently.
     for c in closed {
         match c {
@@ -1093,6 +1123,7 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::faults::FaultRates;
     use crate::real::{namespace, standard_faults};
     use crate::storage_model::LatencyProfile;
 
@@ -1125,5 +1156,90 @@ mod tests {
         };
         let v = check_skip_notices(&storage, &[], &ctx).expect_err("the skip is caught");
         assert_eq!(v.id, 5, "{}", v.detail);
+    }
+
+    #[test]
+    fn a_capped_conformance_key_fails_invariant_10() {
+        use cambiumdb_core::storage::{PutOutcome, StorageError, StorageResponse};
+        let key = Key::new("p/a".to_string()).unwrap();
+        let ev = |req, resp, start, end| TraceEvent {
+            req,
+            resp,
+            start: Instant(start),
+            end: Instant(end),
+        };
+        let put = ev(
+            StorageRequest::PutIfAbsent {
+                key: key.clone(),
+                bytes: Bytes::from_static(b"x"),
+            },
+            StorageResponse::Put(Ok(PutOutcome::Created)),
+            0,
+            1,
+        );
+        let mut trace = vec![put];
+        // Each ambiguous delete is followed by a Get, so no two are interchangeable.
+        for i in 0..=conformance::MAX_AMBIGUOUS_DELETES as u64 {
+            trace.push(ev(
+                StorageRequest::Delete { key: key.clone() },
+                StorageResponse::Delete(Err(StorageError::Ambiguous)),
+                10 + 10 * i,
+                12 + 10 * i,
+            ));
+            trace.push(ev(
+                StorageRequest::Get {
+                    key: key.clone(),
+                    range: None,
+                },
+                StorageResponse::Get(Ok(Some(Bytes::from_static(b"x")))),
+                14 + 10 * i,
+                15 + 10 * i,
+            ));
+        }
+        let none = BTreeSet::new();
+        let v = check_conformance(&trace, &none).unwrap_err();
+        assert_eq!(v.id, 10);
+        assert!(
+            v.detail.contains("partial") && v.detail.contains("p/a"),
+            "{}",
+            v.detail
+        );
+        // One fewer separated delete is fully checked.
+        trace.truncate(trace.len() - 2);
+        assert_eq!(check_conformance(&trace, &none), Ok(()));
+    }
+
+    #[test]
+    fn deleted_log_slots_read_as_their_first_version() {
+        use cambiumdb_core::storage::StorageResponse;
+        let ns = namespace();
+        let mut storage = StorageModel::new(LatencyProfile::s3_standard(), FaultRates::none());
+        let slot = |n| keys::log(&ns, SegNo(n));
+        let mut run = |req: StorageRequest, t: u64| {
+            storage.complete(req, crate::faults::Fault::None, Instant(t), Instant(t + 1))
+        };
+        for n in 1..=3u64 {
+            let r = run(
+                StorageRequest::PutIfAbsent {
+                    key: slot(n),
+                    bytes: Bytes::from(vec![n as u8]),
+                },
+                n,
+            );
+            assert!(matches!(r, StorageResponse::Put(Ok(_))));
+        }
+        // Slot 2 is deleted and recreated with other bytes, slot 1 is deleted outright.
+        run(StorageRequest::Delete { key: slot(2) }, 10);
+        run(
+            StorageRequest::PutIfAbsent {
+                key: slot(2),
+                bytes: Bytes::from_static(b"later"),
+            },
+            20,
+        );
+        run(StorageRequest::Delete { key: slot(1) }, 30);
+        let log = log_objects(&storage, &ns).unwrap();
+        let got: Vec<(u64, Vec<u8>)> = log.into_iter().map(|(s, b)| (s, b.to_vec())).collect();
+        assert_eq!(got, vec![(1, vec![1]), (2, vec![2]), (3, vec![3])]);
     }
 }

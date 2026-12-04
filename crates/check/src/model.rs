@@ -249,7 +249,10 @@ impl State {
                 });
                 StorageResponse::Get(Ok(got))
             }
-            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
+            StorageRequest::Delete { key } => {
+                self.storage.remove(key);
+                StorageResponse::Delete(Ok(()))
+            }
             StorageRequest::List { prefix } => StorageResponse::List(Ok(self
                 .storage
                 .keys()

@@ -169,6 +169,39 @@ impl LocalFsStorage {
         }
     }
 
+    /// Removes the object; a missing one is `Ok`. The parent directory is synced either way, so
+    /// a delete that returns `Ok` is durable even when an earlier attempt removed the file and
+    /// failed to sync.
+    fn delete(&self, key: &Key) -> Result<(), StorageError> {
+        let path = self.path_of(key)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(io_error(&e)),
+        }
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        match sync_dir(parent) {
+            Ok(()) => Ok(()),
+            // No directory, so no entry to make durable.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(())
+            }
+            // The file is gone but its removal may not survive a crash.
+            Err(_) => Err(StorageError::Ambiguous),
+        }
+    }
+
     fn list(&self, prefix: &Key) -> Result<Vec<Key>, StorageError> {
         let p = prefix.as_str();
         // Walk from the deepest whole directory in the prefix, then filter by string prefix.
@@ -232,37 +265,91 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Which request a blocking task was running, so a panic can be answered in kind.
+#[derive(Clone, Copy)]
+enum Op {
+    Put,
+    Get,
+    List,
+    Delete,
+}
+
+impl Op {
+    fn of(req: &StorageRequest) -> Op {
+        match req {
+            StorageRequest::PutIfAbsent { .. } => Op::Put,
+            StorageRequest::Get { .. } => Op::Get,
+            StorageRequest::List { .. } => Op::List,
+            StorageRequest::Delete { .. } => Op::Delete,
+        }
+    }
+
+    /// The response for a request whose blocking task panicked. A put or delete may or may not
+    /// have happened; a read did not change anything.
+    fn panicked(self, msg: String) -> StorageResponse {
+        let permanent = || StorageError::Permanent(msg.clone());
+        match self {
+            Op::Put => StorageResponse::Put(Err(StorageError::Ambiguous)),
+            Op::Delete => StorageResponse::Delete(Err(StorageError::Ambiguous)),
+            Op::Get => StorageResponse::Get(Err(permanent())),
+            Op::List => StorageResponse::List(Err(permanent())),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Storage for LocalFsStorage {
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
         let this = self.clone();
-        let is_put = matches!(req, StorageRequest::PutIfAbsent { .. });
-        let is_get = matches!(req, StorageRequest::Get { .. });
+        let op = Op::of(&req);
         let joined = tokio::task::spawn_blocking(move || match req {
             StorageRequest::PutIfAbsent { key, bytes } => {
                 StorageResponse::Put(this.put(&key, &bytes))
             }
             StorageRequest::Get { key, range } => StorageResponse::Get(this.get(&key, &range)),
             StorageRequest::List { prefix } => StorageResponse::List(this.list(&prefix)),
-            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
+            StorageRequest::Delete { key } => StorageResponse::Delete(this.delete(&key)),
         })
         .await;
-        joined.unwrap_or_else(|e| {
-            // The blocking task panicked. A put may or may not have happened.
-            if is_put {
-                StorageResponse::Put(Err(StorageError::Ambiguous))
-            } else if is_get {
-                StorageResponse::Get(Err(StorageError::Permanent(e.to_string())))
-            } else {
-                StorageResponse::List(Err(StorageError::Permanent(e.to_string())))
-            }
-        })
+        joined.unwrap_or_else(|e| op.panicked(e.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicked_task_is_answered_in_kind() {
+        let k = Key::new("a".to_string()).unwrap();
+        let reqs = [
+            StorageRequest::PutIfAbsent {
+                key: k.clone(),
+                bytes: Bytes::new(),
+            },
+            StorageRequest::Get {
+                key: k.clone(),
+                range: None,
+            },
+            StorageRequest::List { prefix: k.clone() },
+            StorageRequest::Delete { key: k },
+        ];
+        for req in reqs {
+            let resp = Op::of(&req).panicked("boom".into());
+            let ok = match (&req, &resp) {
+                (StorageRequest::PutIfAbsent { .. }, StorageResponse::Put(Err(e)))
+                | (StorageRequest::Delete { .. }, StorageResponse::Delete(Err(e))) => {
+                    *e == StorageError::Ambiguous
+                }
+                (StorageRequest::Get { .. }, StorageResponse::Get(Err(e)))
+                | (StorageRequest::List { .. }, StorageResponse::List(Err(e))) => {
+                    matches!(e, StorageError::Permanent(_))
+                }
+                _ => false,
+            };
+            assert!(ok, "{req:?} answered {resp:?}");
+        }
+    }
 
     #[test]
     fn momentary_io_errors_are_transient() {

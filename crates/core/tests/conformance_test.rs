@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use cambiumdb_core::conformance::{
-    check, check_except, check_report, slice_range, TraceEvent, MAX_AMBIGUOUS_DELETES,
+    check, check_except, check_except_report, check_report, slice_range, TraceEvent,
+    MAX_AMBIGUOUS_DELETES,
 };
 use cambiumdb_core::storage::{
     Key, PutOutcome, StorageError, StorageRequest as Rq, StorageResponse as Rs,
@@ -573,4 +574,21 @@ fn many_keys_with_ambiguous_deletes_check_quickly() {
     // About 80 ms in debug builds on a laptop; the whole-trace-per-reading version took
     // minutes. The bound is loose enough for a loaded CI machine.
     assert!(took.as_secs() < 5, "took {took:?}");
+}
+
+#[test]
+fn check_except_report_names_capped_keys_and_matches_check_except() {
+    let n = MAX_AMBIGUOUS_DELETES as u64 + 1;
+    let t = separated_ambiguous_deletes(n);
+    let none = BTreeSet::new();
+    assert_eq!(check_except_report(&t, &none), Ok(vec![k("p/a")]));
+    // Exempting an unrelated key changes nothing; the key stays named.
+    let other: BTreeSet<Key> = [k("p/zzz")].into();
+    assert_eq!(check_except_report(&t, &other), Ok(vec![k("p/a")]));
+    // A trace without a capped key reports nothing.
+    assert_eq!(
+        check_except_report(&separated_ambiguous_deletes(2), &other),
+        Ok(vec![])
+    );
+    assert_eq!(check_except(&t, &none), Ok(()));
 }

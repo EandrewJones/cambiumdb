@@ -402,3 +402,37 @@ fn delete_maps_to_the_delete_op() {
         json!({"result": "deleted"})
     );
 }
+
+#[test]
+fn delete_replies_match_the_fault_outcome() {
+    let ok = StorageResponse::Delete(Ok(()));
+    let amb = StorageResponse::Delete(Err(StorageError::Ambiguous));
+    let tr = StorageResponse::Delete(Err(StorageError::Transient));
+    assert_eq!(reply_result(&ok, Fault::None), ReplyResult::Deleted);
+    assert_eq!(
+        reply_result(&amb, Fault::LandsButAmbiguous),
+        ReplyResult::Ambiguous { landed: true }
+    );
+    assert_eq!(
+        reply_result(&amb, Fault::AmbiguousNotLanded),
+        ReplyResult::Ambiguous { landed: false }
+    );
+    assert_eq!(reply_result(&tr, Fault::Transient), ReplyResult::Transient);
+}
+
+#[test]
+fn ambiguous_faults_can_be_forced_on_deletes_but_corruption_cannot() {
+    let del = StorageRequest::Delete {
+        key: Key::new("n/ckpt/00000000000000000001".to_string()).unwrap(),
+    };
+    let forced = |f: ForcedFault| forced_outcome(&f, &del, KeyClass::Ckpt, 5);
+    assert_eq!(
+        forced(ForcedFault::LandsButAmbiguous),
+        Ok((Fault::LandsButAmbiguous, 5))
+    );
+    assert_eq!(
+        forced(ForcedFault::AmbiguousNotLanded),
+        Ok((Fault::AmbiguousNotLanded, 5))
+    );
+    assert!(forced(ForcedFault::CorruptCheckpoint { byte: 1 }).is_err());
+}

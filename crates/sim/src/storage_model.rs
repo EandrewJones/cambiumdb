@@ -1,6 +1,6 @@
 //! In-memory object store with latency and fault injection that records a conformance trace.
 use crate::faults::{roll, unit, Fault, FaultRates, STALL_MAX_US, STALL_MIN_US};
-use crate::stepping::KeyClass;
+use crate::stepping::{KeyClass, ReqOp};
 use bytes::Bytes;
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::keys;
@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const Z99: f64 = 2.326_347_874;
 
 /// Per-backend request latency, in microseconds, modelled as a log-normal distribution whose
-/// median is the p50 and whose 99th percentile is the p99. Lists use the get latency.
+/// median is the p50 and whose 99th percentile is the p99. Lists use the get latency, deletes
+/// the put latency.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LatencyProfile {
     pub put_p50_us: u64,
@@ -97,6 +98,14 @@ pub struct FaultCounts {
 #[derive(Debug, Clone)]
 pub struct StorageModel {
     objects: BTreeMap<Key, Bytes>,
+    /// Every object that ever landed, per key, in landing order. A delete removes the key from
+    /// `objects` but never from here.
+    history: BTreeMap<Key, Vec<Bytes>>,
+    /// Keys a `Delete` removed at least once.
+    ever_deleted: BTreeSet<Key>,
+    /// Completed requests by kind and by what the key names (`epoch`, `log`, `ckpt`, `blob`,
+    /// `sum` or `other`). Counted once per request, whatever its outcome.
+    request_counts: BTreeMap<(ReqOp, &'static str), u64>,
     trace: Vec<TraceEvent>,
     latency: LatencyProfile,
     faults: FaultRates,
@@ -109,6 +118,9 @@ impl StorageModel {
     pub fn new(latency: LatencyProfile, faults: FaultRates) -> StorageModel {
         StorageModel {
             objects: BTreeMap::new(),
+            history: BTreeMap::new(),
+            ever_deleted: BTreeSet::new(),
+            request_counts: BTreeMap::new(),
             trace: Vec::new(),
             latency,
             faults,
@@ -119,6 +131,23 @@ impl StorageModel {
 
     pub fn objects(&self) -> &BTreeMap<Key, Bytes> {
         &self.objects
+    }
+
+    /// Every object that ever landed, per key, oldest first. `overwrite` is not recorded.
+    pub fn history(&self) -> &BTreeMap<Key, Vec<Bytes>> {
+        &self.history
+    }
+
+    /// Keys a `Delete` has removed at least once.
+    pub fn ever_deleted(&self) -> &BTreeSet<Key> {
+        &self.ever_deleted
+    }
+
+    /// Completed requests by kind and key prefix kind (`epoch`, `log`, `ckpt`, `blob`, `sum`,
+    /// `other`; a list counts under the prefix it lists). Drawn from no random stream, so
+    /// reading it never changes a run.
+    pub fn request_counts(&self) -> &BTreeMap<(ReqOp, &'static str), u64> {
+        &self.request_counts
     }
 
     pub fn contains(&self, key: &Key) -> bool {
@@ -148,12 +177,14 @@ impl StorageModel {
     /// Draws the fault and latency for a request: three random draws, plus one for the stall
     /// duration when the request stalls or for the damaged byte when it corrupts a checkpoint.
     pub fn issue(&self, rng: &mut ChaCha8Rng, request: &StorageRequest) -> Issued {
-        let (is_put, is_ckpt_put) = match request {
+        // A delete is a write: it draws put latency and may be ambiguous like a put.
+        let (is_write, is_ckpt_put) = match request {
             StorageRequest::PutIfAbsent { key, .. } => (true, key.as_str().contains("/ckpt/")),
+            StorageRequest::Delete { .. } => (true, false),
             _ => (false, false),
         };
-        let mut fault = roll(&self.faults, rng, is_put, is_ckpt_put);
-        let base_latency_us = self.latency.sample_us(rng, is_put);
+        let mut fault = roll(&self.faults, rng, is_write, is_ckpt_put);
+        let base_latency_us = self.latency.sample_us(rng, is_write);
         let mut latency_us = base_latency_us;
         match fault {
             Fault::Stall => {
@@ -182,23 +213,37 @@ impl StorageModel {
         start: Instant,
         end: Instant,
     ) -> StorageResponse {
-        let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
+        let may_be_ambiguous = matches!(
+            request,
+            StorageRequest::PutIfAbsent { .. } | StorageRequest::Delete { .. }
+        );
+        *self
+            .request_counts
+            .entry((request_op(&request), prefix_kind(request_target(&request))))
+            .or_default() += 1;
         let c = &mut self.counts;
         match fault {
             Fault::Transient => c.transient += 1,
             Fault::Stall => c.stall += 1,
-            Fault::PutLandsButAmbiguous if is_put => c.put_lands_but_ambiguous += 1,
-            Fault::PutAmbiguousNotLanded if is_put => c.put_ambiguous_not_landed += 1,
+            Fault::LandsButAmbiguous if may_be_ambiguous => c.put_lands_but_ambiguous += 1,
+            Fault::AmbiguousNotLanded if may_be_ambiguous => c.put_ambiguous_not_landed += 1,
             _ => {}
         }
         let resp = match (&request, fault) {
             (_, Fault::Transient) => transient(&request),
-            (StorageRequest::PutIfAbsent { .. }, Fault::PutAmbiguousNotLanded) => {
+            (StorageRequest::PutIfAbsent { .. }, Fault::AmbiguousNotLanded) => {
                 StorageResponse::Put(Err(StorageError::Ambiguous))
             }
-            (StorageRequest::PutIfAbsent { .. }, Fault::PutLandsButAmbiguous) => {
+            (StorageRequest::PutIfAbsent { .. }, Fault::LandsButAmbiguous) => {
                 self.apply(&request);
                 StorageResponse::Put(Err(StorageError::Ambiguous))
+            }
+            (StorageRequest::Delete { .. }, Fault::AmbiguousNotLanded) => {
+                StorageResponse::Delete(Err(StorageError::Ambiguous))
+            }
+            (StorageRequest::Delete { .. }, Fault::LandsButAmbiguous) => {
+                self.apply(&request);
+                StorageResponse::Delete(Err(StorageError::Ambiguous))
             }
             (StorageRequest::PutIfAbsent { key, bytes }, Fault::CorruptCheckpoint { pick })
                 if !bytes.is_empty() && !self.objects.contains_key(key) =>
@@ -206,7 +251,7 @@ impl StorageModel {
                 let mut damaged = bytes.to_vec();
                 let at = (pick % damaged.len() as u64) as usize;
                 damaged[at] ^= 0xFF;
-                self.objects.insert(key.clone(), Bytes::from(damaged));
+                self.land(key, Bytes::from(damaged));
                 self.corrupted.insert(key.clone());
                 // Counted here, not with the other faults above, because it only happens when
                 // the put creates the object.
@@ -224,13 +269,22 @@ impl StorageModel {
         resp
     }
 
+    /// Stores a new object under a free key and records it in the history.
+    fn land(&mut self, key: &Key, bytes: Bytes) {
+        self.history
+            .entry(key.clone())
+            .or_default()
+            .push(bytes.clone());
+        self.objects.insert(key.clone(), bytes);
+    }
+
     fn apply(&mut self, request: &StorageRequest) -> StorageResponse {
         match request {
             StorageRequest::PutIfAbsent { key, bytes } => {
                 let outcome = if self.objects.contains_key(key) {
                     PutOutcome::AlreadyExists
                 } else {
-                    self.objects.insert(key.clone(), bytes.clone());
+                    self.land(key, bytes.clone());
                     PutOutcome::Created
                 };
                 StorageResponse::Put(Ok(outcome))
@@ -246,7 +300,12 @@ impl StorageModel {
                 });
                 StorageResponse::Get(Ok(got))
             }
-            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
+            StorageRequest::Delete { key } => {
+                if self.objects.remove(key).is_some() {
+                    self.ever_deleted.insert(key.clone());
+                }
+                StorageResponse::Delete(Ok(()))
+            }
             StorageRequest::List { prefix } => {
                 let keys = self
                     .objects
@@ -277,6 +336,38 @@ pub(crate) fn classify(key: &Key) -> (KeyClass, Option<u64>) {
     match class {
         KeyClass::Blob => (class, None),
         _ => (class, keys::parse_number(key)),
+    }
+}
+
+fn request_target(request: &StorageRequest) -> &Key {
+    match request {
+        StorageRequest::PutIfAbsent { key, .. }
+        | StorageRequest::Get { key, .. }
+        | StorageRequest::Delete { key } => key,
+        StorageRequest::List { prefix } => prefix,
+    }
+}
+
+fn request_op(request: &StorageRequest) -> ReqOp {
+    match request {
+        StorageRequest::PutIfAbsent { .. } => ReqOp::Put,
+        StorageRequest::Get { .. } => ReqOp::Get,
+        StorageRequest::List { .. } => ReqOp::List,
+        StorageRequest::Delete { .. } => ReqOp::Delete,
+    }
+}
+
+/// What a key (or a listed prefix) names, as the label `request_counts` groups by.
+fn prefix_kind(key: &Key) -> &'static str {
+    if key.as_str().contains("/sum/") {
+        return "sum";
+    }
+    match classify(key).0 {
+        KeyClass::Epoch => "epoch",
+        KeyClass::Log => "log",
+        KeyClass::Ckpt => "ckpt",
+        KeyClass::Blob => "blob",
+        KeyClass::Other => "other",
     }
 }
 

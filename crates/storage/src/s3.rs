@@ -30,7 +30,7 @@ pub struct S3Config {
     pub session_token: Option<String>,
     /// Use S3 Express One Zone session authentication.
     pub express: bool,
-    /// Per-request timeout; a put that hits it is `Ambiguous`.
+    /// Per-request timeout; a put or delete that hits it is `Ambiguous`.
     pub request_timeout: Duration,
 }
 
@@ -156,7 +156,8 @@ fn cause(e: &OsError) -> Cause {
     Cause::Unknown
 }
 
-fn put_error(e: &OsError) -> StorageError {
+/// A put or delete that failed: the server may have applied it.
+fn write_error(e: &OsError) -> StorageError {
     match cause(e) {
         Cause::Status(s) if (400..500).contains(&s) && s != 429 && s != 408 => {
             StorageError::Permanent(e.to_string())
@@ -194,7 +195,16 @@ impl S3Storage {
                 Cause::Status(409) => Err(StorageError::Transient),
                 _ => Ok(PutOutcome::AlreadyExists),
             },
-            Err(e) => Err(put_error(&e)),
+            Err(e) => Err(write_error(&e)),
+        }
+    }
+
+    /// A missing key is `Ok`. One attempt (retries are off), and any failure that leaves the
+    /// outcome unknown, a timeout above all, is `Ambiguous`; deleting again is safe.
+    async fn delete(&self, key: &Key) -> Result<(), StorageError> {
+        match self.store.delete(&path(key)?).await {
+            Ok(()) | Err(OsError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(write_error(&e)),
         }
     }
 
@@ -268,7 +278,7 @@ impl Storage for S3Storage {
             }
             StorageRequest::Get { key, range } => StorageResponse::Get(self.get(&key, range).await),
             StorageRequest::List { prefix } => StorageResponse::List(self.list(&prefix).await),
-            StorageRequest::Delete { .. } => unimplemented!("Delete: Task 6"),
+            StorageRequest::Delete { key } => StorageResponse::Delete(self.delete(&key).await),
         }
     }
 }

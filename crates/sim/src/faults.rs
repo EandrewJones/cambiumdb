@@ -3,13 +3,15 @@ use crate::stepping::FaultName;
 use rand_chacha::rand_core::RngCore;
 use rand_chacha::ChaCha8Rng;
 
-/// Probabilities per storage request. `put_*` apply to puts only, `corrupt_checkpoint` to
-/// checkpoint puts only; `transient` and `stall` apply to all.
+/// Probabilities per storage request. `put_*` apply to puts and deletes (a delete is ambiguous
+/// at the same rates: it either took effect or it did not), `corrupt_checkpoint` to checkpoint
+/// puts only; `transient` and `stall` apply to all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaultRates {
-    /// The object is stored, but the response is `Err(Ambiguous)`.
+    /// The object is stored (a delete: the object is removed), but the response is
+    /// `Err(Ambiguous)`.
     pub put_lands_but_ambiguous: f64,
-    /// The object is not stored, and the response is `Err(Ambiguous)`.
+    /// The object is not stored (a delete: it stays), and the response is `Err(Ambiguous)`.
     pub put_ambiguous_not_landed: f64,
     /// The request has no effect, and the response is `Err(Transient)`.
     pub transient: f64,
@@ -84,8 +86,8 @@ pub fn skew_ms(seed: u64, clock: Clock, bound_ms: u64) -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     None,
-    PutLandsButAmbiguous,
-    PutAmbiguousNotLanded,
+    LandsButAmbiguous,
+    AmbiguousNotLanded,
     Transient,
     Stall,
     /// Flip the byte at `pick % len` of the stored object.
@@ -98,8 +100,8 @@ impl From<Fault> for FaultName {
     fn from(f: Fault) -> FaultName {
         match f {
             Fault::None => FaultName::None,
-            Fault::PutLandsButAmbiguous => FaultName::LandsButAmbiguous,
-            Fault::PutAmbiguousNotLanded => FaultName::AmbiguousNotLanded,
+            Fault::LandsButAmbiguous => FaultName::LandsButAmbiguous,
+            Fault::AmbiguousNotLanded => FaultName::AmbiguousNotLanded,
             Fault::Transient => FaultName::Transient,
             Fault::Stall => FaultName::Stall,
             Fault::CorruptCheckpoint { .. } => FaultName::CorruptCheckpoint,
@@ -112,9 +114,14 @@ pub fn unit(rng: &mut ChaCha8Rng) -> f64 {
     (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Always consumes exactly one draw, so the random stream does not depend on the request kind.
+/// `ambiguous_ok` is true for puts and deletes. Always consumes exactly one draw, so the random stream does not depend on the request kind.
 /// A `CorruptCheckpoint` comes back with `pick: 0`; the caller draws the real pick.
-pub fn roll(rates: &FaultRates, rng: &mut ChaCha8Rng, is_put: bool, is_ckpt_put: bool) -> Fault {
+pub fn roll(
+    rates: &FaultRates,
+    rng: &mut ChaCha8Rng,
+    ambiguous_ok: bool,
+    is_ckpt_put: bool,
+) -> Fault {
     let u = unit(rng);
     let mut edge = 0.0;
     if is_ckpt_put {
@@ -124,14 +131,14 @@ pub fn roll(rates: &FaultRates, rng: &mut ChaCha8Rng, is_put: bool, is_ckpt_put:
             return Fault::CorruptCheckpoint { pick: 0 };
         }
     }
-    if is_put {
+    if ambiguous_ok {
         edge += rates.put_lands_but_ambiguous;
         if u < edge {
-            return Fault::PutLandsButAmbiguous;
+            return Fault::LandsButAmbiguous;
         }
         edge += rates.put_ambiguous_not_landed;
         if u < edge {
-            return Fault::PutAmbiguousNotLanded;
+            return Fault::AmbiguousNotLanded;
         }
     }
     edge += rates.transient;

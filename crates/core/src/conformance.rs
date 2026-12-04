@@ -87,8 +87,16 @@ pub fn check_report(trace: &[TraceEvent]) -> Result<Vec<Key>, Violation> {
 /// Gets of an exempt key that return bytes are dropped; its puts, its Gets that return `None`
 /// and Lists are still checked, so properties 1, 3 and 6 and Get-`None` visibility still hold.
 pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), Violation> {
+    check_except_report(trace, exempt).map(|_| ())
+}
+
+/// [`check_except`], returning the partly checked keys like [`check_report`].
+pub fn check_except_report(
+    trace: &[TraceEvent],
+    exempt: &BTreeSet<Key>,
+) -> Result<Vec<Key>, Violation> {
     if exempt.is_empty() {
-        return check_events(trace).map(|_| ());
+        return check_events(trace);
     }
     let kept: Vec<TraceEvent> = trace
         .iter()
@@ -100,7 +108,7 @@ pub fn check_except(trace: &[TraceEvent], exempt: &BTreeSet<Key>) -> Result<(), 
         })
         .cloned()
         .collect();
-    check_events(&kept).map(|_| ())
+    check_events(&kept)
 }
 
 /// The most independent ambiguous-delete choices of one key whose readings the checker

@@ -1219,22 +1219,26 @@ fn forced_outcome(
     class: KeyClass,
     base_latency_us: u64,
 ) -> Result<(Fault, u64), String> {
-    let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
+    let ambiguous_ok = matches!(
+        request,
+        StorageRequest::PutIfAbsent { .. } | StorageRequest::Delete { .. }
+    );
+    let is_ckpt_put = matches!(request, StorageRequest::PutIfAbsent { .. });
     let fault = match *force {
         ForcedFault::None => Fault::None,
         ForcedFault::Transient => Fault::Transient,
         ForcedFault::Stall { stall_us } => {
             return Ok((Fault::Stall, base_latency_us.saturating_add(stall_us)));
         }
-        ForcedFault::LandsButAmbiguous if is_put => Fault::PutLandsButAmbiguous,
-        ForcedFault::AmbiguousNotLanded if is_put => Fault::PutAmbiguousNotLanded,
+        ForcedFault::LandsButAmbiguous if ambiguous_ok => Fault::LandsButAmbiguous,
+        ForcedFault::AmbiguousNotLanded if ambiguous_ok => Fault::AmbiguousNotLanded,
         ForcedFault::LandsButAmbiguous | ForcedFault::AmbiguousNotLanded => {
             return Err(format!(
-                "an ambiguous put cannot be forced on a {}",
+                "an ambiguous outcome cannot be forced on a {}",
                 op_name(request)
             ));
         }
-        ForcedFault::CorruptCheckpoint { byte } if is_put && class == KeyClass::Ckpt => {
+        ForcedFault::CorruptCheckpoint { byte } if is_ckpt_put && class == KeyClass::Ckpt => {
             Fault::CorruptCheckpoint { pick: byte }
         }
         ForcedFault::CorruptCheckpoint { .. } => {
@@ -1283,8 +1287,9 @@ fn reply_result(resp: &StorageResponse, fault: Fault) -> ReplyResult {
     match resp {
         StorageResponse::Put(Ok(PutOutcome::Created)) => ReplyResult::Created,
         StorageResponse::Put(Ok(PutOutcome::AlreadyExists)) => ReplyResult::AlreadyExists,
-        StorageResponse::Put(Err(StorageError::Ambiguous)) => ReplyResult::Ambiguous {
-            landed: fault == Fault::PutLandsButAmbiguous,
+        StorageResponse::Put(Err(StorageError::Ambiguous))
+        | StorageResponse::Delete(Err(StorageError::Ambiguous)) => ReplyResult::Ambiguous {
+            landed: fault == Fault::LandsButAmbiguous,
         },
         StorageResponse::Get(Ok(Some(b))) => ReplyResult::Found {
             bytes: u32::try_from(b.len()).unwrap_or(u32::MAX),
@@ -1294,7 +1299,7 @@ fn reply_result(resp: &StorageResponse, fault: Fault) -> ReplyResult {
             keys: keys.iter().map(|k| k.as_str().to_owned()).collect(),
         },
         StorageResponse::Delete(Ok(())) => ReplyResult::Deleted,
-        // The model injects no permanent errors. (Delete faults arrive with the model's Delete.)
+        // The model injects no permanent errors.
         StorageResponse::Delete(Err(_))
         | StorageResponse::Put(Err(_))
         | StorageResponse::Get(Err(_))
