@@ -217,6 +217,34 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// The `kind` tag this event serialises with. The exhaustive match makes a new variant a
+    /// compile error here; a test checks each name against the serde tag.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::OwnerStarted { .. } => "owner_started",
+            Event::Submitted { .. } => "submitted",
+            Event::Lost { .. } => "lost",
+            Event::ResubmitScheduled { .. } => "resubmit_scheduled",
+            Event::RequestSent { .. } => "request_sent",
+            Event::Reply { .. } => "reply",
+            Event::TimerFired { .. } => "timer_fired",
+            Event::Held { .. } => "held",
+            Event::PhaseChanged { .. } => "phase_changed",
+            Event::Acked { .. } => "acked",
+            Event::Closed { .. } => "closed",
+            Event::CheckpointSkipped { .. } => "checkpoint_skipped",
+            Event::Crashed { .. } => "crashed",
+            Event::Paused { .. } => "paused",
+            Event::Resumed { .. } => "resumed",
+            Event::OverrideApplied { .. } => "override_applied",
+            Event::InvariantBroken { .. } => "invariant_broken",
+            Event::Quiesced { .. } => "quiesced",
+            Event::Finished { .. } => "finished",
+        }
+    }
+}
+
 /// What one step of a run did.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Step {

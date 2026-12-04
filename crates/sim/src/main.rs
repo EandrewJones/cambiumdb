@@ -2,6 +2,8 @@
 //! defaults to 4)
 //! `cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]`
 //! `cambiumdb-sim replay --genome FILE [--trace]`
+//! `cambiumdb-sim replay --scenario FILE [--trace]`
+//! `cambiumdb-sim find --scenario FILE --seeds A..B --want ITEM[,ITEM...] [--jobs N] [--max M]`
 //! `cambiumdb-sim search --secs N [--search-seed S] [--out DIR] [--random-baseline |
 //! --seed-baseline]`
 //!
@@ -10,6 +12,12 @@
 //! and, with at least `GATE_MIN_SEEDS` seeds, also exits 1 if an item the configuration is
 //! expected to reach never was (see `cambiumdb_sim::coverage`). `replay` re-runs one seed (or
 //! one genome file) deterministically, optionally printing its storage trace and acks.
+//! `replay --scenario` runs a scenario file (the same run the page steps), prints what `replay`
+//! prints and one line per override, and exits 1 if an invariant fails or any override is not
+//! applied. `find` runs the scenario under each seed in `A..B` and lists (at most `--max`,
+//! default 20) the seeds where every override applies, every `--want` is reached (an item as
+//! `coverage` prints it, such as `T21`, `slot:OlderWhileFencing` or `outcome:Unknown`, or a
+//! transition pair `T20>T21`) and the invariants hold; it exits 1 if there are none.
 //! Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`. Fault profiles:
 //! `standard` (default), `checkpoint-damage`.
 //!
@@ -25,18 +33,21 @@
 //!
 //! Flags a command would ignore are rejected: `search` takes `--profile`, `--faults` and
 //! `--zombie` only with `--seed-baseline`, and `replay --genome` takes no `--seed` or
-//! configuration flags (the genome holds its whole configuration).
+//! configuration flags (the genome holds its whole configuration), and neither does
+//! `replay --scenario`.
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::coverage::Transition;
 use cambiumdb_core::owner::Notice;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::Outcome;
 use cambiumdb_core::types::OwnerConfig;
-use cambiumdb_sim::coverage::{gate, table, GATE_MIN_SEEDS};
+use cambiumdb_sim::coverage::{gate, parse_want, table, Want, GATE_MIN_SEEDS};
 use cambiumdb_sim::genome::Genome;
 use cambiumdb_sim::invariants::InvariantViolation;
-use cambiumdb_sim::real::{sim_config, simulate, FaultProfile};
+use cambiumdb_sim::real::{sim_config, simulate, FaultProfile, RealRun};
+use cambiumdb_sim::scenario::Scenario;
 use cambiumdb_sim::search::Search;
+use cambiumdb_sim::stepping::{OverrideState, Run};
 use cambiumdb_sim::{LatencyProfile, SimConfig, SimReport};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -53,6 +64,11 @@ const USAGE: &str = "usage:
       --jobs N   worker threads (default 4, fixed; the sweep never sizes itself to the machine)
   cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]
   cambiumdb-sim replay --genome FILE [--trace]
+  cambiumdb-sim replay --scenario FILE [--trace]
+  cambiumdb-sim find --scenario FILE --seeds A..B --want ITEM[,ITEM...] [--jobs N] [--max M]
+      --want     items as `run` prints them (T21, slot:OlderWhileFencing, outcome:Unknown),
+                 or a transition pair (T20>T21); every one must be reached
+      --max M    list at most M seeds (default 20)
   cambiumdb-sim search --secs N [--search-seed S] [--out DIR] [--random-baseline | --seed-baseline]
       --out DIR          where kept genomes go (default target/search-corpus/)
       --random-baseline  run random genomes from the search seed instead, unguided
@@ -64,6 +80,9 @@ const DEFAULT_SEARCH_DIR: &str = "target/search-corpus/";
 
 /// `search` prints a progress line at least this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// How many seeds `find` lists unless `--max` says otherwise.
+const DEFAULT_MAX: usize = 20;
 
 /// Worker threads for `run`. A fixed constant, so a sweep never takes over the whole machine.
 const DEFAULT_JOBS: usize = 4;
@@ -91,6 +110,9 @@ struct Args {
     out: PathBuf,
     baseline: Option<Baseline>,
     genome: Option<PathBuf>,
+    scenario: Option<PathBuf>,
+    wants: Vec<Want>,
+    max: usize,
     /// Every flag given, in order, so a command can reject the ones it would ignore.
     given: Vec<String>,
 }
@@ -123,6 +145,9 @@ fn parse() -> Result<Args, String> {
         given: Vec::new(),
         baseline: None,
         genome: None,
+        scenario: None,
+        wants: Vec::new(),
+        max: DEFAULT_MAX,
     };
     while let Some(flag) = it.next() {
         a.given.push(flag.clone());
@@ -158,6 +183,14 @@ fn parse() -> Result<Args, String> {
             "--random-baseline" => a.baseline = Some(Baseline::RandomGenomes),
             "--seed-baseline" => a.baseline = Some(Baseline::Seeds),
             "--genome" => a.genome = Some(PathBuf::from(value()?)),
+            "--scenario" => a.scenario = Some(PathBuf::from(value()?)),
+            "--want" => {
+                for w in value()?.split(',') {
+                    a.wants
+                        .push(parse_want(w).map_err(|e| format!("--want: {e}"))?);
+                }
+            }
+            "--max" => a.max = value()?.parse().map_err(|e| format!("--max: {e}"))?,
             "--zombie" => a.zombie = true,
             "--trace" => a.trace = true,
             f => return Err(format!("unknown flag {f}")),
@@ -166,6 +199,20 @@ fn parse() -> Result<Args, String> {
     if a.cmd == "replay" && a.genome.is_some() {
         let what = "replay --genome (the genome holds its whole configuration)";
         a.reject(what, &["--seed", "--profile", "--faults", "--zombie"])?;
+    }
+    if a.cmd == "replay" && a.scenario.is_some() {
+        let what = "replay --scenario (the scenario holds its whole configuration)";
+        a.reject(
+            what,
+            &["--seed", "--genome", "--profile", "--faults", "--zombie"],
+        )?;
+    }
+    if a.cmd == "find" {
+        let what = "find (the scenario holds its whole configuration)";
+        a.reject(
+            what,
+            &["--seed", "--genome", "--profile", "--faults", "--zombie"],
+        )?;
     }
     if a.cmd == "search" && !matches!(a.baseline, Some(Baseline::Seeds)) {
         let what = "search (only --seed-baseline runs a fixed configuration)";
@@ -190,6 +237,10 @@ fn main() -> ExitCode {
         args.secs,
     ) {
         ("run", Some(range), ..) => run(range, &args),
+        ("find", Some(range), ..) if args.scenario.is_some() && !args.wants.is_empty() => {
+            find(range, &args)
+        }
+        ("replay", _, _, _, _) if args.scenario.is_some() => replay_scenario(&args),
         ("replay", _, _, Some(path), _) => replay_genome(path, &args),
         ("replay", _, Some(seed), ..) => replay_seed(seed, &args),
         ("search", .., Some(secs)) if args.baseline.is_some() => {
@@ -351,6 +402,16 @@ fn replay_seed(seed: u64, args: &Args) -> ExitCode {
 
 fn replay(label: &str, cfg: SimConfig, owner: OwnerConfig, args: &Args) -> ExitCode {
     let run = simulate(cfg, owner);
+    if replay_report(label, &run, args) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Prints `run` as `replay` does (trace and acks if asked, the summary line, the invariant
+/// verdict); true if the invariants hold.
+fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
     if args.trace {
         for (i, e) in run.sim.trace().iter().enumerate() {
             println!(
@@ -398,12 +459,108 @@ fn replay(label: &str, cfg: SimConfig, owner: OwnerConfig, args: &Args) -> ExitC
     match run.check() {
         Ok(()) => {
             println!("all invariants hold");
-            ExitCode::SUCCESS
+            true
         }
         Err(v) => {
             println!("invariant {} violated: {}", v.id, v.detail);
-            ExitCode::FAILURE
+            false
         }
+    }
+}
+
+/// Reads and parses the scenario file at `path`.
+fn load_scenario(path: &Path) -> Result<Scenario, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Scenario::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Replays the scenario file, as the page runs it, then reports each override. Fails if an
+/// invariant fails or any override is not applied.
+fn replay_scenario(args: &Args) -> ExitCode {
+    let path = args.scenario.as_deref().expect("--scenario given");
+    let scenario = match load_scenario(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let run = Run::new(scenario).finish();
+    let mut ok = replay_report(&path.display().to_string(), &run, args);
+    for o in &run.overrides {
+        let i = o.index;
+        match &o.state {
+            OverrideState::Applied { sim_step } => {
+                println!("override {i}: applied at step {sim_step}");
+            }
+            OverrideState::Inapplicable { sim_step, why } => {
+                println!("override {i}: inapplicable at step {sim_step}: {why}");
+                ok = false;
+            }
+            OverrideState::Pending => {
+                println!("override {i}: pending (never matched)");
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Runs the scenario under each seed in `lo..hi` and lists the seeds that reach every want.
+fn find((lo, hi): (u64, u64), args: &Args) -> ExitCode {
+    let path = args.scenario.as_deref().expect("--scenario given");
+    let scenario = match load_scenario(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let next = AtomicU64::new(lo);
+    let found: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..args.jobs.max(1) {
+            s.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= hi {
+                    break;
+                }
+                let run = Run::new(scenario.with_seed(seed)).finish();
+                let cov = run.coverage();
+                let reached = run
+                    .overrides
+                    .iter()
+                    .all(|o| matches!(o.state, OverrideState::Applied { .. }))
+                    && args.wants.iter().all(|w| match *w {
+                        Want::Item(item) => cov.count(item) > 0,
+                        Want::Pair(a, b) => cov.pair(a, b) > 0,
+                    })
+                    && run.check().is_ok();
+                if reached {
+                    found
+                        .lock()
+                        .expect("no panics while holding the lock")
+                        .push((seed, run.report.steps));
+                }
+            });
+        }
+    });
+    let mut found = found
+        .into_inner()
+        .expect("no panics while holding the lock");
+    found.sort_unstable();
+    for (seed, steps) in found.iter().take(args.max) {
+        println!("seed {seed}: steps {steps}");
+    }
+    println!("found {} of {} seeds", found.len(), hi.saturating_sub(lo));
+    if found.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

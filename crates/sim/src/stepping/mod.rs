@@ -105,11 +105,7 @@ impl Stop {
         match self {
             Stop::Step(n) => step.n >= *n,
             Stop::TimeUs(t) => step.now_us >= *t,
-            Stop::Event(kind) => step.events.iter().any(|e| {
-                serde_json::to_value(e)
-                    .ok()
-                    .is_some_and(|v| v["kind"] == kind.as_str())
-            }),
+            Stop::Event(kind) => step.events.iter().any(|e| e.kind() == kind),
         }
     }
 }
@@ -538,15 +534,11 @@ mod tests {
 
     #[test]
     fn event_kinds_are_the_serde_tags() {
-        let kinds: Vec<String> = one_of_each()
-            .iter()
-            .map(|e| {
-                serde_json::to_value(e).unwrap()["kind"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
+        let events = one_of_each();
+        for e in &events {
+            assert_eq!(serde_json::to_value(e).unwrap()["kind"], e.kind());
+        }
+        let kinds: Vec<&str> = events.iter().map(Event::kind).collect();
         assert_eq!(kinds, EVENT_KINDS);
     }
 }
