@@ -491,4 +491,33 @@ mod storage_model_delete {
         .collect();
         assert_eq!(m.request_counts(), &want);
     }
+
+    #[test]
+    fn delete_rolls_ambiguous_and_transient_faults_but_a_get_only_transient() {
+        use rand_chacha::rand_core::SeedableRng;
+        let rates = |f: fn(&mut FaultRates)| {
+            let mut r = FaultRates::none();
+            f(&mut r);
+            StorageModel::new(LatencyProfile::seaweedfs_local(), r)
+        };
+        let cases: [(Fault, StorageModel, bool); 3] = [
+            (
+                Fault::LandsButAmbiguous,
+                rates(|r| r.put_lands_but_ambiguous = 1.0),
+                false,
+            ),
+            (
+                Fault::AmbiguousNotLanded,
+                rates(|r| r.put_ambiguous_not_landed = 1.0),
+                false,
+            ),
+            (Fault::Transient, rates(|r| r.transient = 1.0), true),
+        ];
+        for (want, m, get_too) in cases {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
+            assert_eq!(m.issue(&mut rng, &del("n/a")).fault, want);
+            let got = m.issue(&mut rng, &get("n/a")).fault;
+            assert_eq!(got == want, get_too, "{want:?}: get rolled {got:?}");
+        }
+    }
 }

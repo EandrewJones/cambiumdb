@@ -380,8 +380,7 @@ fn forced_corrupt_checkpoint_on_existing_key_is_inapplicable() {
 }
 
 /// A delete request maps to the `delete` op, names its key, and its Ok reply is `deleted`.
-/// (Nothing issues Delete yet; the sim storage model gains it later, so this checks the
-/// pure mappings only.)
+/// (A pure mapping check; the model's delete behaviour is tested in the harness tests.)
 #[test]
 fn delete_maps_to_the_delete_op() {
     let key = Key::new("ns/ckpt/00000000000000000001".to_owned()).unwrap();

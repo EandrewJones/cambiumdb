@@ -84,21 +84,34 @@ pub struct FinalOwner<'a> {
 
 /// The log's slots 1..=n as stored. A missing slot below an existing one is invariant 2. A slot
 /// a `Delete` ever removed is read as the first object that landed there (its `history`), so
-/// retention does not hide the segment from the checks; every other slot is read as stored.
+/// retention does not hide the segment from the checks, unless the store now holds bytes that
+/// never landed (a planted `overwrite`), which are read as stored; every other slot is read as
+/// stored too.
 fn log_objects(
     storage: &StorageModel,
     ns: &Namespace,
 ) -> Result<Vec<(u64, Bytes)>, InvariantViolation> {
     let prefix = keys::log_prefix(ns);
     let mut log = Vec::new();
-    for (key, versions) in storage.history() {
+    // Keys that landed (history) and keys planted without a request (objects only).
+    let all: BTreeSet<&Key> = storage
+        .objects()
+        .keys()
+        .chain(storage.history().keys())
+        .collect();
+    for key in all {
         if !key.as_str().starts_with(prefix.as_str()) {
             continue;
         }
-        let bytes = if storage.ever_deleted().contains(key) {
-            versions.first()
-        } else {
-            storage.objects().get(key)
+        let first = storage
+            .history()
+            .get(key)
+            .filter(|_| storage.ever_deleted().contains(key));
+        let bytes = match (storage.objects().get(key), first) {
+            // Stored bytes that are not the newest landed version were planted: read them.
+            (Some(cur), Some(v)) if v.last() != Some(cur) => Some(cur),
+            (_, Some(v)) => v.first(),
+            (cur, None) => cur,
         };
         let Some(bytes) = bytes else { continue };
         let Some(slot) = keys::parse_number(key) else {
@@ -1241,5 +1254,32 @@ mod tests {
         let log = log_objects(&storage, &ns).unwrap();
         let got: Vec<(u64, Vec<u8>)> = log.into_iter().map(|(s, b)| (s, b.to_vec())).collect();
         assert_eq!(got, vec![(1, vec![1]), (2, vec![2]), (3, vec![3])]);
+    }
+
+    #[test]
+    fn planted_overwrites_are_seen_by_the_log_reader() {
+        let ns = namespace();
+        let mut storage = StorageModel::new(LatencyProfile::s3_standard(), FaultRates::none());
+        let slot = |n| keys::log(&ns, SegNo(n));
+        // Slot 1 never landed through a request; slot 2 landed, was deleted, and is planted.
+        storage.overwrite(slot(1), Bytes::from_static(b"planted"));
+        let mut run = |req: StorageRequest, t: u64| {
+            storage.complete(req, crate::faults::Fault::None, Instant(t), Instant(t + 1))
+        };
+        run(
+            StorageRequest::PutIfAbsent {
+                key: slot(2),
+                bytes: Bytes::from_static(b"orig"),
+            },
+            1,
+        );
+        run(StorageRequest::Delete { key: slot(2) }, 2);
+        storage.overwrite(slot(2), Bytes::from_static(b"planted2"));
+        let got: Vec<Vec<u8>> = log_objects(&storage, &ns)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| b.to_vec())
+            .collect();
+        assert_eq!(got, vec![b"planted".to_vec(), b"planted2".to_vec()]);
     }
 }
