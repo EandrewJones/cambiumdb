@@ -31,7 +31,7 @@ impl Snapshot {
     }
 }
 
-/// Everything a run's state at one step, ready to draw.
+/// Everything about a run's state at one step, ready to draw.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
     /// [`SCHEMA_VERSION`].
@@ -334,7 +334,7 @@ impl Run {
     /// The run's state now. Meaningful only on a [`Run::new`] session: a quiet run records
     /// no events, so its log, checkpoints and acks stay empty.
     ///
-    /// Cost: O(owners + log segments + checkpoints + in-flight requests + 20). It decodes
+    /// Cost: O(owners + log segments + checkpoints + queue + 20). It decodes
     /// nothing and scans no storage: the log and checkpoint views were filled in as their
     /// objects were created.
     pub fn snapshot(&self) -> Snapshot {

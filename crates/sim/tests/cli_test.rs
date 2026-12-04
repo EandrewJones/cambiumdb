@@ -38,6 +38,44 @@ fn replay_scenario_rejects_seed() {
 }
 
 #[test]
+fn replay_scenario_exits_1_for_an_inapplicable_override() {
+    let path = std::env::temp_dir().join(format!(
+        "cambiumdb-inapplicable-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        r#"{"schema":1,"run":{"seed":1,"ops":12,"crash_rate":0.0,"pause_rate":0.0},
+            "overrides":[{"when":{"step":5},"crash":{"owner":99}}]}"#,
+    )
+    .unwrap();
+    let out = sim(&["replay", "--scenario", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).ok();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("override 0: inapplicable"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn find_rejects_trace() {
+    let out = sim(&[
+        "find",
+        "--scenario",
+        AMBIGUOUS,
+        "--seeds",
+        "0..3",
+        "--want",
+        "T1",
+        "--trace",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--trace"));
+}
+
+#[test]
 fn find_reaches_want() {
     let out = sim(&[
         "find",

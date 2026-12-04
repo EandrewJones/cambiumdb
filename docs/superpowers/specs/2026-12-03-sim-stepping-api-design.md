@@ -67,7 +67,7 @@ pub struct Step { pub n: u64, pub sim_step: u64, pub now_us: u64, pub events: Ve
 
 ### 5. Snapshot
 
-`Run::snapshot()` builds a plain value from state `Run` and the scheduler already keep. The log table is filled in as each `log/` object is created, decoding its header once, so a snapshot never decodes. Its cost is O(owners + log segments + requests in flight + 20), a few KB of JSON for a standard run. Calling it every step is fine, and calling it never changes the run (a test fingerprints a run with a snapshot taken after every step).
+`Run::snapshot()` builds a plain value from state `Run` and the scheduler already keep. The log table is filled in as each `log/` object is created, decoding its header once, so a snapshot never decodes. Its cost is O(owners + log segments + queued events + 20), because the in-flight list is read by walking the whole event queue, a few KB of JSON for a standard run. Calling it every step is fine, and calling it never changes the run (a test fingerprints a run with a snapshot taken after every step).
 
 ### 6. Scenarios: forced faults, crashes and pauses
 
@@ -204,7 +204,7 @@ pub struct OverrideStatus { pub index: usize, pub state: OverrideState /* pendin
 
 Enums that carry data in a snapshot (`OwnerStatus`, `EndCheck`, `OverrideState`) are tagged with `"state"`; the unit-only `Stage` is a lowercase string. `OverrideStatus` flattens its state, so it reads `{"index":0,"state":"pending"}`, `{"index":1,"state":"applied","sim_step":7}` or `{"index":2,"state":"inapplicable","sim_step":9,"why":"…"}`. `EndCheck` is `pending` (not finished, or events off), `ok` or `violated { id, detail }`.
 
-A crashed owner's `phase` is the last phase it was seen in. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
+A crashed owner's `phase` is the last phase it was seen in, and its `last_seq` and `last_segment` are 0 (the crash discards the machine they are read from). Every other owner reports them. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
 
 ## Constraints
 

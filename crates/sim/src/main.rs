@@ -34,7 +34,7 @@
 //! Flags a command would ignore are rejected: `search` takes `--profile`, `--faults` and
 //! `--zombie` only with `--seed-baseline`, and `replay --genome` takes no `--seed` or
 //! configuration flags (the genome holds its whole configuration), and neither does
-//! `replay --scenario`.
+//! `replay --scenario`. `find` takes none of those and no `--trace`.
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::coverage::Transition;
 use cambiumdb_core::owner::Notice;
@@ -211,7 +211,14 @@ fn parse() -> Result<Args, String> {
         let what = "find (the scenario holds its whole configuration)";
         a.reject(
             what,
-            &["--seed", "--genome", "--profile", "--faults", "--zombie"],
+            &[
+                "--seed",
+                "--genome",
+                "--profile",
+                "--faults",
+                "--zombie",
+                "--trace",
+            ],
         )?;
     }
     if a.cmd == "search" && !matches!(a.baseline, Some(Baseline::Seeds)) {
