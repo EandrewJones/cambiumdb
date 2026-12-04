@@ -99,3 +99,4 @@ Budget: all property tests together under 60 s in the normal test run (debug bui
 - Stateright in its own crate, `crates/check`.
 - Corpus as plain text files under `crates/sim/corpus/`.
 - The model checker targets under 5 minutes in CI; bounds are chosen to fit.
+- The genome has no op-mix or timing knobs (§5): the op mix stays fixed in `workload.rs`, `large_content_rate` was dropped, and timing is only the latency profile.

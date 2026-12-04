@@ -107,9 +107,10 @@ A coverage-guided search (`cambiumdb-sim search`) draws and mutates genomes. A g
 
 ## Testing
 
-- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check`).
-- Model checking: `cargo test -p cambiumdb-check --release` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)).
+- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check`). This normal debug run also replays the committed search corpus (`crates/sim/corpus/`) against the invariants.
+- Model checking: `cargo test -p cambiumdb-check --profile sweep` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)).
 - The storage conformance suite against memory, the local filesystem and S3 (SeaweedFS via testcontainers).
-- Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on.
-- The search corpus replay and the genome-bound corners: `cargo test -p cambiumdb-sim --release --test corpus_test --test genome_test -- --include-ignored`.
-- CI runs fmt, clippy on the whole workspace, all tests and a Docker build on every PR.
+- Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on, so core's `debug_assert!`s are checked; the model check and the genome-bound corners use it too, rather than `--release`.
+- The genome-bound corners (ignored in debug): `cargo test -p cambiumdb-sim --profile sweep --test genome_test -- --ignored`.
+- Mutation testing of `cambiumdb-core` with cargo-mutants ([config](.cargo/mutants.toml)).
+- CI on every PR and push to main: fmt and clippy (default and all features) on the whole workspace; the server's unit and integration tests and the log engine crates' tests (corpus replay included); the genome-bound corners and three gated sweeps (standard, `--zombie`, `--faults checkpoint-damage`, 10000 seeds each) in the `sweep` profile; the model check in its own job, also in the `sweep` profile; a wasm32 build of `cambiumdb-core` and the simulator library; and a Docker build. On PRs, cargo-mutants runs over the diff's mutants of `cambiumdb-core`, and a weekly workflow runs it over the whole crate. A surviving mutant fails either job; timeouts pass and are listed in the job log and summary.

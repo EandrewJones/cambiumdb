@@ -103,10 +103,11 @@ fn search_keeps_only_new_pairs() {
 /// so it cannot be paused), and so is a single client, whose owner is idle most often.
 ///
 /// 144 runs take about 15 s in a debug build and 3 s in the sweep profile, so it is ignored
-/// in normal runs: CI runs it in release (`cargo test --release -p cambiumdb-sim --test
-/// genome_test -- --ignored`), and cargo-mutants includes it.
+/// in normal runs: CI runs it in the sweep profile, which keeps core's debug assertions on
+/// (`cargo test -p cambiumdb-sim --profile sweep --test genome_test -- --ignored`), and
+/// cargo-mutants includes it.
 #[test]
-#[ignore = "15 s in debug; CI runs it in release"]
+#[ignore = "15 s in debug; CI runs it in the sweep profile"]
 fn corner_genomes_finish() {
     for latency in Latency::ALL {
         for profile in [FaultProfile::Standard, FaultProfile::CheckpointDamage] {

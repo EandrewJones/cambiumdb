@@ -2,8 +2,10 @@
 
 Exhaustive bounded model checking of the real `cambiumdb-core` owner with [Stateright](https://github.com/stateright/stateright). The simulator samples random runs; this crate visits every reachable state at small bounds and checks five safety properties in each one. Not part of the wasm build.
 
+It runs in the workspace's `sweep` profile (release speed with debug assertions on), so core's `debug_assert!`s (one batch in flight, client-tag reuse, phase consistency) are checked in every state the search visits. CI runs it in its own `model-check` job.
+
 ```sh
-cargo test -p cambiumdb-check --release -- --test-threads=1   # each test uses 4 checker threads
+cargo test -p cambiumdb-check --profile sweep -- --test-threads=1   # each test uses 4 checker threads
 ```
 
 ## The model
@@ -52,15 +54,15 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 | unique states | 31,225,910 |
 | total states generated | 87,619,477 |
 | max depth | 38 |
-| wall time | 157 s, 4 threads, depth-first, release (2026-12-03) |
-| peak memory | 0.63 GB |
+| wall time | 216 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-03). 157 s in release |
+| peak memory | 0.65 GB |
 | result | all five properties hold; all seven reachability checks find an example |
 
 Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
 
 ### Bounds tuning
 
-The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 faults, to be raised toward 3 owners and 4 slots. Measured (4 threads, depth-first unless noted). All rows but the last two `2, 3, 2, 1, 1` rows are from the first version (probe window 2, submissions to live owners only, crashes of closed owners allowed):
+The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 faults, to be raised toward 3 owners and 4 slots. Measured (4 threads, depth-first, release, unless noted). All rows but the last two `2, 3, 2, 1, 1` rows are from the first version (probe window 2, submissions to live owners only, crashes of closed owners allowed):
 
 | Bounds (owners, slots, ops, crashes, faults) | Unique states | Time | |
 |---|---|---|---|
@@ -70,6 +72,7 @@ The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 f
 | 2, 3, 2, 1, 1 | 41,595,954 | 200 s | first CI version |
 | 2, 3, 2, 1, 1 | 50,903,908 | 277 s | plus submissions to closed owners and the orphan-landed flag |
 | **2, 3, 2, 1, 1** | **31,225,910** | **157 s** | **CI: the same with a probe window of 1** |
+| **2, 3, 2, 1, 1** | **31,225,910** | **216 s** | **CI as run: the same in the `sweep` profile (debug assertions on)** |
 | 2, 3, 1, 1, 2 | 33,072,132 | 135 s | one op only: no conflicts, and "one op per seq" is vacuous |
 | 2, 2, 2, 1, 2 | over 61,700,000 | did not finish in 290 s | |
 | 2, 3, 2, 1, 2 | | not attempted: each fault multiplies the space by about 20 | |

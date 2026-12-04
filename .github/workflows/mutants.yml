@@ -28,6 +28,16 @@ jobs:
         # Exit 3 means timeouts only: a mutant that hangs the tests is detected, so it passes.
         run: |
           cargo mutants -p cambiumdb-core -j 2 || { rc=$?; [ "$rc" -eq 3 ] && echo "timeouts only (exit 3): treated as caught" || exit $rc; }
+      - name: List mutants that timed out
+        if: always()
+        run: |
+          if [ -s mutants.out/timeout.txt ]; then
+            echo "Mutants that timed out (treated as caught):"
+            cat mutants.out/timeout.txt
+            { echo "### Mutants that timed out (treated as caught)"; echo '```'; cat mutants.out/timeout.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No mutant timed out."
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

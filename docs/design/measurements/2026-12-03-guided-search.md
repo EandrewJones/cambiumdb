@@ -22,7 +22,7 @@ cambiumdb-sim search --secs 1800 --seed-baseline
 
 What each run draws from:
 
-- **Search.** It mutates the genomes it has kept, and draws a fresh random genome 1 time in 4. A genome covers every latency profile, both fault profiles, zombie on or off, 1-8 clients, 1-400 ops, 1-32 paths, each fault rate up to 0.1, crash rate up to 0.004 and pause rate up to 0.02.
+- **Search.** It mutates the genomes it has kept, and draws a fresh random genome 1 time in 4. A genome covers every latency profile, both fault profiles, zombie on or off, 1-8 clients, 1-400 ops, 1-32 paths, each fault rate up to 0.1, crash rate up to 0.004 and pause rate up to 0.02. That pause bound sits below the default configuration's 0.03 on purpose (ruling R12, runaway owners): a genome can pair pauses with every fault rate at 0.1 and one client, and at that corner pause 0.03 already let a run reach 47862 steps and 0.04 left runs unfinished, while 0.02 stayed under 7701 (see below).
 - **Random-genome baseline.** A fresh `Genome::random` every run, from the same RNG seed: the same space with no corpus or mutation. Its first genome is the search's first genome.
 - **Seed baseline.** Seeds 0.. of `run`'s default configuration: s3-standard latency, standard faults, no zombie, 4 clients, 200 ops, 16 paths, crash 0.002, pause 0.03. T26 cannot occur there.
 
@@ -63,7 +63,7 @@ The progress lines come every 10 s. Replaying the same sequences offline, by run
 - Raw: 31 genomes kept by the search, all within its first 1336 runs. Each one passes the invariants.
 - Committed: 15 (`crates/sim/corpus/0000-0014.genome`). These are a greedy minimal set that keeps all 81 pairs. Each step takes the genome that adds the most pairs not yet covered, and ties go to the lowest index. The 15 keep their original order and are renumbered from 0000. The trim was done with a throwaway script that is not committed.
 - Mix: 9 seaweedfs-local, 4 s3-express, 2 s3-standard; 6 checkpoint-damage; 12 with a zombie.
-- Replay (`corpus_replays_clean`): 0.06 s in release, 0.38 s in debug. CI runs it once, in release, in the `test` job.
+- Replay (`corpus_replays_clean`): 0.06 s in release, 0.38 s in debug. CI runs it in the normal debug test run (the `test` job's workspace step), so core's debug assertions are on.
 
 ## The run that did not end (first attempt)
 

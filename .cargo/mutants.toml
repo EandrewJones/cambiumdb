@@ -14,8 +14,10 @@ test_package = ["cambiumdb-core", "cambiumdb-sim"]
 # Release speed with debug assertions on: the core's `debug_assert!`s are part of its checks.
 profile = "sweep"
 
-# The leading `--` hands the rest to the test harness. `--include-ignored` runs `mutant_sweep` (500 seeds, ignored in normal runs). It would also run
-# the 30000-seed coverage test, so that one is skipped: CI's sweeps already apply its gate.
+# The leading `--` hands the rest to the test harness. `--include-ignored` runs the ignored
+# tests too: `mutant_sweep` (500 seeds) and `corner_genomes_finish` (the genome-bound corners,
+# about 3 s per mutant). It would also run the 30000-seed coverage test, so that one is
+# skipped: CI's sweeps already apply its gate.
 additional_cargo_test_args = [
   "--",
   "--include-ignored",
