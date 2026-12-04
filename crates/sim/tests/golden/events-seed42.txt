@@ -1,3 +1,3 @@
-steps 293
-events 493dd041e70b6e36
-snapshot_len 5671
+steps 319
+events 18c7af12ffb5863b
+snapshot_len 4897

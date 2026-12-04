@@ -28,6 +28,8 @@ fn cfg(seed: u64, ops: u32) -> SimConfig {
 struct Mock {
     out: VecDeque<Output>,
     tags: Vec<(ReqId, ClientTag)>,
+    /// What every ack answers.
+    outcome: Outcome,
 }
 
 impl StateMachine for Mock {
@@ -49,7 +51,7 @@ impl StateMachine for Mock {
                 let tag = self.tags.iter().find(|(r, _)| *r == req).unwrap().1;
                 self.out.push_back(Output::Ack {
                     tag,
-                    outcome: Outcome::Committed { seq: Seq(1) },
+                    outcome: self.outcome.clone(),
                 });
             }
         }
@@ -64,11 +66,16 @@ fn recording_sim() -> Sim<Mock> {
 }
 
 fn recording_sim_with(cfg: SimConfig) -> Sim<Mock> {
-    let mk = |_: Instant, _: &mut ChaCha8Rng| {
+    recording_sim_acking(cfg, Outcome::Committed { seq: Seq(1) })
+}
+
+fn recording_sim_acking(cfg: SimConfig, outcome: Outcome) -> Sim<Mock> {
+    let mk = move |_: Instant, _: &mut ChaCha8Rng| {
         (
             Mock {
                 out: VecDeque::new(),
                 tags: vec![],
+                outcome: outcome.clone(),
             },
             vec![],
         )
@@ -134,6 +141,29 @@ fn events_for_one_submission() {
     assert_eq!(reply["result"], "created");
     assert_eq!(reply["created"], true);
     let _: Value = serde_json::to_value(&events[0]).unwrap();
+}
+
+/// `expired` reaches the page as an ack outcome with no sequence number, and is not retried.
+#[test]
+fn expired_ack_is_recorded_and_not_resubmitted() {
+    let mut c = cfg(1, 1);
+    c.max_resubmits = 5;
+    let mut sim = recording_sim_acking(c, Outcome::Expired);
+    sim.run();
+    let events = sim.take_events();
+    assert_eq!(
+        kinds(&events),
+        [
+            "owner_started",
+            "submitted",
+            "request_sent",
+            "reply",
+            "acked"
+        ]
+    );
+    let acked = serde_json::to_value(&events[4]).unwrap();
+    assert_eq!(acked["outcome"], "expired");
+    assert!(acked["seq"].is_null());
 }
 
 #[test]

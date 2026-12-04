@@ -29,7 +29,7 @@ for (;;) {
   for (const event of step.events) render(event);
 }
 const snapshot = JSON.parse(session.snapshot());
-console.log(snapshot.acks); // { committed, conflict, not_committed, unknown, lost, recent }
+console.log(snapshot.acks); // { committed, conflict, not_committed, unknown, expired, lost, recent }
 ```
 
 ## Event order

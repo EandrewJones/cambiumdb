@@ -541,7 +541,7 @@ fn forced_crash_at_step() {
 fn inflight_at_serving(overrides: serde_json::Value) -> Scenario {
     let json = serde_json::json!({
         "schema": 1,
-        "run": {"seed": 91, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
+        "run": {"seed": 147, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
         "overrides": overrides,
     });
     parse(&json.to_string())

@@ -81,6 +81,9 @@ pub struct OwnerView {
     pub last_seq: u64,
     /// Its index's last segment; 0 for a crashed owner.
     pub last_segment: u64,
+    /// Its index's expiry cutoff (Unix ms): op ids older than this are acked `expired`. 0 for
+    /// a crashed owner.
+    pub expiry_cutoff_ms: u64,
     /// The owner started on the finished log for the final recovery.
     pub is_final: bool,
 }
@@ -110,6 +113,8 @@ pub struct LogSlot {
     pub bytes: u32,
     /// When the put that created it completed.
     pub landed_at_us: u64,
+    /// The expiry cutoff (Unix ms) its header records: op ids older than this are forgotten.
+    pub expiry_cutoff_ms: u64,
 }
 
 /// One checkpoint object.
@@ -327,6 +332,7 @@ impl Run {
                     fence: seg.entries.is_empty(),
                     bytes: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
                     landed_at_us: self.sim.now().0,
+                    expiry_cutoff_ms: h.expiry_cutoff_ms,
                 };
                 insert_sorted(&mut self.book.log, slot, |l| l.segment);
             }
@@ -431,6 +437,7 @@ impl Run {
                     open_submissions: u32::try_from(slot.open).unwrap_or(u32::MAX),
                     last_seq: machine.map_or(0, |m| m.index().last_seq().0),
                     last_segment: machine.map_or(0, |m| m.index().last_segment().0),
+                    expiry_cutoff_ms: machine.map_or(0, |m| m.index().expiry_cutoff_ms()),
                     is_final: self.stage != Stage::Main && owner == self.final_owner,
                 }
             })

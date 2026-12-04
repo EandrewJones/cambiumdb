@@ -115,7 +115,9 @@ pub enum Event {
     Submitted {
         owner: usize,
         tag: u64,
-        /// The 16-byte op id as 32 lowercase hex characters.
+        /// The 16-byte op id as 32 lowercase hex characters. Its first 12 hex characters are
+        /// the id's time in Unix milliseconds (big-endian, 48 bits); the sim's workload stamps
+        /// every id with time 0.
         op_id: String,
         paths: Vec<String>,
         resubmit: bool,

@@ -1,4 +1,5 @@
 //! A `Run` stepped to the end is `simulate()`: same fingerprint, stages in order.
+use cambiumdb_core::encoding::decode_segment;
 use cambiumdb_core::mutation::{self, Mutation};
 use cambiumdb_sim::real::{self, simulate, FaultProfile};
 use cambiumdb_sim::scenario::Scenario;
@@ -244,6 +245,22 @@ fn snapshot_agrees_with_storage() {
     let segments: Vec<u64> = snap.log.iter().map(|l| l.segment).collect();
     assert_eq!(segments, numbers(&done, "log"));
     assert!(!segments.is_empty());
+    // Each slot's cutoff is the one its segment's header records.
+    for l in &snap.log {
+        let (_, bytes) = done
+            .sim
+            .storage()
+            .objects()
+            .iter()
+            .find(|(k, _)| k.as_str().ends_with(&format!("/log/{:020}", l.segment)))
+            .unwrap();
+        let header = decode_segment(bytes).unwrap().header;
+        assert_eq!(
+            l.expiry_cutoff_ms, header.expiry_cutoff_ms,
+            "segment {}",
+            l.segment
+        );
+    }
     let ckpts: Vec<u64> = snap.checkpoints.iter().map(|c| c.segment).collect();
     assert_eq!(ckpts, numbers(&done, "ckpt"));
     for c in &snap.checkpoints {
@@ -258,7 +275,7 @@ fn snapshot_agrees_with_storage() {
     assert_eq!(snap.epochs, numbers(&done, "epoch"));
     let a = &snap.acks;
     assert_eq!(
-        (a.committed + a.conflict + a.not_committed + a.unknown) as usize,
+        (a.committed + a.conflict + a.not_committed + a.unknown + a.expired) as usize,
         done.report.acks.len()
     );
     assert!(a.recent.len() <= 20);
@@ -354,4 +371,13 @@ fn snapshot_json_shape() {
     assert_eq!(v["invariants"]["end"]["state"], "pending");
     assert!(v["invariants"]["per_step"].is_null());
     assert!(v["overrides"].as_array().unwrap().is_empty());
+    // The sim's workload stamps every op id with time 0 and never sends a wall clock, so
+    // nothing expires.
+    assert_eq!(v["owners"][0]["expiry_cutoff_ms"], 0);
+    assert_eq!(v["acks"]["expired"], 0);
+    assert!(v["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["expiry_cutoff_ms"] == 0));
 }

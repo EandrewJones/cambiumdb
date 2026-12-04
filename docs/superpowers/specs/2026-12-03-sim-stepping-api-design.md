@@ -169,7 +169,8 @@ pub enum Event {
 // ReplyResult (tag "result"): created | already_exists | found { bytes } | not_found | listed { keys }
 //   | ambiguous { landed: bool } | transient.  A corrupted checkpoint replies `created`, with planned_fault telling why.
 //   Flattened into reply: {"kind": "reply", …, "result": "ambiguous", "landed": true}.
-// AckOutcome: committed | conflict | not_committed | unknown.
+// AckOutcome: committed | conflict | not_committed | unknown | expired.  `expired` (issue #9): the op id's
+//   time is below the owner's expiry cutoff, so its outcome was forgotten; seq is null and it is not retried.
 // phase_changed has from == to when only the epoch moved. It is computed at the end of the scheduler
 //   step, after that step's random crash and pause draws, so it may follow a crashed, paused or
 //   owner_started of the same step; an owner crashed in the same step reports no phase change.
@@ -183,7 +184,7 @@ pub enum Event {
 //   at the finish, because the end check sees it too.
 ```
 
-`op_id` is the 16-byte id as 32 lowercase hex characters. No payload bytes cross: puts report their size.
+`op_id` is the 16-byte id as 32 lowercase hex characters. Since issue #9 (format v3) its first 12 hex characters are the id's time in Unix milliseconds, big-endian; the sim's workload stamps every id with time 0. No payload bytes cross: puts report their size.
 
 ```rust
 pub struct Snapshot {
@@ -201,20 +202,24 @@ pub struct Snapshot {
 }
 pub struct OwnerView { pub owner: usize, pub instance: String, pub epoch: u64, pub phase: String,
     pub status: OwnerStatus /* live | paused { until_us } | crashed | closed { reason } */,
-    pub inflight: u32, pub open_submissions: u32, pub last_seq: u64, pub last_segment: u64, pub is_final: bool }
+    pub inflight: u32, pub open_submissions: u32, pub last_seq: u64, pub last_segment: u64,
+    pub expiry_cutoff_ms: u64, pub is_final: bool }
 pub struct LogSlot { pub segment: u64, pub epoch: u64, pub writer_owner: Option<usize>,
-    pub first_seq: u64, pub last_seq: u64, pub entries: u32, pub fence: bool, pub bytes: u32, pub landed_at_us: u64 }
+    pub first_seq: u64, pub last_seq: u64, pub entries: u32, pub fence: bool, pub bytes: u32, pub landed_at_us: u64,
+    pub expiry_cutoff_ms: u64 }
 pub struct InflightView { pub owner: usize, pub req: u64, pub op: ReqOp, pub class: KeyClass, pub key: String,
     pub issued_us: u64, pub due_us: u64, pub stale: bool, pub planned_fault: FaultName, pub forced: bool }
 pub struct AckSummary { pub committed: u32, pub conflict: u32, pub not_committed: u32, pub unknown: u32,
-    pub lost: u32, pub recent: Vec<Event> /* last 20 Acked events */ }
+    pub expired: u32, pub lost: u32, pub recent: Vec<Event> /* last 20 Acked events */ }
 pub struct InvariantStatus { pub per_step: Option<Violation>, pub end: EndCheck /* pending | ok | violated { id, detail } */ }
 pub struct OverrideStatus { pub index: usize, pub state: OverrideState /* pending | applied { sim_step } | inapplicable { sim_step, why } */ }
 ```
 
+Issue #9 (retention) added, without a schema bump since each is additive: the `expired` ack outcome and `AckSummary::expired`; `expiry_cutoff_ms` (Unix ms; op ids older than it are forgotten) on `OwnerView`, read from the owner's index, and on `LogSlot`, read from the segment header. Later #9 work (deletes, summaries, compactors) extends this list.
+
 Enums that carry data in a snapshot (`OwnerStatus`, `EndCheck`, `OverrideState`) are tagged with `"state"`; the unit-only `Stage` is a lowercase string. `OverrideStatus` flattens its state, so it reads `{"index":0,"state":"pending"}`, `{"index":1,"state":"applied","sim_step":7}` or `{"index":2,"state":"inapplicable","sim_step":9,"why":"…"}`. `EndCheck` is `pending` (not finished, or events off), `ok` or `violated { id, detail }`.
 
-A crashed owner's `phase` is the last phase it was seen in, and its `last_seq` and `last_segment` are 0 (the crash discards the machine they are read from). Every other owner reports them. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
+A crashed owner's `phase` is the last phase it was seen in, and its `last_seq`, `last_segment` and `expiry_cutoff_ms` are 0 (the crash discards the machine they are read from). Every other owner reports them. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
 
 ## Constraints
 
