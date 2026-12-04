@@ -150,7 +150,7 @@ pub struct ValueInfo { pub version: Seq, pub metadata: Metadata, pub size: u64, 
   - `--repeats <n>`: seed once, then open the namespace n times with a fresh engine (cold content cache), reporting each and the median.
   - The report splits open time by owner phase: epoch claim, checkpoint load, tail probe/replay, fence. The driver records when `Owner::phase_name()` changes, so core gains no timing code. Within checkpoint load, the driver also separates time waiting on the checkpoint Get from time inside `Owner::handle` (decode and index build), which gives the spike's Get-vs-decode split.
 
-**Measurement run.** Reproduce the spike's setup (spike report `docs/design/measurements/2026-11-29-aws-us-west-2.md`, on the local `spike/storage-measurements` branch):
+**Measurement run.** Reproduce the spike's setup (spike report `docs/design/measurements/2026-11-29-aws-us-west-2.md`, on the `spike/storage-measurements` branch):
 - a `c7i.large` in us-west-2, AZ `usw2-az1`, Amazon Linux 2023; an S3 Standard bucket in us-west-2 and an Express directory bucket in `usw2-az1`; an instance role scoped to the two buckets; the project's dedicated experiment AWS account and profile only.
 - Build `cambiumdb-demo` for AL2023 and run, per bucket:
   - `walkthrough` and the opt-in test (correctness);
