@@ -115,6 +115,8 @@ jobs:
         run: cargo build -p cambiumdb-core --target wasm32-unknown-unknown
       - name: Build cambiumdb-sim library for wasm32
         run: cargo build -p cambiumdb-sim --lib --target wasm32-unknown-unknown
+      - name: Build cambiumdb-wasm for wasm32
+        run: cargo build -p cambiumdb-wasm --target wasm32-unknown-unknown --release
 
   docker:
     runs-on: ubuntu-latest

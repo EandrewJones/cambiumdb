@@ -6,3 +6,4 @@
 .protoc
 bench/aws/*.rendered.sh
 /mutants.out*/
+/crates/wasm/pkg/
