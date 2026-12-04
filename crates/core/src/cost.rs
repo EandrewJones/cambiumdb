@@ -10,6 +10,7 @@
 //! `EngineConfig::preset` and the simulator's request budget use.
 
 use crate::checkpoint_policy::CheckpointPolicy;
+use crate::compactor::CompactorConfig;
 use crate::types::OwnerConfig;
 
 /// Seconds in a billing month (730 h, as AWS bills).
@@ -147,6 +148,16 @@ impl Preset {
             Preset::LatencyFirst => 60_000_000,
             Preset::Balanced => 300_000_000,
             Preset::CostFirst => 3_600_000_000,
+        }
+    }
+
+    /// The compactor's configuration for this preset: its checkpoint policy and fallback poll,
+    /// with the defaults for the rest.
+    pub fn compactor_config(self) -> CompactorConfig {
+        CompactorConfig {
+            checkpoint: self.checkpoint_policy(),
+            fallback_poll_us: self.fallback_poll_us(),
+            ..CompactorConfig::default()
         }
     }
 

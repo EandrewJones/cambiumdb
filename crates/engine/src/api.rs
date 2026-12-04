@@ -2,9 +2,11 @@
 //! build read-tracking transactions, look up outcomes and load past snapshots.
 //!
 //! Each open namespace runs one `Owner` in its own driver task, shared by every handle the
-//! engine gives out for it. Reads take the entry from the owner's index and fetch its bytes from
+//! engine gives out for it, and one compactor on the engine's compaction pool (`compaction`),
+//! which the owner's driver feeds every committed segment. Reads take the entry from the owner's index and fetch its bytes from
 //! storage through the engine's shared content cache. Every object the cache holds is written
 //! once (put-if-absent), so cached bytes never go stale.
+use crate::compaction::CompactionPool;
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
@@ -19,6 +21,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use crate::compaction::CompactionStats;
+pub use cambiumdb_core::compactor::CompactorConfig;
 pub use cambiumdb_core::cost::{BucketKind, Preset};
 
 pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
@@ -464,10 +468,11 @@ type Slot = Arc<tokio::sync::Mutex<Weak<Inner>>>;
 /// Within one engine a namespace has at most one live owner: `open` shares it. A new owner (an
 /// open from another engine or process, or after this one's handles are dropped or closed)
 /// fences the previous one.
+///
+/// Each open namespace also runs a compactor (unless `EngineConfig::compactor` is `None`),
+/// which writes its checkpoints on the engine's compaction workers, off the owner's runtime.
 pub struct Engine {
-    storage: Arc<dyn Storage>,
-    config: OwnerConfig,
-    cache: Arc<Mutex<ContentCache>>,
+    opener: Arc<Opener>,
     registry: Mutex<HashMap<Namespace, Slot>>,
 }
 
@@ -481,6 +486,38 @@ pub struct EngineConfig {
     /// The per-namespace owner knobs: batching, outcomes, probing. Documented on
     /// [`OwnerConfig`].
     pub owner: OwnerConfig,
+    /// The per-namespace compactor knobs: the checkpoint trigger and thinning, the fallback
+    /// poll. Documented on [`CompactorConfig`]. `None` runs no compactor, so nothing writes
+    /// checkpoints and every open replays the whole log.
+    ///
+    /// Default: `Some(CompactorConfig::default())`.
+    pub compactor: Option<CompactorConfig>,
+    /// Compaction worker threads, each running a current-thread tokio runtime; at most this
+    /// many checkpoint builds run at once. 0 runs the compactors as tasks on the runtime that
+    /// opens the namespace, one build at a time (for tests with a paused clock, or an
+    /// application that wants no extra threads).
+    ///
+    /// Unit: threads. Default: 1. Safe range: 1 to cores/2.
+    ///
+    /// Trades: checkpoint lag against CPU and peak memory (each build holds up to twice its
+    /// index plus the checkpoint).
+    pub compactor_workers: usize,
+    /// The budget for compactors' resident indexes, kept between builds (least recently built
+    /// evicted first). 0 makes every build transient: it reads the newest checkpoint and the
+    /// tail again.
+    ///
+    /// Unit: bytes. Default: 0. Safe range: 0 to RAM/4.
+    ///
+    /// Trades: memory against checkpoint CPU and build reads.
+    pub compactor_memory_bytes: u64,
+    /// Closes a namespace's owner and compactor after no calls on it for this long; the next
+    /// call (or `Engine::open`) reopens it, which costs one open (an epoch claim, a fence
+    /// segment and the recovery reads). `None` keeps namespaces open until their handles drop.
+    ///
+    /// Unit: duration. Default: none. Safe range: at least 10 times the open time.
+    ///
+    /// Trades: the memory of idle namespaces against open cost.
+    pub idle_close_after: Option<Duration>,
     /// The shared content cache's bound.
     ///
     /// Unit: bytes. Default: 256 MiB. Safe range: workload-dependent.
@@ -494,19 +531,99 @@ impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
             owner: OwnerConfig::default(),
+            compactor: Some(CompactorConfig::default()),
+            compactor_workers: 1,
+            compactor_memory_bytes: 0,
+            idle_close_after: None,
             cache_bytes: DEFAULT_CACHE_BYTES,
         }
     }
 }
 
+/// Assumed host memory when it cannot be read (`/proc/meminfo` is Linux-only).
+const FALLBACK_HOST_MEMORY_BYTES: u64 = 8 << 30;
+
+/// The host's total memory from `/proc/meminfo`; [`FALLBACK_HOST_MEMORY_BYTES`] elsewhere.
+fn host_memory_bytes() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            let line = s.lines().find(|l| l.starts_with("MemTotal:"))?;
+            let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+            Some(kib * 1024)
+        })
+        .unwrap_or(FALLBACK_HOST_MEMORY_BYTES)
+}
+
 impl EngineConfig {
     /// The configuration of `preset` on `bucket` (cost model section 10). The values come from
-    /// [`Preset::owner_config`]; this wraps them.
+    /// [`Preset`]: `owner_config`, `compactor_config` and `compactor_memory_bytes` (of this
+    /// host's memory, read from `/proc/meminfo`, else taken as 8 GiB); this wraps them.
     pub fn preset(preset: Preset, bucket: BucketKind) -> EngineConfig {
         EngineConfig {
             owner: preset.owner_config(bucket),
+            compactor: Some(preset.compactor_config()),
+            compactor_memory_bytes: preset.compactor_memory_bytes(host_memory_bytes()),
             ..EngineConfig::default()
         }
+    }
+}
+
+/// What starting an owner needs; shared by the engine and its handles (which reopen after an
+/// idle close).
+#[derive(Clone)]
+struct Opener {
+    storage: Arc<dyn Storage>,
+    owner: OwnerConfig,
+    compactor: Option<CompactorConfig>,
+    /// `Some` exactly when `compactor` is.
+    pool: Option<CompactionPool>,
+    idle_close_after: Option<Duration>,
+    cache: Arc<Mutex<ContentCache>>,
+}
+
+impl Opener {
+    fn fetcher(&self, ns: Namespace) -> Fetcher {
+        Fetcher {
+            ns,
+            storage: self.storage.clone(),
+            cache: self.cache.clone(),
+            backoff_initial_us: self.owner.backoff_initial_us,
+            backoff_max_us: self.owner.backoff_max_us,
+        }
+    }
+
+    /// Starts an owner, and its compactor, and waits for recovery to finish.
+    async fn start(&self, ns: &Namespace) -> Result<Live, OpenError> {
+        let clock = Arc::new(SystemClock::new());
+        let instance = InstanceId(rand::random());
+        let (owner, initial) = Owner::new(self.owner.clone(), ns.clone(), instance, clock.now());
+        let storage = self.storage.clone();
+        // The driver owns the compactor's handle: when the owner stops, so does its compactor.
+        let driver = match (&self.pool, self.compactor) {
+            (Some(pool), Some(config)) => Driver::spawn_with_sink(
+                owner,
+                initial,
+                storage,
+                clock,
+                Owner::phase_name,
+                Box::new(pool.start(ns.clone(), config)),
+            ),
+            _ => Driver::spawn_with_phases(owner, initial, storage, clock, Owner::phase_name),
+        };
+        let mut delay = OPEN_POLL_START;
+        loop {
+            match driver.query(|o| o.phase_name()).await {
+                Ok("serving") => break,
+                // Recovering, or closed with the driver not yet stopped: look again.
+                Ok(_) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(OPEN_POLL_MAX);
+                }
+                Err(e) => return Err(open_error(query_closed(e).reason)),
+            }
+        }
+        Ok(Live { driver })
     }
 }
 
@@ -516,25 +633,45 @@ impl Engine {
         Engine::with_config(storage, EngineConfig::default())
     }
 
-    /// An engine with `config`.
+    /// An engine with `config`. Starts the compaction worker threads, if any.
     pub fn with_config(storage: Arc<dyn Storage>, config: EngineConfig) -> Engine {
+        let pool = config.compactor.map(|_| {
+            CompactionPool::new(
+                config.compactor_workers,
+                config.compactor_memory_bytes,
+                storage.clone(),
+            )
+        });
         Engine {
-            storage,
-            config: config.owner,
-            cache: Arc::new(Mutex::new(ContentCache::new(config.cache_bytes))),
+            opener: Arc::new(Opener {
+                storage,
+                owner: config.owner,
+                compactor: config.compactor,
+                pool,
+                idle_close_after: config.idle_close_after,
+                cache: Arc::new(Mutex::new(ContentCache::new(config.cache_bytes))),
+            }),
             registry: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Replaces the content cache with an empty one bounded to `bytes`.
+    /// Replaces the content cache with an empty one bounded to `bytes`. Namespaces opened
+    /// before keep the old cache.
     pub fn with_cache_bytes(mut self, bytes: u64) -> Engine {
-        self.cache = Arc::new(Mutex::new(ContentCache::new(bytes)));
+        let mut opener = (*self.opener).clone();
+        opener.cache = Arc::new(Mutex::new(ContentCache::new(bytes)));
+        self.opener = Arc::new(opener);
         self
     }
 
+    /// The compaction pool's counters; `None` when the engine runs no compactors.
+    pub fn compaction_stats(&self) -> Option<CompactionStats> {
+        self.opener.pool.as_ref().map(CompactionPool::stats)
+    }
+
     /// A handle to `name`. Returns a clone of this engine's live handle if it has one that is
-    /// not closed; otherwise starts an owner (with a fresh random `InstanceId`) and waits for
-    /// its recovery to finish.
+    /// not closed (reopening it first if it was closed for being idle); otherwise starts an
+    /// owner (with a fresh random `InstanceId`) and waits for its recovery to finish.
     ///
     /// Recovery retries transient storage errors indefinitely, so this can wait as long as
     /// storage stays unavailable. Callers that need a bound should wrap it in
@@ -550,49 +687,23 @@ impl Engine {
             .clone();
         let mut live = slot.lock().await;
         if let Some(inner) = live.upgrade() {
-            if inner.driver.closed().is_none() {
+            if inner.closed().is_none() {
+                inner.live().await.map_err(|c| open_error(c.reason))?;
                 return Ok(NamespaceHandle { inner });
             }
         }
-        let inner = Arc::new(self.start(ns).await?);
+        let started = self.opener.start(&ns).await?;
+        let inner = Arc::new(Inner {
+            fetch: self.opener.fetcher(ns),
+            max_future_ms: self.opener.owner.max_future_ms,
+            opener: self.opener.clone(),
+            state: Mutex::new(LiveState::Idle),
+            last_call: Mutex::new(tokio::time::Instant::now()),
+            reopen: tokio::sync::Mutex::new(()),
+        });
+        inner.install(Arc::new(started));
         *live = Arc::downgrade(&inner);
         Ok(NamespaceHandle { inner })
-    }
-
-    async fn start(&self, ns: Namespace) -> Result<Inner, OpenError> {
-        let clock = Arc::new(SystemClock::new());
-        let instance = InstanceId(rand::random());
-        let (owner, initial) = Owner::new(self.config.clone(), ns.clone(), instance, clock.now());
-        let driver = Driver::spawn_with_phases(
-            owner,
-            initial,
-            self.storage.clone(),
-            clock,
-            Owner::phase_name,
-        );
-        let mut delay = OPEN_POLL_START;
-        loop {
-            match driver.query(|o| o.phase_name()).await {
-                Ok("serving") => break,
-                // Recovering, or closed with the driver not yet stopped: look again.
-                Ok(_) => {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(OPEN_POLL_MAX);
-                }
-                Err(e) => return Err(open_error(query_closed(e).reason)),
-            }
-        }
-        Ok(Inner {
-            driver,
-            fetch: Fetcher {
-                ns,
-                storage: self.storage.clone(),
-                cache: self.cache.clone(),
-                backoff_initial_us: self.config.backoff_initial_us,
-                backoff_max_us: self.config.backoff_max_us,
-            },
-            max_future_ms: self.config.max_future_ms,
-        })
     }
 }
 
@@ -720,10 +831,29 @@ impl OpBuilder {
 
 // ---- namespace handle ----------------------------------------------------------------------
 
-struct Inner {
+/// A running owner (and, through its driver, its compactor). Calls hold an `Arc` of it while
+/// they run, so an idle close never stops an owner with a call in flight.
+struct Live {
     driver: DriverHandle<Owner>,
+}
+
+enum LiveState {
+    Live(Arc<Live>),
+    /// Closed for being idle (`idle_close_after`); the next call reopens.
+    Idle,
+    /// A reopen failed; like any other close, this stays closed.
+    Failed(Closed),
+}
+
+struct Inner {
     fetch: Fetcher,
     max_future_ms: u64,
+    opener: Arc<Opener>,
+    state: Mutex<LiveState>,
+    /// When the latest call started, for `idle_close_after`.
+    last_call: Mutex<tokio::time::Instant>,
+    /// Serializes reopens.
+    reopen: tokio::sync::Mutex<()>,
 }
 
 impl Inner {
@@ -738,11 +868,116 @@ impl Inner {
         }
         Ok(())
     }
+
+    fn closed(&self) -> Option<ClosedBy> {
+        match &*self.state.lock().unwrap() {
+            LiveState::Live(l) => l.driver.closed(),
+            LiveState::Idle => None,
+            LiveState::Failed(c) => Some(c.reason.clone()),
+        }
+    }
+
+    /// The running owner, if there is one; counts as a call.
+    fn current(&self) -> Option<Result<Arc<Live>, Closed>> {
+        let got = match &*self.state.lock().unwrap() {
+            LiveState::Live(l) => Ok(l.clone()),
+            LiveState::Idle => return None,
+            LiveState::Failed(c) => Err(c.clone()),
+        };
+        *self.last_call.lock().unwrap() = tokio::time::Instant::now();
+        Some(got)
+    }
+
+    /// The running owner, reopening one if the namespace was closed for being idle. Every
+    /// call goes through here.
+    async fn live(self: &Arc<Self>) -> Result<Arc<Live>, Closed> {
+        if let Some(r) = self.current() {
+            return r;
+        }
+        let _reopening = self.reopen.lock().await;
+        if let Some(r) = self.current() {
+            return r;
+        }
+        match self.opener.start(&self.fetch.ns).await {
+            Ok(live) => {
+                let live = Arc::new(live);
+                self.install(live.clone());
+                Ok(live)
+            }
+            Err(e) => {
+                let closed = Closed {
+                    reason: closed_by(e),
+                };
+                *self.state.lock().unwrap() = LiveState::Failed(closed.clone());
+                Err(closed)
+            }
+        }
+    }
+
+    /// Makes `live` the running owner and, with `idle_close_after`, watches it for idleness.
+    fn install(self: &Arc<Self>, live: Arc<Live>) {
+        *self.last_call.lock().unwrap() = tokio::time::Instant::now();
+        if let Some(idle) = self.opener.idle_close_after {
+            tokio::spawn(close_when_idle(
+                Arc::downgrade(self),
+                Arc::downgrade(&live),
+                idle,
+            ));
+        }
+        *self.state.lock().unwrap() = LiveState::Live(live);
+    }
+}
+
+/// The reason a failed reopen leaves the handle closed with.
+fn closed_by(e: OpenError) -> ClosedBy {
+    match e {
+        OpenError::Fenced => ClosedBy::Owner(CloseReason::Fenced),
+        OpenError::Corrupt(m) => ClosedBy::Owner(CloseReason::Corrupt(m)),
+        OpenError::Storage(m) => ClosedBy::Owner(CloseReason::StoragePermanent(m)),
+        OpenError::Driver(m) => ClosedBy::Driver(m),
+        OpenError::InvalidName(e) => ClosedBy::Driver(e.to_string()),
+    }
+}
+
+/// Closes `live` once no call has started for `idle` and none is running. An owner that closed
+/// on its own (fenced, corrupt, storage failure) stays closed instead of becoming reopenable.
+async fn close_when_idle(inner: Weak<Inner>, live: Weak<Live>, idle: Duration) {
+    loop {
+        let Some(due) = inner.upgrade().map(|i| *i.last_call.lock().unwrap() + idle) else {
+            return;
+        };
+        tokio::time::sleep_until(due).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let mut state = inner.state.lock().unwrap();
+        let LiveState::Live(current) = &*state else {
+            return;
+        };
+        if !std::ptr::eq(Arc::as_ptr(current), live.as_ptr()) {
+            return;
+        }
+        if tokio::time::Instant::now() < *inner.last_call.lock().unwrap() + idle {
+            continue;
+        }
+        // A call holds the owner (state and this watcher's clone aside): wait another period.
+        if Arc::strong_count(current) > 1 {
+            *inner.last_call.lock().unwrap() = tokio::time::Instant::now();
+            continue;
+        }
+        *state = match current.driver.closed() {
+            Some(reason) => LiveState::Failed(Closed { reason }),
+            // Dropping the last `Live` shuts the driver down, and the compactor with it.
+            None => LiveState::Idle,
+        };
+        return;
+    }
 }
 
 /// An open namespace. Clones (and repeated `Engine::open`s) share one owner; dropping the last
 /// handle shuts it down. Once closed (fenced, corrupt, storage failure) it stays closed:
-/// `Engine::open` then starts a new owner.
+/// `Engine::open` then starts a new owner. Closing for being idle (`idle_close_after`) is not a
+/// close: the next call reopens the namespace.
 #[derive(Clone)]
 pub struct NamespaceHandle {
     inner: Arc<Inner>,
@@ -755,12 +990,16 @@ impl NamespaceHandle {
 
     /// Why the handle closed, once it has.
     pub fn closed(&self) -> Option<ClosedBy> {
-        self.inner.driver.closed()
+        self.inner.closed()
     }
 
-    /// Per-phase timings of this handle's recovery; `Some` once `Engine::open` has returned.
+    /// Per-phase timings of the running owner's recovery; `Some` once `Engine::open` has
+    /// returned, `None` while the namespace is closed for being idle.
     pub fn recovery_timings(&self) -> Option<RecoveryTimings> {
-        self.inner.driver.recovery_timings()
+        match &*self.inner.state.lock().unwrap() {
+            LiveState::Live(l) => l.driver.recovery_timings(),
+            LiveState::Idle | LiveState::Failed(_) => None,
+        }
     }
 
     /// Validates and submits `op` under its op id (`OpBuilder::id`).
@@ -769,11 +1008,21 @@ impl NamespaceHandle {
         self.inner
             .check_id_time(&op.op_id)
             .map_err(SubmitError::Invalid)?;
-        self.inner
-            .driver
-            .submit(op)
-            .await
-            .map_err(SubmitError::Closed)
+        self.submit_op(op).await
+    }
+
+    async fn submit_op(&self, op: Op) -> Result<Outcome, SubmitError> {
+        let live = self.inner.live().await.map_err(SubmitError::Closed)?;
+        live.driver.submit(op).await.map_err(SubmitError::Closed)
+    }
+
+    /// Runs `f` against the owner.
+    async fn query<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Owner) -> R + Send + 'static,
+    ) -> Result<R, Closed> {
+        let live = self.inner.live().await?;
+        live.driver.query(f).await.map_err(query_closed)
     }
 
     /// The durable outcome of `op_id`, if this owner still remembers it. `None` means the op is
@@ -782,11 +1031,7 @@ impl NamespaceHandle {
     /// may have landed is resolved by resubmitting it to a new owner: it gets its stored
     /// outcome, or `Outcome::Expired` if the new owner has pruned it.
     pub async fn outcome(&self, op_id: OpId) -> Result<Option<Outcome>, Closed> {
-        self.inner
-            .driver
-            .query(move |o| o.outcome(&op_id))
-            .await
-            .map_err(query_closed)
+        self.query(move |o| o.outcome(&op_id)).await
     }
 
     /// The live value at `path`; `None` if never written or deleted.
@@ -798,11 +1043,9 @@ impl NamespaceHandle {
 
     /// The index entry at `path`, tombstones included.
     async fn entry(&self, path: Path) -> Result<Option<Entry>, ReadError> {
-        self.inner
-            .driver
-            .query(move |o| o.index().get(&path).cloned())
+        self.query(move |o| o.index().get(&path).cloned())
             .await
-            .map_err(|e| ReadError::Closed(query_closed(e)))
+            .map_err(ReadError::Closed)
     }
 
     /// A transaction that records what it reads into the op's `reads`.
@@ -823,11 +1066,9 @@ impl NamespaceHandle {
     /// owner's last committed seq.
     pub async fn state_at(&self, seq: Seq) -> Result<Snapshot, ReadError> {
         let last = self
-            .inner
-            .driver
             .query(|o| o.index().last_seq())
             .await
-            .map_err(|e| ReadError::Closed(query_closed(e)))?;
+            .map_err(ReadError::Closed)?;
         if seq > last {
             return Err(ReadError::BeyondLastSeq {
                 requested: seq,
@@ -917,12 +1158,7 @@ impl Txn<'_> {
     /// `SubmitError::Invalid` and nothing is sent.
     pub async fn commit(self) -> Result<Outcome, SubmitError> {
         self.op.validate().map_err(SubmitError::Invalid)?;
-        self.ns
-            .inner
-            .driver
-            .submit(self.op)
-            .await
-            .map_err(SubmitError::Closed)
+        self.ns.submit_op(self.op).await
     }
 }
 

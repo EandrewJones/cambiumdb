@@ -189,6 +189,10 @@ async fn demo_bench_runs_on_memory() {
             "1",
             "--window-ms",
             "5",
+            "--checkpoint-ratio",
+            "0.5",
+            "--checkpoint-max-segments",
+            "50",
         ],
         &mut out,
     )

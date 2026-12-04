@@ -6,8 +6,8 @@ use cambiumdb_core::owner::CloseReason;
 use cambiumdb_core::storage::{StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use cambiumdb_engine::api::{
-    BucketKind, Engine, EngineConfig, NamespaceHandle, OpBuilder, OpenError, Preset, ReadError,
-    SubmitError, Value, ValueInfo,
+    BucketKind, CompactorConfig, Engine, EngineConfig, NamespaceHandle, OpBuilder, OpenError,
+    Preset, ReadError, SubmitError, Value, ValueInfo,
 };
 use cambiumdb_engine::driver::ClosedBy;
 use cambiumdb_storage::{MemoryStorage, Storage};
@@ -106,6 +106,25 @@ fn engine_with(config: OwnerConfig) -> (Engine, Arc<TestStorage>) {
         ),
         storage,
     )
+}
+
+/// An engine whose compactors checkpoint by `checkpoint`.
+fn engine_checkpointing(checkpoint: CheckpointPolicy) -> (Engine, Arc<TestStorage>) {
+    let storage = Arc::new(TestStorage::default());
+    (
+        Engine::with_config(storage.clone(), config_checkpointing(checkpoint)),
+        storage,
+    )
+}
+
+fn config_checkpointing(checkpoint: CheckpointPolicy) -> EngineConfig {
+    EngineConfig {
+        compactor: Some(CompactorConfig {
+            checkpoint,
+            ..CompactorConfig::default()
+        }),
+        ..EngineConfig::default()
+    }
 }
 
 fn engine() -> (Engine, Arc<TestStorage>) {
@@ -303,15 +322,11 @@ async fn retry_after_conflict_needs_a_fresh_op_id() {
 
 #[tokio::test]
 async fn state_at_returns_past_value_after_overwrite() {
-    // The checkpoint policy the test needs, kept for the engine's compaction pool (Task 20 of
-    // issue #9); the engine attaches no compactor to apply it yet.
-    let _checkpoint = CheckpointPolicy {
+    let (engine, storage) = engine_checkpointing(CheckpointPolicy {
         min_segments: 2,
         max_segments: 2,
         ..CheckpointPolicy::default()
-    };
-    let config = OwnerConfig::default();
-    let (engine, storage) = engine_with(config);
+    });
     let ns = engine.open("history").await.unwrap();
     let values: [&'static [u8]; 5] = [b"v1", b"v2", b"v3", b"v4", b"v5"];
     let mut seqs = vec![];
@@ -584,16 +599,12 @@ async fn ckpt_fixture_keeping(
     Vec<Seq>,
     Vec<(u64, Seq)>,
 ) {
-    // The checkpoint policy the test needs, kept for the engine's compaction pool (Task 20 of
-    // issue #9); the engine attaches no compactor to apply it yet.
-    let _checkpoint = CheckpointPolicy {
+    let (engine, storage) = engine_checkpointing(CheckpointPolicy {
         min_segments: 1,
         max_segments: 1,
         keep_checkpoints,
         ..CheckpointPolicy::default()
-    };
-    let config = OwnerConfig::default();
-    let (engine, storage) = engine_with(config);
+    });
     let ns = engine.open("ckpts").await.unwrap();
     let mut seqs = vec![];
     for i in 0..8u8 {
@@ -830,15 +841,12 @@ async fn recovery_timings_cover_each_recovery_phase() {
 
 #[tokio::test]
 async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
-    // The checkpoint policy the test needs, kept for the engine's compaction pool (Task 20 of
-    // issue #9); the engine attaches no compactor to apply it yet.
-    let _checkpoint = CheckpointPolicy {
+    let checkpoint = CheckpointPolicy {
         min_segments: 1,
         max_segments: 1,
         ..CheckpointPolicy::default()
     };
-    let config = OwnerConfig::default();
-    let (engine, storage) = engine_with(config.clone());
+    let (engine, storage) = engine_checkpointing(checkpoint);
     let ns = engine.open("cold").await.unwrap();
     for v in [&b"v1"[..], b"v2", b"v3"] {
         ns.submit(put("a", v)).await.unwrap();
@@ -854,13 +862,7 @@ async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
     drop(ns);
     drop(engine);
 
-    let engine = Engine::with_config(
-        storage.clone(),
-        EngineConfig {
-            owner: config,
-            ..EngineConfig::default()
-        },
-    );
+    let engine = Engine::with_config(storage.clone(), config_checkpointing(checkpoint));
     let ns = engine.open("cold").await.unwrap();
     let timings = ns.recovery_timings().unwrap();
     let names: Vec<&str> = timings.phases.iter().map(|p| p.phase).collect();
@@ -969,4 +971,31 @@ fn cost_first_values() {
     assert_eq!(p.ratio_permille, 1_000);
     assert_eq!(p.max_segments, 50_000);
     assert_eq!(p.keep_checkpoints, 1);
+}
+
+#[test]
+fn presets_configure_the_compaction_pool() {
+    let d = EngineConfig::default();
+    assert_eq!(d.compactor, Some(CompactorConfig::default()));
+    assert_eq!(
+        (
+            d.compactor_workers,
+            d.compactor_memory_bytes,
+            d.idle_close_after
+        ),
+        (1, 0, None)
+    );
+    for b in [BucketKind::Standard, BucketKind::Express] {
+        let lf = EngineConfig::preset(Preset::LatencyFirst, b);
+        assert_eq!(lf.compactor, Some(Preset::LatencyFirst.compactor_config()));
+        assert_eq!(lf.compactor.unwrap().fallback_poll_us, 60_000_000);
+        assert!(
+            lf.compactor_memory_bytes > 0,
+            "latency-first keeps indexes resident"
+        );
+        assert_eq!(lf.compactor_workers, 1);
+        let cf = EngineConfig::preset(Preset::CostFirst, b);
+        assert_eq!(cf.compactor, Some(Preset::CostFirst.compactor_config()));
+        assert_eq!(cf.compactor_memory_bytes, 0);
+    }
 }

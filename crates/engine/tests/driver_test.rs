@@ -3,7 +3,9 @@ use bytes::Bytes;
 use cambiumdb_core::owner::{CloseReason, Input, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use cambiumdb_engine::driver::{Clock, ClosedBy, Driver, DriverHandle, QueryError, SystemClock};
+use cambiumdb_engine::driver::{
+    Clock, ClosedBy, CommittedSink, Driver, DriverHandle, QueryError, SystemClock,
+};
 use cambiumdb_storage::Storage;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -476,4 +478,66 @@ async fn buffered_commands_fail_promptly_during_drain() {
         st.completed.load(Ordering::SeqCst) == 1
     })
     .await;
+}
+
+/// Records what the driver hands it, and when it is dropped.
+struct RecordingSink {
+    got: Arc<std::sync::Mutex<Vec<(SegNo, Bytes)>>>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CommittedSink for RecordingSink {
+    fn committed(&mut self, segment: SegNo, bytes: Bytes) {
+        self.got.lock().unwrap().push((segment, bytes));
+    }
+}
+
+impl Drop for RecordingSink {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn committed_goes_to_the_sink_which_drops_with_the_driver() {
+    let got = Arc::new(std::sync::Mutex::new(vec![]));
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let initial = vec![
+        Output::Committed {
+            segment: SegNo(1),
+            bytes: Bytes::from_static(b"one"),
+        },
+        Output::Committed {
+            segment: SegNo(2),
+            bytes: Bytes::from_static(b"two"),
+        },
+    ];
+    let h = Driver::spawn_with_sink(
+        MockMachine::new(Box::new(|_, _| {})),
+        initial,
+        storage(),
+        clock(),
+        |_: &MockMachine| "serving",
+        Box::new(RecordingSink {
+            got: got.clone(),
+            dropped: dropped.clone(),
+        }),
+    );
+    h.query(|_: &MockMachine| ()).await.unwrap();
+    assert_eq!(
+        *got.lock().unwrap(),
+        vec![
+            (SegNo(1), Bytes::from_static(b"one")),
+            (SegNo(2), Bytes::from_static(b"two"))
+        ]
+    );
+    assert!(!dropped.load(Ordering::SeqCst));
+    drop(h);
+    for _ in 0..100 {
+        if dropped.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the sink outlived the driver");
 }

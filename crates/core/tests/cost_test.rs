@@ -1,6 +1,7 @@
 //! `cost_estimate` against the cost model (`docs/design/2026-12-03-cost-model.md`).
 
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
+use cambiumdb_core::compactor::CompactorConfig;
 use cambiumdb_core::cost::{cost_estimate, BucketKind, CostBreakdown, CostInputs, Preset, Prices};
 use cambiumdb_core::types::OwnerConfig;
 
@@ -250,6 +251,34 @@ fn presets_match_the_spec() {
     );
     assert_eq!(Preset::Balanced.compactor_memory_bytes(8 << 30), 0);
     assert_eq!(Preset::CostFirst.compactor_memory_bytes(8 << 30), 0);
+}
+
+#[test]
+fn compactor_config_carries_the_preset_policy_and_poll() {
+    for p in [Preset::LatencyFirst, Preset::Balanced, Preset::CostFirst] {
+        let c = p.compactor_config();
+        assert_eq!(c.checkpoint, p.checkpoint_policy());
+        assert_eq!(c.fallback_poll_us, p.fallback_poll_us());
+        let d = CompactorConfig::default();
+        assert_eq!(
+            (
+                c.probe_window,
+                c.probe_bytes,
+                c.backoff_initial_us,
+                c.backoff_max_us
+            ),
+            (
+                d.probe_window,
+                d.probe_bytes,
+                d.backoff_initial_us,
+                d.backoff_max_us
+            )
+        );
+    }
+    assert_eq!(
+        Preset::Balanced.compactor_config(),
+        CompactorConfig::default()
+    );
 }
 
 /// Without log retention the whole log is kept, so each month adds a month of log to the

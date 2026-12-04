@@ -13,19 +13,19 @@ let config = EngineConfig::preset(Preset::CostFirst, BucketKind::Standard);
 let engine = Engine::with_config(storage, config);
 ```
 
-`Engine::new(storage)` is the Balanced preset. The preset values come from one place, `cambiumdb_core::cost::Preset::owner_config`, which `EngineConfig::preset` wraps. Change any field of the result afterwards.
+`Engine::new(storage)` is the Balanced preset. The preset values come from one place, `cambiumdb_core::cost::Preset` (`owner_config`, `compactor_config`, `compactor_memory_bytes`), which `EngineConfig::preset` wraps. Change any field of the result afterwards.
 
 | Preset | Settings |
 |---|---|
-| `LatencyFirst` | Window 10 ms on Standard; on Express no window (`window_us` 0) with `max_put_rate` 140. At most 1,000 segments between checkpoints. Op window 1 h. Keep 2 checkpoints. |
+| `LatencyFirst` | Window 10 ms on Standard; on Express no window (`window_us` 0) with `max_put_rate` 140. At most 1,000 segments between checkpoints. Op window 1 h. Keep 2 checkpoints. Fallback poll 60 s. Resident compactor indexes up to RAM/8. |
 | `Balanced` (the default) | The defaults in the table below. |
-| `CostFirst` | Window 500 ms. Checkpoint ratio 1 with at most 50,000 segments between checkpoints. Op window 10 min. Keep 1 checkpoint. |
+| `CostFirst` | Window 500 ms. Checkpoint ratio 1 with at most 50,000 segments between checkpoints. Op window 10 min. Keep 1 checkpoint. Fallback poll 1 h. |
 
-`Preset::fallback_poll_us` (60 s, 300 s, 1 h) and `Preset::compactor_memory_bytes(ram)` (RAM/8 for latency-first, else 0) belong to the compactor and are used with it. The `EngineConfig` fields for them arrive with the compactor; until then they are not part of `EngineConfig`.
+`EngineConfig::preset` sizes latency-first's `compactor_memory_bytes` (RAM/8) from the host's total memory as `/proc/meminfo` reports it, taking 8 GiB where it cannot be read. Every preset runs one compaction worker.
 
 Predicted request cost per preset, bucket kind and load is in cost model §10. To price your own workload and settings, call `cambiumdb_core::cost::cost_estimate` with a `CostInputs` and a `Prices` table (`Prices::us_list_2026_12(BucketKind)`). It is a pure function that implements the cost model's formulas and reproduces its preset table within 5%.
 
-The demo's `bench` and `cold-start` commands take `--preset <latency|balanced|cost>` (default `balanced`). The bucket kind is taken from the backend: an S3 bucket named `*--x-s3` is Express, anything else Standard. `bench --window-ms` replaces the preset's `window_us`, so it overrides the preset's window (and on Express a `LatencyFirst` window of 0).
+The demo's `bench` and `cold-start` commands take `--preset <latency|balanced|cost>` (default `balanced`). The bucket kind is taken from the backend: an S3 bucket named `*--x-s3` is Express, anything else Standard. `bench --window-ms` replaces the preset's `window_us`, so it overrides the preset's window (and on Express a `LatencyFirst` window of 0). `bench --checkpoint-ratio <fraction>` and `--checkpoint-max-segments <n>` likewise replace the preset's checkpoint ratio and segment cap.
 
 ## Knobs
 
@@ -66,15 +66,28 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 | `probe_window` | segments | 32 | 32 to 256 | open latency against probe memory; raise it with `max_segments` |
 | `probe_bytes` | B | 64 MiB | 64 MiB and up, with `probe_window` | open latency against probe memory |
 
+### Compactor (`CompactorConfig`)
+
+| Knob | Unit | Default | Safe range | Trades |
+|---|---|---|---|---|
+| `fallback_poll_us` | µs | 300,000,000 (5 min) | 60 s to 1 h | idle GETs against checkpoint staleness if notices are lost |
+| `probe_window` / `probe_bytes` | segments / B | 32 / 64 MiB | 32 to 256 / 32 MiB to 256 MiB | build latency against memory |
+
 ### Engine (`EngineConfig`)
 
 | Knob | Unit | Default | Safe range | Trades |
 |---|---|---|---|---|
+| `compactor` | `Option<CompactorConfig>` | `Some(default)` | `None` writes no checkpoints | `None` makes every open replay the whole log |
+| `compactor_workers` | threads | 1 | 1 to cores/2 | checkpoint lag against CPU and peak memory (each build holds up to twice its index plus the checkpoint) |
+| `compactor_memory_bytes` | B | 0 (every build transient) | 0 to RAM/4 | memory against checkpoint CPU and build reads (resident indexes, least recently built evicted first) |
+| `idle_close_after` | duration | none | at least 10 × the open time | memory of idle namespaces against open cost (the next call reopens) |
 | `cache_bytes` | B | 256 MiB | workload-dependent | memory against read GETs (each miss is one GET) |
 
-### Coming with the compactor
+`compactor_workers: 0` runs the compactors as tasks on the runtime that opens the namespace, one build at a time, instead of on worker threads (tests use it with tokio's paused clock).
 
-These are part of the design (compaction-retention spec §4) but are not in `EngineConfig` yet, so they have no effect today: `log_retention`, `compactor_workers`, `compactor_memory_bytes`, `fallback_poll_us`, `gc_sweep_every`, `idle_close_after` and `max_recovery_restarts`.
+### Coming later
+
+These are part of the design (compaction-retention spec §4) but not implemented yet, so they have no effect today: `log_retention`, `gc_sweep_every` and `max_recovery_restarts`.
 
 ### How to read the knobs
 

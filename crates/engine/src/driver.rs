@@ -1,9 +1,10 @@
 //! Mechanical tokio driver: pumps a `StateMachine`, executes its storage
 //! requests, delivers its wake-ups and resolves client calls. It makes no
 //! decisions: no retries, no backoff, no interpretation of responses.
+use bytes::Bytes;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::StorageResponse;
-use cambiumdb_core::types::{ClientTag, Instant, Op, Outcome, ReqId};
+use cambiumdb_core::types::{ClientTag, Instant, Op, Outcome, ReqId, SegNo};
 use cambiumdb_storage::Storage;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
@@ -217,7 +218,7 @@ impl Shared {
     }
 }
 
-fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = p.downcast_ref::<String>() {
@@ -225,6 +226,13 @@ fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
     } else {
         "non-string panic".to_string()
     }
+}
+
+/// Where the driver sends the owner's `Output::Committed`: the namespace's compactor. The
+/// driver drops it when it stops, before draining its in-flight requests.
+pub trait CommittedSink: Send {
+    /// Slot `segment` landed holding `bytes`.
+    fn committed(&mut self, segment: SegNo, bytes: Bytes);
 }
 
 /// Dropping the last handle shuts the driver down: it stops accepting
@@ -296,7 +304,7 @@ impl Driver {
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
     ) -> DriverHandle<M> {
-        Self::spawn_inner(machine, initial, storage, clock, None)
+        Self::spawn_inner(machine, initial, storage, clock, None, None)
     }
 
     /// Like `spawn`, and also records wall and in-`handle` time per phase, as named by
@@ -308,7 +316,20 @@ impl Driver {
         clock: Arc<dyn Clock>,
         phase_of: fn(&M) -> &'static str,
     ) -> DriverHandle<M> {
-        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of))
+        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of), None)
+    }
+
+    /// Like `spawn_with_phases`, and also hands every `Output::Committed` to `sink`. Without a
+    /// sink the driver drops them.
+    pub fn spawn_with_sink<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
+        machine: M,
+        initial: Vec<Output>,
+        storage: Arc<dyn Storage>,
+        clock: Arc<dyn Clock>,
+        phase_of: fn(&M) -> &'static str,
+        sink: Box<dyn CommittedSink>,
+    ) -> DriverHandle<M> {
+        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of), Some(sink))
     }
 
     fn spawn_inner<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
@@ -317,6 +338,7 @@ impl Driver {
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
         phase_of: Option<fn(&M) -> &'static str>,
+        sink: Option<Box<dyn CommittedSink>>,
     ) -> DriverHandle<M> {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -335,6 +357,7 @@ impl Driver {
             pending: HashMap::new(),
             in_flight: FuturesUnordered::new(),
             wake: None,
+            sink,
         };
         tokio::spawn(task.run(initial));
         DriverHandle {
@@ -370,6 +393,7 @@ struct Task<M> {
     pending: HashMap<ClientTag, oneshot::Sender<Outcome>>,
     in_flight: FuturesUnordered<StorageFuture>,
     wake: Option<Instant>,
+    sink: Option<Box<dyn CommittedSink>>,
 }
 
 impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
@@ -397,11 +421,15 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
             }) => {
                 tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
             }
+            // Only compactors emit this; their own task logs it (`compaction`).
             Output::Notice(Notice::CompactorReloaded { reason }) => {
                 tracing::warn!(%reason, "compactor reloaded its index")
             }
-            // No compactor is attached to the driver, so nothing writes checkpoints.
-            Output::Committed { .. } => {}
+            Output::Committed { segment, bytes } => {
+                if let Some(sink) = &mut self.sink {
+                    sink.committed(segment, bytes);
+                }
+            }
         }
         None
     }
@@ -458,6 +486,8 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
     /// cancelled mid-request; its response is discarded.
     async fn shutdown(&mut self, reason: ClosedBy) {
         self.shared.set_closed(reason);
+        // The compactor stops with the owner.
+        self.sink = None;
         self.pending.clear();
         self.rx.close();
         // Commands already buffered would otherwise wait out the drain; dropping
