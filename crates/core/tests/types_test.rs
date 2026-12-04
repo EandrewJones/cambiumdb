@@ -41,7 +41,7 @@ fn owner_config_defaults_match_spec() {
     );
     assert_eq!(c.op_deadline_us, 30_000_000);
     assert_eq!(
-        c.checkpoint,
+        CheckpointPolicy::default(),
         CheckpointPolicy {
             ratio_permille: 500,
             max_segments: 10_000,

@@ -528,12 +528,21 @@ fn stale_created_for_superseded_put_is_dropped() {
         },
         WINDOW + 10 * MS,
     );
+    let StorageRequest::PutIfAbsent { bytes, .. } = put3 else {
+        panic!("a put: {put3:?}");
+    };
     assert_eq!(
         outs,
-        vec![Output::Ack {
-            tag: ClientTag(1),
-            outcome: committed(1)
-        }]
+        vec![
+            Output::Ack {
+                tag: ClientTag(1),
+                outcome: committed(1)
+            },
+            Output::Committed {
+                segment: SegNo(1),
+                bytes
+            }
+        ]
     );
     assert_eq!(owner.index().last_segment(), SegNo(1));
 }

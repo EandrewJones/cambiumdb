@@ -23,20 +23,13 @@ pub fn namespace() -> Namespace {
 /// The bound on every clock's offset in a standard run (see [`FaultRates::clock_skew_ms`]).
 pub const CLOCK_SKEW_MS: u64 = 2_000;
 
-/// The defaults, including the finite 30 s op deadline, except that a checkpoint is written
-/// within 4 to 8 segments so recovery from checkpoints is exercised (runs are tens of segments),
-/// the
+/// The defaults, including the finite 30 s op deadline, except that the
 /// batch window is pinned (so a change to the default does not move the seeds), and op ids are
 /// remembered for 20 s, short enough that a run (with its stalls and pauses) expires some.
 /// `max_outcomes` is the workload's op count, so the count term rarely fires (the traffic a
 /// resumed owner is sent adds a few ids beyond it).
 pub fn owner_config() -> OwnerConfig {
     OwnerConfig {
-        checkpoint: CheckpointPolicy {
-            min_segments: 4,
-            max_segments: 8,
-            ..CheckpointPolicy::default()
-        },
         window_us: 10_000,
         op_retention_ms: 20_000,
         max_outcomes: 200,
@@ -94,16 +87,21 @@ impl FaultProfile {
     }
 
     pub fn owner_config(self) -> OwnerConfig {
-        match self {
-            FaultProfile::Standard => owner_config(),
-            FaultProfile::CheckpointDamage => OwnerConfig {
-                checkpoint: CheckpointPolicy {
-                    min_segments: 1,
-                    max_segments: 2,
-                    ..CheckpointPolicy::default()
-                },
-                ..owner_config()
-            },
+        owner_config()
+    }
+
+    /// When checkpoints are written: within 4 to 8 segments, so recovery from checkpoints is
+    /// exercised (runs are tens of segments); with checkpoint damage every 2 segments, so many
+    /// are written.
+    pub fn checkpoint_policy(self) -> CheckpointPolicy {
+        let (min_segments, max_segments) = match self {
+            FaultProfile::Standard => (4, 8),
+            FaultProfile::CheckpointDamage => (1, 2),
+        };
+        CheckpointPolicy {
+            min_segments,
+            max_segments,
+            ..CheckpointPolicy::default()
         }
     }
 }

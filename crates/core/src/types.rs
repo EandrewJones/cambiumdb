@@ -376,13 +376,9 @@ pub struct OwnerConfig {
     /// A submission still unresolved this long after arrival is acked `Unknown`. `u64::MAX`
     /// means no deadline.
     pub op_deadline_us: u64,
-    /// When to write a checkpoint and how many to keep: see
-    /// [`CheckpointPolicy`](crate::checkpoint_policy::CheckpointPolicy), whose fields carry
-    /// the same documentation.
-    pub checkpoint: crate::checkpoint_policy::CheckpointPolicy,
     /// How many segment keys past the log's end recovery probes in one round.
     ///
-    /// Unit: segments. Default: 32. Safe range: 32 to 256; raise it with
+    /// Unit: segments. Default: 32. Safe range: 32 to 256; raise it with the compactor's
     /// `checkpoint.max_segments`.
     ///
     /// Trades: open latency against probe memory (`probe_bytes`); the tail takes about
@@ -435,7 +431,6 @@ impl Default for OwnerConfig {
             max_batch_ops: 10_000,
             inline_threshold: 16 << 10,
             op_deadline_us: 30_000_000,
-            checkpoint: crate::checkpoint_policy::CheckpointPolicy::default(),
             probe_window: 32,
             probe_bytes: 64 << 20,
             backoff_initial_us: 10_000,

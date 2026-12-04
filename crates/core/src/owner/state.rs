@@ -61,12 +61,6 @@ pub(crate) enum Purpose {
     PutBlob([u8; 32]),
     /// The slot rule's Get after a non-`Created` segment put.
     GetSlot(SegNo),
-    /// The checkpointer's put of `ckpt/<s>`, and the Get that settles it.
-    PutCkpt(SegNo),
-    VerifyCkpt(SegNo),
-    /// Thinning's listing of `ckpt/`, and its delete of one older checkpoint.
-    ListThin,
-    DeleteCkpt(SegNo),
 }
 
 /// A request to (re)issue once `due` has passed.

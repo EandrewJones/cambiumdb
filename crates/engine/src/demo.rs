@@ -11,8 +11,7 @@
 //!
 //! `--preset` (default `balanced`) is the base owner configuration. The bucket kind it is
 //! resolved for comes from the backend: a bucket named `*--x-s3` is Express, anything else
-//! Standard. `bench` then replaces the preset's window with `--window-ms`; `cold-start`
-//! overrides only the checkpoint trigger it needs for seeding.
+//! Standard. `bench` then replaces the preset's window with `--window-ms`.
 //!
 //! `cold-start` reproduces the storage spike's M4: it seeds `--paths` paths, waits until a
 //! checkpoint covering them is confirmed in storage, writes a tail of `--tail-segments`
@@ -34,7 +33,6 @@
 //! Each run uses a fresh namespace, so a backend can be reused between runs.
 use crate::api::{BucketKind, Engine, EngineConfig, OpBuilder, Preset};
 use bytes::Bytes;
-use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::keys;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
@@ -465,17 +463,6 @@ fn engine_of(storage: Arc<dyn Storage>, owner: OwnerConfig) -> Engine {
     )
 }
 
-fn no_checkpoints(base: &OwnerConfig) -> OwnerConfig {
-    OwnerConfig {
-        checkpoint: CheckpointPolicy {
-            min_segments: u64::MAX,
-            max_segments: u64::MAX,
-            ..base.checkpoint
-        },
-        ..base.clone()
-    }
-}
-
 fn ms(d: Option<Duration>) -> String {
     d.map_or("-".into(), |d| format!("{:.1}", d.as_secs_f64() * 1e3))
 }
@@ -506,9 +493,9 @@ async fn cold_start(
     let name = fresh_ns("coldstart");
     let ns_key = Namespace::new(&name).map_err(|e| e.to_string())?;
 
-    // 1. Seed, checkpoints off.
+    // 1. Seed.
     let t = Instant::now();
-    let engine = engine_of(storage.clone(), no_checkpoints(&base));
+    let engine = engine_of(storage.clone(), base.clone());
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     let mut written = 0;
     while written < a.paths {
@@ -528,17 +515,9 @@ async fn cold_start(
     drop(engine);
     let seed_secs = t.elapsed().as_secs_f64();
 
-    // 2. A new owner whose tail spans every seed segment checkpoints after one commit.
+    // 2. One more commit, then wait for a checkpoint covering it.
     let t = Instant::now();
-    let config = OwnerConfig {
-        checkpoint: CheckpointPolicy {
-            min_segments: 1,
-            max_segments: 1,
-            ..base.checkpoint
-        },
-        ..base.clone()
-    };
-    let engine = engine_of(storage.clone(), config);
+    let engine = engine_of(storage.clone(), base.clone());
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     commit(&ns, put("cold", "marker", "m")).await?;
     let marker = highest(&*storage, keys::log_prefix(&ns_key))
@@ -570,7 +549,7 @@ async fn cold_start(
 
     // 3. The tail: one op per segment, each of inline puts adding up to `tail_bytes`.
     let puts = a.tail_bytes.div_ceil(INLINE_MAX).max(1);
-    let engine = engine_of(storage.clone(), no_checkpoints(&base));
+    let engine = engine_of(storage.clone(), base.clone());
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     for k in 0..a.tail_segments {
         let mut op = OpBuilder::new("cold");
@@ -613,7 +592,7 @@ async fn cold_start(
             ckpt_gets: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
         });
-        let engine = engine_of(counting.clone(), no_checkpoints(&base));
+        let engine = engine_of(counting.clone(), base.clone());
         let t = Instant::now();
         let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
         let open = t.elapsed();

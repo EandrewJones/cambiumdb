@@ -59,6 +59,8 @@ pub struct ScriptedStorage {
     pub notices: Vec<Notice>,
     /// Every `WakeAt` the owner emitted.
     pub wakes: Vec<Instant>,
+    /// Every `Committed` notice the owner emitted: the landed slot and its bytes.
+    pub committed: Vec<(SegNo, Bytes)>,
     pub max_outstanding: usize,
     pub max_outstanding_log_gets: usize,
     outstanding: Vec<(ReqId, StorageRequest)>,
@@ -85,6 +87,7 @@ impl ScriptedStorage {
             closed: None,
             notices: Vec::new(),
             wakes: Vec::new(),
+            committed: Vec::new(),
             max_outstanding: 0,
             max_outstanding_log_gets: 0,
             outstanding: Vec::new(),
@@ -173,6 +176,7 @@ impl ScriptedStorage {
                 self.closed = Some(reason);
             }
             Output::Notice(n) => self.notices.push(n),
+            Output::Committed { segment, bytes } => self.committed.push((segment, bytes)),
             Output::WakeAt(t) => {
                 self.wakes.push(t);
                 self.wake = Some(t);

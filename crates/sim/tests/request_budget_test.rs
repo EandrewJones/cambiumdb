@@ -45,6 +45,7 @@ fn k_model(preset: Preset) -> f64 {
         bucket,
         prices: Prices::us_list_2026_12(bucket),
         owner: preset.owner_config(bucket),
+        checkpoint: preset.checkpoint_policy(),
         fallback_poll_us: Some(preset.fallback_poll_us()),
         compactor_memory_bytes: preset.compactor_memory_bytes(HOST_RAM_BYTES),
         log_retention: false,
@@ -56,7 +57,7 @@ fn k_model(preset: Preset) -> f64 {
 /// of the run's mean size walked through `checkpoint_due`, the first checkpoint against C = 0
 /// and the rest against the run's newest checkpoint size.
 fn predicted_ckpt_puts_per_1000(preset: Preset, k: f64, run: &RequestCounts) -> f64 {
-    let policy = preset.owner_config(BucketKind::Standard).checkpoint;
+    let policy = preset.checkpoint_policy();
     let segments = (f64::from(run.ops) / k).floor() as u64;
     let (mut tail_segments, mut tail_bytes, mut c, mut checkpoints) = (0u64, 0u64, 0u64, 0u32);
     for _ in 0..segments {

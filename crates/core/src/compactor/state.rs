@@ -1,13 +1,15 @@
 //! The compactor's phases and the bookkeeping each one carries.
 //!
-//! `Waiting` and `Idle` hold no grant; `Load` and `Follow` are a build and hold one, which
-//! ends with `Released`. Entering a phase forgets every outstanding request and retry timer of
+//! `Waiting` and `Idle` hold no grant; `Load`, `Follow` and `Write` hold one, which ends with
+//! `Released`. Entering a phase forgets every outstanding request and retry timer of
 //! the previous one, so a late response to an abandoned request is ignored.
 use crate::checkpoint_policy::TriggerState;
 use crate::index::Index;
 use crate::storage::StorageRequest;
 use crate::tail::TailReader;
 use crate::types::*;
+use bytes::Bytes;
+use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Phase {
@@ -20,6 +22,8 @@ pub(crate) enum Phase {
     Load(LoadState),
     /// Granted: the index being built, and the tail read after it.
     Follow(Box<Build>),
+    /// Granted: writing a checkpoint of the built index, its summary, then thinning.
+    Write(Box<Write>),
     Closed,
 }
 
@@ -30,13 +34,14 @@ impl Phase {
             Phase::Waiting => "waiting",
             Phase::Load(_) => "load",
             Phase::Follow(_) => "follow",
+            Phase::Write(_) => "write",
             Phase::Closed => "closed",
         }
     }
 
     /// Whether a grant is held.
     pub(crate) fn building(&self) -> bool {
-        matches!(self, Phase::Load(_) | Phase::Follow(_))
+        matches!(self, Phase::Load(_) | Phase::Follow(_) | Phase::Write(_))
     }
 }
 
@@ -53,6 +58,35 @@ pub(crate) struct Build {
     pub(crate) reader: TailReader,
 }
 
+/// One checkpoint being written (spec section 2.1, steps 3 to 7).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Write {
+    /// The index the checkpoint is of; it becomes resident again afterwards.
+    pub(crate) index: Index,
+    /// `ckpt/<segment>`: the index's last segment.
+    pub(crate) segment: SegNo,
+    /// What `ckpt/<segment>` holds or will hold: our encoding, or an equivalent one found
+    /// there.
+    pub(crate) bytes: Bytes,
+    /// The previous checkpoint's segment (0 for none), for the summary.
+    pub(crate) covers_from: SegNo,
+    /// Blob refs in segments `(covers_from, segment]`, for the summary.
+    pub(crate) blobs_written: Vec<(SegNo, [u8; 32])>,
+    /// The tail bytes counted when it was encoded: subtracted once it is present.
+    pub(crate) counted_bytes: u64,
+    /// The checkpoint is stored and was read back equal to `bytes`.
+    pub(crate) read_back: bool,
+    /// The summary is stored.
+    pub(crate) summarised: bool,
+    /// Thinning's two listings, as they arrive.
+    pub(crate) thin_checkpoints: Option<Vec<SegNo>>,
+    pub(crate) thin_summaries: Option<Vec<SegNo>>,
+    /// Thinning's deletes not yet sent, newest first (so `pop` sends the oldest), and the
+    /// number sent and not yet answered.
+    pub(crate) to_delete: Vec<SegNo>,
+    pub(crate) deleting: u32,
+}
+
 /// What an outstanding storage request is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Purpose {
@@ -64,6 +98,19 @@ pub(crate) enum Purpose {
     Fetch(u64),
     /// The fallback poll's read past the known tail.
     Poll(u64),
+    /// Step 3: the listing of `ckpt/` before the put.
+    ListBeforePut,
+    /// Step 4: the put of the checkpoint, and the Get that settles `AlreadyExists`.
+    PutCheckpoint,
+    CheckExisting,
+    /// Step 5: the read-back.
+    ReadBack,
+    /// Step 6: the summary's put.
+    PutSummary,
+    /// Step 7: thinning's listings of `ckpt/` and `sum/`, and its delete of one checkpoint.
+    ThinCheckpoints,
+    ThinSummaries,
+    Delete(SegNo),
 }
 
 /// A request to (re)issue once `due` has passed.
@@ -86,6 +133,8 @@ pub(crate) struct Tail {
     bytes: u64,
     /// C: the encoded size of that checkpoint (0 for none).
     checkpoint_bytes: u64,
+    /// Blob refs in the segments applied since `covered`, for the next summary.
+    blobs: Vec<(SegNo, [u8; 32])>,
 }
 
 impl Tail {
@@ -96,7 +145,50 @@ impl Tail {
             last: covered,
             bytes: 0,
             checkpoint_bytes,
+            blobs: Vec::new(),
         };
+    }
+
+    /// A checkpoint of `checkpoint_bytes` covering up to `covered` is present; `counted_bytes`
+    /// of the tail were counted when it was encoded. Slots counted since still count.
+    pub(crate) fn checkpointed(&mut self, covered: u64, checkpoint_bytes: u64, counted_bytes: u64) {
+        self.covered = covered;
+        self.last = self.last.max(covered);
+        self.bytes = self.bytes.saturating_sub(counted_bytes);
+        self.checkpoint_bytes = checkpoint_bytes;
+        self.blobs.retain(|(s, _)| s.0 > covered);
+    }
+
+    /// `seg` was applied to an index: note its blob refs.
+    pub(crate) fn applied(&mut self, seg: &Segment) {
+        for e in &seg.entries {
+            for u in e.updates.values() {
+                if let LoggedUpdate::Put {
+                    content: Content::Blob { hash, .. },
+                    ..
+                } = u
+                {
+                    self.blobs.push((seg.header.segment, *hash));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn covered(&self) -> u64 {
+        self.covered
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Blob refs in applied segments up to `segment`.
+    pub(crate) fn blobs_through(&self, segment: u64) -> Vec<(SegNo, [u8; 32])> {
+        self.blobs
+            .iter()
+            .filter(|(s, _)| s.0 <= segment)
+            .copied()
+            .collect()
     }
 
     /// Slot `slot` has landed, `len` bytes if known. Counted once, and only past the known
@@ -118,5 +210,43 @@ impl Tail {
             tail_bytes: self.bytes,
             last_checkpoint_bytes: self.checkpoint_bytes,
         }
+    }
+}
+
+/// Segment bytes from notices or polls for slots past the resident index's next one, waiting
+/// for it. At most `budget` bytes are held; a slot that does not fit is dropped and read by
+/// a Get when its turn comes.
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Ahead {
+    slots: BTreeMap<u64, Bytes>,
+    bytes: u64,
+}
+
+impl Ahead {
+    pub(crate) fn insert(&mut self, slot: u64, b: Bytes, budget: u64) {
+        let len = b.len() as u64;
+        if self.slots.contains_key(&slot) || self.bytes.saturating_add(len) > budget {
+            return;
+        }
+        self.bytes += len;
+        self.slots.insert(slot, b);
+    }
+
+    /// Takes `next`'s bytes, dropping every slot below it.
+    pub(crate) fn take(&mut self, next: u64) -> Option<Bytes> {
+        let keep = self.slots.split_off(&next);
+        let below = std::mem::replace(&mut self.slots, keep);
+        self.bytes -= below.values().map(|b| b.len() as u64).sum::<u64>();
+        let b = self.slots.remove(&next)?;
+        self.bytes -= b.len() as u64;
+        Some(b)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Ahead::default();
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
     }
 }

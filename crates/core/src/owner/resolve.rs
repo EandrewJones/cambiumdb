@@ -51,8 +51,9 @@ struct Awaited {
 enum SlotRead {
     Ours,
     Empty,
-    /// A lower epoch's segment that won the slot before our fence: history to replay.
-    Predecessor(Segment, [u8; 32]),
+    /// A lower epoch's segment that won the slot before our fence: history to replay. With
+    /// its bytes and their hash.
+    Predecessor(Box<Segment>, Bytes, [u8; 32]),
 }
 
 impl Owner {
@@ -125,9 +126,9 @@ impl Owner {
                 };
                 self.send_later(Purpose::PutSegment(s), request);
             }
-            Ok(SlotRead::Predecessor(seg, hash)) => {
+            Ok(SlotRead::Predecessor(seg, bytes, hash)) => {
                 self.coverage.record(Transition::T21);
-                self.absorb(seg, hash)
+                self.absorb(s, seg, bytes, hash)
             }
             Err(CloseReason::Fenced) => self.close_fenced(),
             Err(reason) => self.close_as(Transition::T23, reason),
@@ -158,7 +159,7 @@ impl Owner {
         if crate::mutation::absorbs_higher_epoch(h.epoch, self.epoch, a.absorbable) {
             self.coverage.record_slot(SlotCase::Newer);
             let hash = segment_hash(&bytes);
-            return Ok(SlotRead::Predecessor(seg, hash));
+            return Ok(SlotRead::Predecessor(Box::new(seg), bytes, hash));
         }
         if h.epoch > self.epoch {
             self.coverage.record_slot(SlotCase::Newer);
@@ -181,7 +182,7 @@ impl Owner {
         }
         self.coverage.record_slot(SlotCase::OlderWhileFencing);
         let hash = segment_hash(&bytes);
-        Ok(SlotRead::Predecessor(seg, hash))
+        Ok(SlotRead::Predecessor(Box::new(seg), bytes, hash))
     }
 
     /// Our frozen bytes are durable at `s`: answered `Created`, or found by the slot rule.
@@ -195,11 +196,15 @@ impl Owner {
 
     /// A predecessor won our fence's slot: replay its segment as history (progress; entering
     /// the new fence phase resets the backoff), then freeze a new fence at the next slot.
-    fn absorb(&mut self, seg: Segment, hash: [u8; 32]) {
+    fn absorb(&mut self, slot: SegNo, seg: Box<Segment>, bytes: Bytes, hash: [u8; 32]) {
         if let Err(e) = self.index.apply_chained(&seg, hash) {
             return self.close(corrupt(e.reason));
         }
         self.coverage.record(Transition::T22);
+        self.outbox.push_back(Output::Committed {
+            segment: slot,
+            bytes,
+        });
         self.start_fence();
     }
 

@@ -2,7 +2,7 @@
 
 Everything here is a deployment choice. **Safety depends on none of the knobs below.** Each one changes only how much is batched, what is kept, how much memory is used, or how often something is polled. Two writers, a crash, a stale clock or a bad setting can make the engine slow or expensive, never wrong.
 
-The same table lives in rustdoc on `OwnerConfig`, `CheckpointPolicy` and `EngineConfig`, each field with its unit, default, safe range and a "Trades:" line. The reasoning and the measurements behind the numbers are in `docs/design/2026-12-03-cost-model.md` (cited below as "cost model").
+The same table lives in rustdoc on `OwnerConfig`, `CompactorConfig` with its `CheckpointPolicy`, and `EngineConfig`, each field with its unit, default, safe range and a "Trades:" line. The reasoning and the measurements behind the numbers are in `docs/design/2026-12-03-cost-model.md` (cited below as "cost model").
 
 ## Choosing a configuration
 
@@ -50,7 +50,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 | `max_outcomes` | count | 1,000,000 | 10^5 to 10^7; 0 means no count bound | the same, bounded by count: 20 B of checkpoint and 78 B of RAM each |
 | `max_future_ms` | ms | 300,000 | 1,000 to 3,600,000 | tolerance for fast client clocks against how long a wild id is held |
 
-### Checkpoints (`OwnerConfig::checkpoint`, a `CheckpointPolicy`)
+### Checkpoints (`CompactorConfig::checkpoint`, a `CheckpointPolicy`)
 
 | Knob | Unit | Default | Safe range | Trades |
 |---|---|---|---|---|
@@ -80,7 +80,7 @@ These are part of the design (compaction-retention spec §4) but are not in `Eng
 
 - **The recovery tail.** Opening a namespace reads the newest checkpoint, then every segment after it. The tail is bounded by `max_segments` and, once past `min_segments`, by the ratio. Worst-case tail time is about ⌈(max_segments + 32) / `probe_window`⌉ × the GET latency: 0.65 s at 1,000 segments on Standard, 6.3 s at 10,000, 31 s at 50,000. Raising `probe_window` to 128 divides that by 4 at the same cost, for more probe memory. Raise `probe_window` together with `max_segments`.
 - **Window against rate cap.** A window of 0 acks as fast as storage allows and would PUT as fast as ops arrive. Use it only with `max_put_rate`, which spaces freezes at least `1/rate` apart without delaying a lone op. A preset never sets 0 without the cap.
-- **Thinning.** After each checkpoint the owner deletes all but the newest `keep_checkpoints`. `keep_checkpoints: 0` is treated as 1: the newest checkpoint is never deleted. `u32::MAX` turns thinning off (no listing, no deletes), so every checkpoint is kept. Each checkpoint then costs its full size and covers `ratio` times that much new log, so when the ratio is what triggers them, checkpoint storage grows at about `1/ratio` times the log's own rate (twice it at the default 0.5) instead of staying at `keep_checkpoints` checkpoints.
+- **Thinning.** After each checkpoint the compactor deletes every checkpoint older than the newest `keep_checkpoints` eligible ones (a checkpoint is eligible once its summary is written). `keep_checkpoints: 0` is treated as 1: the newest checkpoint is never deleted. `u32::MAX` turns thinning off (no listing, no deletes), so every checkpoint is kept. Each checkpoint then costs its full size and covers `ratio` times that much new log, so when the ratio is what triggers them, checkpoint storage grows at about `1/ratio` times the log's own rate (twice it at the default 0.5) instead of staying at `keep_checkpoints` checkpoints.
 
 ## Op ids, outcomes and retry
 

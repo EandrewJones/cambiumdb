@@ -1163,6 +1163,8 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                     self.closed.push(reason);
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
+                // The simulator runs no compactor, so nothing writes checkpoints.
+                Output::Committed { .. } => {}
                 Output::Notice(n) => {
                     // Owners emit no other notice.
                     if let Notice::CheckpointSkipped {

@@ -478,8 +478,8 @@ pub struct Engine {
 /// as needed. `docs/operations.md` has the full knob table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// The per-namespace knobs: batching, outcomes, checkpoints, probing. Documented on
-    /// [`OwnerConfig`] and its `checkpoint` policy.
+    /// The per-namespace owner knobs: batching, outcomes, probing. Documented on
+    /// [`OwnerConfig`].
     pub owner: OwnerConfig,
     /// The shared content cache's bound.
     ///

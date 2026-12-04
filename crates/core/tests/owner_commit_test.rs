@@ -1624,3 +1624,66 @@ fn byte_overflow_under_rate_cap_freezes_at_the_gate() {
         "op 2 froze alone at the gate"
     );
 }
+
+// ---- Committed notices (compaction-retention spec section 2.1) ----------------------------
+
+/// The landed slots and their stored bytes, from `from` on.
+fn stored_from(s: &ScriptedStorage, from: u64) -> Vec<(SegNo, Bytes)> {
+    s.objects
+        .iter()
+        .filter(|(k, _)| k.as_str().contains("/log/"))
+        .filter_map(|(k, b)| keys::parse_number(k).map(|n| (SegNo(n), b.clone())))
+        .filter(|(n, _)| n.0 >= from)
+        .collect()
+}
+
+/// One `Committed` per landed segment, in order, with the bytes that were put: the fence, each
+/// batch (also when the slot rule learns it landed), and an absorbed predecessor.
+#[test]
+fn owner_emits_committed_notices() {
+    let (mut s, mut owner) = serving();
+    assert_eq!(s.committed, stored_from(&s, 1), "the fence");
+    assert_eq!(s.committed.len(), 1);
+
+    for n in 1..=2 {
+        s.submit(&mut owner, put_op(n, "a", b"v"), ClientTag(n as u64));
+        s.run(&mut owner);
+    }
+    // A put that landed but answered Ambiguous: the slot rule finds it ours.
+    s.on(
+        |r| is_put_to(r, &log_key(4)),
+        Action::ApplyThen(StorageResponse::Put(Err(StorageError::Ambiguous))),
+    );
+    s.submit(&mut owner, put_op(3, "b", b"w"), ClientTag(3));
+    s.run(&mut owner);
+    assert_eq!(s.acks.len(), 3);
+    assert_eq!(s.committed, stored_from(&s, 1), "fence and three batches");
+    assert_eq!(s.committed.len(), 4);
+
+    // A predecessor wins our fence's slot: it is absorbed, then our fence lands next.
+    let log = build_log(&ns(), &[SegSpec::puts(1, vec![(1, "a", b"1")])]);
+    let zombie = build_next(
+        &ns(),
+        2,
+        1,
+        log[0].hash,
+        &SegSpec::puts(1, vec![(9, "z", b"zombie")]),
+        2,
+    );
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.insert_log(&ns(), &log);
+    let k = log_key(2);
+    let zb = zombie.bytes.clone();
+    s.on(
+        move |r| is_put_to(r, &log_key(2)),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(k, zb);
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_eq!(owner.phase_name(), "serving");
+    assert_eq!(s.committed.len(), 2, "{:?}", s.committed);
+    assert_eq!(s.committed[0], (SegNo(2), zombie.bytes));
+    assert_eq!(s.committed, stored_from(&s, 2));
+}

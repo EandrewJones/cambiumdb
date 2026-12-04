@@ -1,5 +1,7 @@
-//! The compactor: a sans-IO state machine, one per namespace, that follows the log and builds
-//! the index checkpoints are written from (compaction-retention spec section 2.1).
+//! The compactor: a sans-IO state machine, one per namespace, that follows the log, builds
+//! the index and writes verified checkpoints and their summaries from it (compaction-retention
+//! spec sections 2.1 and 2.3). From PR 2 it is the only writer of checkpoints and the only
+//! actor that deletes anything.
 //!
 //! Like the owner it never performs I/O or reads a clock: it emits `Storage` requests tagged
 //! with fresh `ReqId`s, and `WakeAt` for its timers.
@@ -16,13 +18,20 @@
 //!   `Notice::CheckpointSkipped`), then read and apply the tail through a `TailReader`. With
 //!   one: read only what is outstanding, if anything. The index built is then resident, and
 //!   `Released` reports its estimated size; the pool sends `Evict` to drop it.
+//! - **Asking for a grant.** Whenever the checkpoint trigger (`checkpoint_due`) is due while
+//!   idle, and the tail reaches past every checkpoint known to exist, it emits `WantGrant`.
+//! - **Writing** (module `write`) follows a build that finds the trigger due: encode, verify
+//!   the encoding, List `ckpt/` (reload instead if one at or above ours exists), put, read
+//!   back, put the summary, thin, then `Released`.
 //! - **Errors.** Storage errors retry with backoff; `Permanent` closes the compactor, handing
-//!   back a held grant first. A segment that fails its checks, or a slot a notice named that
-//!   turns out empty, emits `Notice::CompactorReloaded` and drops the index.
+//!   back a held grant first. An encoding that does not decode to itself closes it `Corrupt`.
+//!   A segment that fails its checks, or a slot a notice named that turns out empty, emits
+//!   `Notice::CompactorReloaded` and drops the index.
 mod state;
+mod write;
 
 use crate::backoff::Backoff;
-use crate::checkpoint_policy::{CheckpointPolicy, TriggerState};
+use crate::checkpoint_policy::{checkpoint_due, CheckpointPolicy, TriggerState};
 use crate::coverage::Coverage;
 use crate::encoding::{classify_checkpoint, decode_segment_at, segment_hash};
 use crate::index::Index;
@@ -32,7 +41,7 @@ use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
-use state::{Build, LoadState, Phase, Purpose, Tail, Timer};
+use state::{Ahead, Build, LoadState, Phase, Purpose, Tail, Timer};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,13 +92,15 @@ pub struct CompactorConfig {
     ///
     /// Trades: idle GETs against checkpoint staleness if notices fail.
     pub fallback_poll_us: u64,
-    /// How many tail slots a build reads at once.
+    /// How many tail slots a build reads at once, and how many checkpoint deletes a thinning
+    /// pass issues at once.
     ///
     /// Unit: segments. Default: 32. Safe range: 32 to 256.
     ///
     /// Trades: build latency against memory.
     pub probe_window: u32,
-    /// The most bytes of read-ahead tail segments a build holds.
+    /// The most bytes of read-ahead tail segments a build holds; also the most notice bytes
+    /// held for slots past the resident index's next one.
     ///
     /// Unit: bytes. Default: 64 MiB. Safe range: 32 MiB to 256 MiB.
     ///
@@ -132,8 +143,11 @@ pub struct Compactor {
     /// The index kept between grants, until `Evict`. A build holds its index in the phase.
     index: Option<Index>,
     /// Notice bytes for slots above the resident index's next one, waiting for it.
-    ahead: BTreeMap<u64, Bytes>,
+    ahead: Ahead,
     tail: Tail,
+    /// The highest checkpoint segment known to exist (listed, loaded or written; 0 for none).
+    /// No checkpoint is written at or below it, nor a grant asked for until the tail passes it.
+    newest_checkpoint: u64,
     /// When the fallback poll is due; `None` unless idle with no poll running.
     poll_due: Option<Instant>,
     outbox: VecDeque<CompactorOutput>,
@@ -162,8 +176,9 @@ impl Compactor {
             phase: Phase::Waiting,
             now,
             index: None,
-            ahead: BTreeMap::new(),
+            ahead: Ahead::default(),
             tail: Tail::default(),
+            newest_checkpoint: 0,
             poll_due: None,
             outbox: VecDeque::new(),
             next_req: 0,
@@ -176,15 +191,16 @@ impl Compactor {
         (c, vec![CompactorOutput::WantGrant])
     }
 
-    /// The estimated memory of the resident index: 0 without one, else 207 B per path plus
-    /// 78 B per remembered op id.
+    /// The estimated memory kept between grants: the resident index (207 B per path plus 78 B
+    /// per remembered op id; 0 without one) and the notice bytes held for it.
     pub fn resident_bytes(&self) -> u64 {
-        self.index.as_ref().map_or(0, |i| {
+        let index = self.index.as_ref().map_or(0, |i| {
             BYTES_PER_PATH * i.path_count() as u64 + BYTES_PER_OUTCOME * i.outcomes().len() as u64
-        })
+        });
+        index + self.ahead.bytes()
     }
 
-    /// `idle`, `waiting`, `load`, `follow` or `closed`.
+    /// `idle`, `waiting`, `load`, `follow`, `write` or `closed`.
     pub fn phase_name(&self) -> &'static str {
         self.phase.name()
     }
@@ -327,15 +343,34 @@ impl Compactor {
         if self.poll_due.is_some() {
             self.restart_poll_timer();
         }
-        let Some(index) = &self.index else {
-            return;
-        };
         if let Some(b) = bytes {
-            if segment > index.last_segment() {
-                self.ahead.insert(segment.0, b);
-            }
+            self.offer(segment.0, b);
         }
         self.follow_resident();
+    }
+
+    /// Segment bytes for `slot`: applied at once if it is the resident index's next slot,
+    /// else held (also during a build, for the index it will make resident).
+    fn offer(&mut self, slot: u64, b: Bytes) {
+        let budget = self.config.probe_bytes;
+        match &mut self.index {
+            Some(index) => {
+                let next = index.last_segment().0 + 1;
+                if slot == next {
+                    match apply_slot(&self.ns, index, next, &b) {
+                        Ok(seg) => {
+                            self.tail.applied(&seg);
+                            self.backoff.reset();
+                        }
+                        Err(reason) => self.reload(reason),
+                    }
+                } else if slot > next {
+                    self.ahead.insert(slot, b, budget);
+                }
+            }
+            None if self.phase.building() => self.ahead.insert(slot, b, budget),
+            None => {}
+        }
     }
 
     /// Applies to the resident index every slot it can, in order, and Gets the next one when
@@ -343,15 +378,15 @@ impl Compactor {
     fn follow_resident(&mut self) {
         while let Some(index) = &mut self.index {
             let next = index.last_segment().0 + 1;
-            self.ahead = self.ahead.split_off(&next);
-            let Some(bytes) = self.ahead.remove(&next) else {
+            let Some(bytes) = self.ahead.take(next) else {
                 if next <= self.tail.last() && !self.in_flight(Purpose::Fetch(next)) {
                     self.get(Purpose::Fetch(next), keys::log(&self.ns, SegNo(next)));
                 }
                 return;
             };
-            if let Err(reason) = apply_slot(&self.ns, index, next, &bytes) {
-                return self.reload(reason);
+            match apply_slot(&self.ns, index, next, &bytes) {
+                Ok(seg) => self.tail.applied(&seg),
+                Err(reason) => return self.reload(reason),
             }
             self.backoff.reset();
         }
@@ -384,14 +419,12 @@ impl Compactor {
     }
 
     fn on_fetched(&mut self, slot: u64, got: Option<Bytes>) {
-        let Some(index) = &self.index else {
+        if self.index.is_none() {
             return;
-        };
+        }
         match got {
             Some(b) => {
-                if slot > index.last_segment().0 {
-                    self.ahead.insert(slot, b);
-                }
+                self.offer(slot, b);
                 self.follow_resident();
             }
             None => self.reload(format!("slot {slot}: notified but empty")),
@@ -416,7 +449,7 @@ impl Compactor {
             Some(b) => {
                 self.tail.landed(slot, Some(b.len() as u64));
                 if self.index.is_some() {
-                    self.ahead.insert(slot, b);
+                    self.offer(slot, b);
                     self.follow_resident();
                 }
                 self.poll_next();
@@ -433,26 +466,65 @@ impl Compactor {
             return;
         }
         match self.index.take() {
-            Some(index) if index.last_segment().0 >= self.tail.last() => {
-                self.index = Some(index);
-                self.enter_idle();
-                self.release();
-            }
+            Some(index) if index.last_segment().0 >= self.tail.last() => self.built(index),
             Some(index) => {
                 // Read what is outstanding; whatever the notices brought is read again.
                 self.ahead.clear();
                 let first = index.last_segment().0 + 1;
                 self.start_follow(index, first);
             }
-            None => {
-                self.enter(Phase::Load(LoadState::default()));
-                self.send(
-                    Purpose::ListCheckpoints,
-                    StorageRequest::List {
-                        prefix: keys::ckpt_prefix(&self.ns),
-                    },
-                );
-            }
+            None => self.start_load(),
+        }
+    }
+
+    /// A build from storage: list `ckpt/` and load the newest good checkpoint.
+    fn start_load(&mut self) {
+        self.enter(Phase::Load(LoadState::default()));
+        self.send(
+            Purpose::ListCheckpoints,
+            StorageRequest::List {
+                prefix: keys::ckpt_prefix(&self.ns),
+            },
+        );
+    }
+
+    /// The granted build is done: write a checkpoint of `index` if one is due, else keep it
+    /// resident and hand the grant back.
+    fn built(&mut self, index: Index) {
+        if self.write_due(&index) {
+            self.start_write(index);
+        } else {
+            self.settle(index);
+        }
+    }
+
+    /// Keeps `index` resident, goes idle, catches up on what notices brought meanwhile and
+    /// releases the grant.
+    fn settle(&mut self, index: Index) {
+        self.index = Some(index);
+        self.enter_idle();
+        self.follow_resident();
+        self.release();
+    }
+
+    /// Whether the trigger is due and the tail reaches past every known checkpoint.
+    fn due(&self) -> bool {
+        self.tail.last() > self.newest_checkpoint
+            && checkpoint_due(&self.tail.trigger(), &self.config.checkpoint)
+    }
+
+    /// Whether a checkpoint of `index` should be written now.
+    fn write_due(&self, index: &Index) -> bool {
+        self.due() && index.last_segment().0 > self.newest_checkpoint
+    }
+
+    /// Asks for a grant when idle and the trigger is due.
+    fn maybe_want_grant(&mut self) {
+        if matches!(self.phase, Phase::Idle) && self.due() {
+            // Not `enter`: requests of the idle phase (a Fetch, a poll) carry on.
+            self.phase = Phase::Waiting;
+            self.poll_due = None;
+            self.outbox.push_back(CompactorOutput::WantGrant);
         }
     }
 
@@ -464,6 +536,9 @@ impl Compactor {
             .collect();
         found.sort_unstable();
         found.dedup();
+        if let Some(newest) = found.last() {
+            self.newest_checkpoint = self.newest_checkpoint.max(newest.0);
+        }
         let Phase::Load(l) = &mut self.phase else {
             return;
         };
@@ -544,8 +619,9 @@ impl Compactor {
             let Some(bytes) = b.reader.take(next) else {
                 break;
             };
-            if let Err(reason) = apply_slot(&self.ns, &mut b.index, next, &bytes) {
-                return self.abandon_build(reason);
+            match apply_slot(&self.ns, &mut b.index, next, &bytes) {
+                Ok(seg) => self.tail.applied(&seg),
+                Err(reason) => return self.abandon_build(reason),
             }
             self.tail.landed(next, Some(bytes.len() as u64));
             self.backoff.reset();
@@ -560,14 +636,13 @@ impl Compactor {
         }
     }
 
-    /// The tail is applied: the index becomes resident and the grant is released.
+    /// The tail is applied: write a checkpoint, or keep the index resident.
     fn finish_build(&mut self) {
-        let Phase::Follow(b) = std::mem::replace(&mut self.phase, Phase::Idle) else {
+        // `Waiting` only stands in until `built` enters the next phase; the grant stays held.
+        let Phase::Follow(b) = std::mem::replace(&mut self.phase, Phase::Waiting) else {
             return;
         };
-        self.index = Some(b.index);
-        self.enter_idle();
-        self.release();
+        self.built(b.index);
     }
 
     /// A tail segment failed its checks: drop the build and release the grant.
@@ -608,6 +683,9 @@ impl Compactor {
                     self.on_polled(s, got);
                 }
             }
+            (purpose, resp) if matches!(self.phase, Phase::Write(_)) => {
+                self.on_write_response(purpose, request, resp)
+            }
             _ => self.close(CloseReason::StoragePermanent(
                 "response kind does not match request".into(),
             )),
@@ -616,12 +694,18 @@ impl Compactor {
 }
 
 /// Decodes the segment read from `slot` and applies it to `index` as the next link of the
-/// hash chain. On error `index` is unchanged.
-fn apply_slot(ns: &Namespace, index: &mut Index, slot: u64, bytes: &[u8]) -> Result<(), String> {
+/// hash chain; returns the segment. On error `index` is unchanged.
+fn apply_slot(
+    ns: &Namespace,
+    index: &mut Index,
+    slot: u64,
+    bytes: &[u8],
+) -> Result<Segment, String> {
     let seg = decode_segment_at(ns, slot, bytes)?;
     index
         .apply_chained(&seg, segment_hash(bytes))
-        .map_err(|e| e.reason)
+        .map_err(|e| e.reason)?;
+    Ok(seg)
 }
 
 impl StateMachine for Compactor {
@@ -648,6 +732,7 @@ impl StateMachine for Compactor {
         if !matches!(self.phase, Phase::Closed) {
             self.fire_timers();
             self.maybe_poll();
+            self.maybe_want_grant();
             self.arm();
         }
     }

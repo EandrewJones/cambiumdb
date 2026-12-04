@@ -37,7 +37,7 @@
 use super::state::{
     Batch, BatchOp, FrozenPut, InFlight, PathState, Phase, Purpose, ServingState, Verdict,
 };
-use super::{corrupt, mismatched, CloseReason, Owner};
+use super::{corrupt, mismatched, CloseReason, Output, Owner};
 use crate::coverage::Transition;
 use crate::encoding::{encode_segment_filled, segment_hash};
 use crate::index::check_requirement;
@@ -633,12 +633,12 @@ impl Owner {
         let Some(st) = self.serving() else {
             return;
         };
-        let Some((filled, hash, len)) = st
+        let Some((filled, hash, bytes)) = st
             .inflight
             .as_ref()
             .filter(|f| f.slot == slot)
             .and_then(|f| f.put.as_ref())
-            .map(|p| (p.filled.clone(), p.hash, p.bytes.len()))
+            .map(|p| (p.filled.clone(), p.hash, p.bytes.clone()))
         else {
             // Only our in-flight slot's put is ever issued, and only after it was encoded.
             debug_assert!(
@@ -678,7 +678,10 @@ impl Owner {
             self.ack(tag, outcome);
         }
         self.backoff.reset();
-        self.checkpoint_after_commit(len);
+        self.outbox.push_back(Output::Committed {
+            segment: slot,
+            bytes,
+        });
     }
 
     /// Acks every op of both batches, in-flight first, then building, each in arrival order:

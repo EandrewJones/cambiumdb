@@ -4,11 +4,13 @@
 //! tagged with a fresh `ReqId`, and the driver feeds every response back exactly once. Retries,
 //! backoff (via `Output::WakeAt`) and ambiguity resolution all happen here.
 //!
+//! After each segment that lands (its fence, a batch, or a predecessor's segment absorbed while
+//! fencing) it emits `Output::Committed` with the segment's bytes, for the compactor. The owner
+//! writes no checkpoints and removes nothing from storage: that is the compactor's job.
+//!
 //! Module layout: `state` holds the phases and their bookkeeping, `recovery` the S1-S4 logic,
 //! `commit` serving (S5-S8: group commit, blobs, acks, exactly-once), and `resolve` the slot
-//! rule shared by every segment put and the op deadlines (S9-S10), and `checkpoint` the
-//! checkpointer side machine (S11).
-mod checkpoint;
+//! rule shared by every segment put and the op deadlines (S9-S10).
 mod commit;
 mod recovery;
 mod resolve;
@@ -19,7 +21,6 @@ use crate::coverage::{Coverage, SlotCase, Transition};
 use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
-use checkpoint::Checkpointer;
 use state::{Pacing, Phase, Purpose, Timer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -66,6 +67,11 @@ pub enum Output {
     WakeAt(Instant),
     /// Something the driver should log; it changes nothing the owner does next.
     Notice(Notice),
+    /// Slot `segment` landed holding `bytes`: forwarded to the namespace's compactor.
+    Committed {
+        segment: SegNo,
+        bytes: bytes::Bytes,
+    },
 }
 
 /// A condition worth an operator's attention that the owner or the compactor handled on its
@@ -88,7 +94,7 @@ pub enum Notice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SkipKind {
     /// The listing named it but its Get returned nothing: it was deleted after the listing
-    /// (thinning by a live owner).
+    /// (thinning by a compactor).
     Missing,
     /// It was there but does not decode, fails its CRC, or does not match its key.
     Damaged,
@@ -140,7 +146,6 @@ pub struct Owner {
     open: BTreeSet<ClientTag>,
     /// `(received + op_deadline_us, tag)` in arrival order, hence in deadline order.
     deadlines: VecDeque<(Instant, ClientTag)>,
-    checkpointer: Checkpointer,
     /// Adaptive group commit's memory (`max_put_rate`, `target_ops_per_segment`).
     pacing: Pacing,
     /// Transitions, slot cases and outcomes reached (counted with the `coverage` feature).
@@ -219,7 +224,6 @@ impl Owner {
             queued_submits: VecDeque::new(),
             open: BTreeSet::new(),
             deadlines: VecDeque::new(),
-            checkpointer: Checkpointer::default(),
             pacing: Pacing::default(),
             coverage: Coverage::default(),
         }
@@ -415,13 +419,6 @@ impl Owner {
                     self.on_slot_read(s, got);
                 }
             }
-            (
-                Purpose::PutCkpt(_)
-                | Purpose::VerifyCkpt(_)
-                | Purpose::ListThin
-                | Purpose::DeleteCkpt(_),
-                resp,
-            ) => self.on_checkpoint_response(purpose, resp),
             (purpose, resp) if matches!(self.phase, Phase::Serving(_)) => {
                 self.on_serving_response(purpose, request, resp)
             }

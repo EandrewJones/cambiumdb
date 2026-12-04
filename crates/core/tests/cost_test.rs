@@ -1,5 +1,6 @@
 //! `cost_estimate` against the cost model (`docs/design/2026-12-03-cost-model.md`).
 
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::cost::{cost_estimate, BucketKind, CostBreakdown, CostInputs, Preset, Prices};
 use cambiumdb_core::types::OwnerConfig;
 
@@ -42,6 +43,7 @@ fn row(preset: Preset, bucket: BucketKind, ops_per_s: f64) -> CostInputs {
         bucket,
         prices: Prices::us_list_2026_12(bucket),
         owner: preset.owner_config(bucket),
+        checkpoint: preset.checkpoint_policy(),
         fallback_poll_us: Some(preset.fallback_poll_us()),
         compactor_memory_bytes: preset.compactor_memory_bytes(HOST_RAM_BYTES),
         log_retention: true,
@@ -200,7 +202,7 @@ fn idle_namespace_costs_its_fallback_poll() {
 fn opens_cost_their_requests() {
     let mut i = row(Preset::Balanced, BucketKind::Standard, 0.0);
     i.fallback_poll_us = None;
-    i.owner.checkpoint.max_segments = 200;
+    i.checkpoint.max_segments = 200;
     i.opens_per_month = 1.0;
     let one = cost_estimate(&i).opens;
     assert_within_5pct("one open", one, 0.000074);
@@ -214,6 +216,10 @@ fn balanced_preset_is_the_default() {
     for b in [BucketKind::Standard, BucketKind::Express] {
         assert_eq!(Preset::Balanced.owner_config(b), OwnerConfig::default());
     }
+    assert_eq!(
+        Preset::Balanced.checkpoint_policy(),
+        CheckpointPolicy::default()
+    );
     assert_eq!(Preset::Balanced.fallback_poll_us(), 300_000_000);
 }
 
@@ -224,15 +230,17 @@ fn presets_match_the_spec() {
     let lf_exp = Preset::LatencyFirst.owner_config(BucketKind::Express);
     assert_eq!((lf_exp.window_us, lf_exp.max_put_rate), (0, Some(140)));
     for c in [lf_std, lf_exp] {
-        assert_eq!(c.checkpoint.max_segments, 1_000);
-        assert_eq!(c.checkpoint.keep_checkpoints, 2);
         assert_eq!(c.op_retention_ms, 3_600_000);
     }
+    let lf = Preset::LatencyFirst.checkpoint_policy();
+    assert_eq!(lf.max_segments, 1_000);
+    assert_eq!(lf.keep_checkpoints, 2);
     let cf = Preset::CostFirst.owner_config(BucketKind::Express);
     assert_eq!(cf.window_us, 500_000);
-    assert_eq!(cf.checkpoint.ratio_permille, 1_000);
-    assert_eq!(cf.checkpoint.max_segments, 50_000);
-    assert_eq!(cf.checkpoint.keep_checkpoints, 1);
+    let cfp = Preset::CostFirst.checkpoint_policy();
+    assert_eq!(cfp.ratio_permille, 1_000);
+    assert_eq!(cfp.max_segments, 50_000);
+    assert_eq!(cfp.keep_checkpoints, 1);
     assert_eq!(cf.op_retention_ms, 600_000);
     assert_eq!(Preset::LatencyFirst.fallback_poll_us(), 60_000_000);
     assert_eq!(Preset::CostFirst.fallback_poll_us(), 3_600_000_000);

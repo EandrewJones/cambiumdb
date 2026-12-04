@@ -11,7 +11,8 @@ use std::cell::Cell;
 pub enum Mutation {
     /// Acks a batch's waiters as soon as its segment put is issued, before it is durable.
     AckBeforeDurable,
-    /// Writes checkpoints without the `outcomes` map (exactly-once state lost on recovery).
+    /// The compactor writes checkpoints without the `outcomes` map (exactly-once state lost on
+    /// recovery).
     CheckpointOmitsOutcomes,
     /// Issues the segment put alongside its blob puts instead of after them.
     SegmentBeforeBlobs,
@@ -25,8 +26,14 @@ pub enum Mutation {
     /// Skips admission's expiry check: an op id below the frozen cutoff is evaluated and
     /// logged instead of acked `Expired`.
     ExpiryIgnoredOnAdmit,
-    /// Thinning deletes every listed checkpoint, the newest included.
+    /// The compactor's thinning deletes every listed checkpoint, the newest included.
     ThinningDeletesNewest,
+    /// The compactor puts its checkpoint without listing `ckpt/` first, so a lagging one
+    /// writes behind a newer checkpoint.
+    CompactorSkipsListBeforeCheckpoint,
+    /// The compactor puts the summary before reading the checkpoint back, so a checkpoint that
+    /// did not read back intact can be eligible.
+    SummaryBeforeReadBack,
 }
 
 thread_local! {

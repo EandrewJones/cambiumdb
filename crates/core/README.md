@@ -1,6 +1,6 @@
 # cambiumdb-core
 
-Sans-IO core of the CambiumDB log engine. It holds the data model (paths, ops, requirements, outcomes), segment and checkpoint encoding, the pure `Index` with `replay`, the storage vocabulary (`StorageRequest` / `StorageResponse`) and the `Owner` state machine that does group commit, epoch fencing, ambiguity resolution and checkpointing.
+Sans-IO core of the CambiumDB log engine. It holds the data model (paths, ops, requirements, outcomes), segment and checkpoint encoding, the pure `Index` with `replay`, the storage vocabulary (`StorageRequest` / `StorageResponse`) the `Owner` state machine that does group commit, epoch fencing and ambiguity resolution, and the `Compactor` that follows the log and writes verified checkpoints, their summaries, and thins old checkpoints.
 
 The core does no I/O, reads no clock and uses no `rand`: the owner takes inputs and a caller-supplied `now`, and returns outputs. It compiles for `wasm32-unknown-unknown`. The async driver is in `cambiumdb-engine`; the deterministic simulator is in `cambiumdb-sim`.
 

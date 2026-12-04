@@ -111,23 +111,31 @@ impl Preset {
                     window_us,
                     max_put_rate,
                     op_retention_ms: 3_600_000,
-                    checkpoint: CheckpointPolicy {
-                        max_segments: 1_000,
-                        keep_checkpoints: 2,
-                        ..d.checkpoint
-                    },
                     ..d
                 }
             }
             Preset::CostFirst => OwnerConfig {
                 window_us: 500_000,
                 op_retention_ms: 600_000,
-                checkpoint: CheckpointPolicy {
-                    ratio_permille: 1_000,
-                    max_segments: 50_000,
-                    keep_checkpoints: 1,
-                    ..d.checkpoint
-                },
+                ..d
+            },
+        }
+    }
+
+    /// The compactor's checkpoint trigger and thinning for this preset.
+    pub fn checkpoint_policy(self) -> CheckpointPolicy {
+        let d = CheckpointPolicy::default();
+        match self {
+            Preset::Balanced => d,
+            Preset::LatencyFirst => CheckpointPolicy {
+                max_segments: 1_000,
+                keep_checkpoints: 2,
+                ..d
+            },
+            Preset::CostFirst => CheckpointPolicy {
+                ratio_permille: 1_000,
+                max_segments: 50_000,
+                keep_checkpoints: 1,
                 ..d
             },
         }
@@ -174,6 +182,8 @@ pub struct CostInputs {
     pub bucket: BucketKind,
     pub prices: Prices,
     pub owner: OwnerConfig,
+    /// The compactor's checkpoint trigger and thinning (`Preset::checkpoint_policy`).
+    pub checkpoint: CheckpointPolicy,
     /// `Some` when a compactor writes the checkpoints (PR 2): its fallback poll, µs. `None`
     /// models the owner checkpointing from its own index (no polls, no checkpoint GETs).
     pub fallback_poll_us: Option<u64>,
@@ -251,7 +261,7 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
     let retention_s = o.op_retention_ms as f64 / 1e3;
     let outcomes = (lambda * retention_s).min(o.max_outcomes as f64);
     let c = CHECKPOINT_BYTES_PER_PATH * paths + CHECKPOINT_BYTES_PER_OUTCOME * outcomes;
-    let cp = &o.checkpoint;
+    let cp = &i.checkpoint;
     let ratio = f64::from(cp.ratio_permille) / 1000.0;
     let segments_per_checkpoint = (ratio * c / segment)
         .max(cp.min_segments as f64)

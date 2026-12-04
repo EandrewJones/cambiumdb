@@ -2,7 +2,6 @@
 mod support;
 
 use bytes::Bytes;
-use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, segment_hash};
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
@@ -927,79 +926,6 @@ fn valid_checkpoint_with_wrong_chain_still_closes_corrupt() {
     );
     assert_eq!(owner.phase_name(), "closed");
     assert!(s.notices.is_empty(), "{:?}", s.notices);
-}
-
-fn put_op(n: u32) -> Op {
-    let mut id = [0xC0; 10];
-    id[..4].copy_from_slice(&n.to_le_bytes());
-    Op {
-        op_id: OpId::new(0, id),
-        origin: "test".into(),
-        requirements: BTreeMap::new(),
-        updates: BTreeMap::from([(
-            path("e"),
-            Update::Put {
-                content: Bytes::from_static(b"e1"),
-                metadata: Metadata::new(),
-            },
-        )]),
-        reads: BTreeMap::new(),
-    }
-}
-
-/// Recovers with `ckpt/1` good and `ckpt/3` corrupt or intact, commits one op, and returns
-/// whether a put to `ckpt/7` was issued.
-fn checkpoints_after_one_commit(ckpt3_corrupt: bool) -> bool {
-    let CkptFixture {
-        ck1, ck3, mut s, ..
-    } = ckpt_fixture();
-    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
-    let ck3 = encode_checkpoint(&ck3);
-    s.insert(
-        ckpt_key(3),
-        if ckpt3_corrupt {
-            flipped_last_byte(ck3)
-        } else {
-            ck3
-        },
-    );
-    let config = OwnerConfig {
-        op_deadline_us: u64::MAX,
-        checkpoint: CheckpointPolicy {
-            min_segments: 5,
-            max_segments: 5,
-            ..CheckpointPolicy::default()
-        },
-        ..OwnerConfig::default()
-    };
-    let mut owner = s.start(config, &ns(), US);
-    assert_serving(&owner, &s);
-    assert_eq!(owner.index().last_segment(), SegNo(6), "fence at slot 6");
-    s.submit(&mut owner, put_op(1), ClientTag(1));
-    s.run(&mut owner);
-    assert!(
-        matches!(
-            s.acks.as_slice(),
-            [(ClientTag(1), Outcome::Committed { .. })]
-        ),
-        "{:?}",
-        s.acks
-    );
-    assert_eq!(owner.index().last_segment(), SegNo(7), "commit at slot 7");
-    let any_ckpt_put = s.count_issued(
-        |r| matches!(r, StorageRequest::PutIfAbsent { key, .. } if key.as_str().contains("/ckpt/")),
-    );
-    let ckpt7_put = s.count_issued(|r| is_put_to(r, &ckpt_key(7)));
-    assert_eq!(any_ckpt_put, ckpt7_put, "only ckpt/7 is ever put");
-    ckpt7_put > 0
-}
-
-#[test]
-fn fallback_lengthens_tail_so_next_checkpoint_triggers_sooner() {
-    // Since ckpt/1 the tail is slots 2-7: 6 segments, at least 5.
-    assert!(checkpoints_after_one_commit(true));
-    // Control: since ckpt/3 the tail is slots 4-7: 4 segments, below 5.
-    assert!(!checkpoints_after_one_commit(false));
 }
 
 /// A Get other than `next_replay` is issued only while one largest-seen segment per outstanding

@@ -400,6 +400,8 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
             Output::Notice(Notice::CompactorReloaded { reason }) => {
                 tracing::warn!(%reason, "compactor reloaded its index")
             }
+            // No compactor is attached to the driver, so nothing writes checkpoints.
+            Output::Committed { .. } => {}
         }
         None
     }

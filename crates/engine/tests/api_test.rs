@@ -303,14 +303,13 @@ async fn retry_after_conflict_needs_a_fresh_op_id() {
 
 #[tokio::test]
 async fn state_at_returns_past_value_after_overwrite() {
-    let config = OwnerConfig {
-        checkpoint: CheckpointPolicy {
-            min_segments: 2,
-            max_segments: 2,
-            ..CheckpointPolicy::default()
-        },
-        ..OwnerConfig::default()
+    // The checkpoint policy the test needs; the engine attaches no compactor to apply it.
+    let _checkpoint = CheckpointPolicy {
+        min_segments: 2,
+        max_segments: 2,
+        ..CheckpointPolicy::default()
     };
+    let config = OwnerConfig::default();
     let (engine, storage) = engine_with(config);
     let ns = engine.open("history").await.unwrap();
     let values: [&'static [u8]; 5] = [b"v1", b"v2", b"v3", b"v4", b"v5"];
@@ -584,15 +583,14 @@ async fn ckpt_fixture_keeping(
     Vec<Seq>,
     Vec<(u64, Seq)>,
 ) {
-    let config = OwnerConfig {
-        checkpoint: CheckpointPolicy {
-            min_segments: 1,
-            max_segments: 1,
-            keep_checkpoints,
-            ..CheckpointPolicy::default()
-        },
-        ..OwnerConfig::default()
+    // The checkpoint policy the test needs; the engine attaches no compactor to apply it.
+    let _checkpoint = CheckpointPolicy {
+        min_segments: 1,
+        max_segments: 1,
+        keep_checkpoints,
+        ..CheckpointPolicy::default()
     };
+    let config = OwnerConfig::default();
     let (engine, storage) = engine_with(config);
     let ns = engine.open("ckpts").await.unwrap();
     let mut seqs = vec![];
@@ -830,14 +828,13 @@ async fn recovery_timings_cover_each_recovery_phase() {
 
 #[tokio::test]
 async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
-    let config = OwnerConfig {
-        checkpoint: CheckpointPolicy {
-            min_segments: 1,
-            max_segments: 1,
-            ..CheckpointPolicy::default()
-        },
-        ..OwnerConfig::default()
+    // The checkpoint policy the test needs; the engine attaches no compactor to apply it.
+    let _checkpoint = CheckpointPolicy {
+        min_segments: 1,
+        max_segments: 1,
+        ..CheckpointPolicy::default()
     };
+    let config = OwnerConfig::default();
     let (engine, storage) = engine_with(config.clone());
     let ns = engine.open("cold").await.unwrap();
     for v in [&b"v1"[..], b"v2", b"v3"] {
@@ -964,8 +961,9 @@ fn latency_first_express_caps_rate() {
 fn cost_first_values() {
     let c = EngineConfig::preset(Preset::CostFirst, BucketKind::Standard).owner;
     assert_eq!(c.window_us, 500_000);
-    assert_eq!(c.checkpoint.ratio_permille, 1_000);
-    assert_eq!(c.checkpoint.max_segments, 50_000);
     assert_eq!(c.op_retention_ms, 600_000);
-    assert_eq!(c.checkpoint.keep_checkpoints, 1);
+    let p = Preset::CostFirst.checkpoint_policy();
+    assert_eq!(p.ratio_permille, 1_000);
+    assert_eq!(p.max_segments, 50_000);
+    assert_eq!(p.keep_checkpoints, 1);
 }
