@@ -430,9 +430,13 @@ Predicted request cost per namespace-month, with $ per million ops in brackets:
 | Standard, latency-first | $13.0 ($4.96) | $470 ($1.79) | $506 ($0.19) | 36 ms | 0.65 s |
 | Standard, balanced | $12.5 ($4.76) | $219 ($0.83) | $258 ($0.10) | 60 to 75 ms | 6.3 s |
 | Standard, cost-first | $8.8 ($3.33) | $26 ($0.10) | $27 ($0.010) | 0.3 to 0.5 s | 31 s |
-| Express, latency-first | $3.0 ($1.14) | $245 ($0.93) | $453 ($0.17) | 8 ms | 0.17 s |
+| Express, latency-first | $3.0 ($1.14) | $257 ($0.98)¹ | $453 ($0.17) | 8 ms | 0.17 s |
 | Express, balanced | $2.8 ($1.08) | $50 ($0.19) | $65 ($0.025) | 35 to 58 ms | 1.6 s |
-| Express, cost-first | $2.0 ($0.75) | $6.3 ($0.024) | $10.3 ($0.004) | 0.3 to 0.5 s | 7.8 s |
+| Express, cost-first | $2.0 ($0.75) | $6.3 ($0.024) | $11.1 ($0.004)² | 0.3 to 0.5 s | 7.8 s |
+
+¹ Corrected 2026-12-04 from $245, which was below its own segment PUTs (k = 0.7 + e^−0.7 = 1.197, so 83.6 PUT/s, $248); checkpoint upload bytes add $7.
+
+² Corrected 2026-12-04 from $10.3, which left out the compactor's two GETs of each 15 MB checkpoint (the transient build of §5.2 and the spec's read-back): 1.3 TB a month of retrieval, $0.80.
 
 - An idle open namespace adds $0.0175 (latency-first), $0.0035 (balanced) or $0.0003 (cost-first) per month on Standard, from the fallback poll.
 - At λ = 1/s no preset gets far from one PUT per op. Only `target_ops_per_segment` with W_max ≥ 1 s moves that point, and it costs about a second of latency.
