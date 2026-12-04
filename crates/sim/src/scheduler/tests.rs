@@ -243,3 +243,108 @@ fn classify_names_the_key() {
     assert_eq!(classify(&k("ns/sim/blob/abcd")), (KeyClass::Blob, None));
     assert_eq!(classify(&k("k/3")), (KeyClass::Other, None));
 }
+
+/// Puts the same checkpoint key twice in a row: the second put only once the first replied.
+struct CkptTwice {
+    out: VecDeque<Output>,
+}
+
+const CKPT_KEY: &str = "ns/sim/ckpt/00000000000000000001";
+
+impl StateMachine for CkptTwice {
+    fn handle(&mut self, input: Input, _now: Instant) {
+        let put = |req| Output::Storage {
+            req: ReqId(req),
+            request: StorageRequest::PutIfAbsent {
+                key: Key::new(CKPT_KEY.to_owned()).unwrap(),
+                bytes: Bytes::from(vec![1u8; 8]),
+            },
+        };
+        match input {
+            Input::Submit { .. } => self.out.push_back(put(1)),
+            Input::Storage { req: ReqId(1), .. } => self.out.push_back(put(2)),
+            _ => {}
+        }
+    }
+    fn poll(&mut self) -> Option<Output> {
+        self.out.pop_front()
+    }
+}
+
+/// A one-submission run of `CkptTwice` that forces `corrupt_checkpoint` on its `nth` put.
+fn ckpt_twice(nth: u32) -> Sim<CkptTwice> {
+    let mk = |_: Instant, _: &mut ChaCha8Rng| {
+        (
+            CkptTwice {
+                out: VecDeque::new(),
+            },
+            vec![],
+        )
+    };
+    let o = RequestMatch::Nth {
+        owner: None,
+        class: KeyClass::Ckpt,
+        op: ReqOp::Put,
+        nth,
+    };
+    let mut sim = Sim::build(
+        cfg(1, 1),
+        mk,
+        None,
+        true,
+        vec![(0, o, ForcedFault::CorruptCheckpoint { byte: 0 })],
+    );
+    sim.run();
+    sim
+}
+
+#[test]
+fn forced_corrupt_checkpoint_applies_when_it_damages() {
+    let mut sim = ckpt_twice(0);
+    assert_eq!(sim.storage().corrupted().len(), 1);
+    let events = sim.take_events();
+    // Applied when the damaged put lands, right after its reply.
+    let at = events
+        .iter()
+        .position(|e| *e == Event::OverrideApplied { index: 0 })
+        .expect("override_applied");
+    assert!(matches!(
+        events[at - 1],
+        Event::Reply {
+            req: 1,
+            created: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        sim.override_status()[..],
+        [OverrideStatus {
+            index: 0,
+            state: OverrideState::Applied { .. }
+        }]
+    ));
+}
+
+#[test]
+fn forced_corrupt_checkpoint_on_existing_key_is_inapplicable() {
+    let mut sim = ckpt_twice(1);
+    assert!(sim.storage().corrupted().is_empty());
+    let events = sim.take_events();
+    // The request still went out forced, but nothing was damaged, so nothing applied.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RequestSent {
+            req: 2,
+            forced: true,
+            ..
+        }
+    )));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::OverrideApplied { .. })));
+    let status = sim.override_status();
+    assert!(
+        matches!(&status[..], [OverrideStatus { index: 0, state: OverrideState::Inapplicable { why, .. } }] if why == "the checkpoint already existed"),
+        "{status:?}"
+    );
+}

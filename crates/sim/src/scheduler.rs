@@ -101,8 +101,8 @@ enum EventKind {
         request: StorageRequest,
         fault: Fault,
         start: Instant,
-        /// A scenario override set `fault`.
-        forced: bool,
+        /// The scenario index of the override that set `fault`, if one did.
+        forced: Option<usize>,
     },
     /// An input held back while its owner was paused, delivered when it resumes.
     Deliver(Input),
@@ -184,6 +184,9 @@ struct RequestOverride {
     matcher: RequestMatch,
     force: ForcedFault,
     state: OverrideState,
+    /// Matched by a forced `corrupt_checkpoint` put still in flight: it no longer matches
+    /// anything, and its state is decided when the put completes.
+    awaiting: bool,
 }
 
 /// Builds a machine at the given time, drawing any randomness it needs (such as a fresh
@@ -304,7 +307,16 @@ impl<M: StateMachine> Sim<M> {
             issued_by_slot: BTreeMap::new(),
             issued_all: BTreeMap::new(),
         };
-        sim.set_request_overrides(request_overrides);
+        sim.request_overrides = request_overrides
+            .into_iter()
+            .map(|(index, matcher, force)| RequestOverride {
+                index,
+                matcher,
+                force,
+                state: OverrideState::Pending,
+                awaiting: false,
+            })
+            .collect();
         let primary = sim.start_owner_as(Instant(0), StartCause::Initial);
         let last_at = submissions.iter().map(|s| s.at.0).max().unwrap_or(0);
         for s in submissions {
@@ -358,6 +370,11 @@ impl<M: StateMachine> Sim<M> {
     /// its pending ticks and the responses to its in-flight requests are discarded. In-flight
     /// puts still take effect. Its unacked submissions are lost, and retried if configured.
     pub fn crash(&mut self, owner: usize, now: Instant) {
+        self.crash_as(owner, now, false);
+    }
+
+    /// `crash`, recorded as forced by a scenario or not.
+    fn crash_as(&mut self, owner: usize, now: Instant, forced: bool) {
         self.now = self.now.max(now);
         let slot = &mut self.machines[owner];
         let Some(machine) = slot.machine.take() else {
@@ -367,10 +384,7 @@ impl<M: StateMachine> Sim<M> {
         let open = std::mem::take(&mut slot.open);
         self.dead.push(machine);
         self.crashes += 1;
-        self.emit(|| Event::Crashed {
-            owner,
-            forced: false,
-        });
+        self.emit(|| Event::Crashed { owner, forced });
         for tag in open {
             self.lose(tag);
         }
@@ -497,7 +511,7 @@ impl<M: StateMachine> Sim<M> {
                         due: q.time,
                         stale: self.machines[q.owner].generation != q.generation,
                         fault: *fault,
-                        forced: *forced,
+                        forced: forced.is_some(),
                     },
                 )),
                 _ => None,
@@ -505,21 +519,6 @@ impl<M: StateMachine> Sim<M> {
             .collect();
         out.sort_by_key(|(seq, p)| (p.due, *seq));
         out.into_iter().map(|(_, p)| p).collect()
-    }
-
-    /// Forces the faults of the requests these match, each `(scenario index, match, fault)`.
-    /// Replaces any earlier list; only requests issued afterwards are matched (and counted
-    /// for `nth`), so it belongs before the first owner starts, as `build` does.
-    pub(crate) fn set_request_overrides(&mut self, v: Vec<(usize, RequestMatch, ForcedFault)>) {
-        self.request_overrides = v
-            .into_iter()
-            .map(|(index, matcher, force)| RequestOverride {
-                index,
-                matcher,
-                force,
-                state: OverrideState::Pending,
-            })
-            .collect();
     }
 
     /// Where each request override stands, in list order.
@@ -535,7 +534,8 @@ impl<M: StateMachine> Sim<M> {
 
     /// Counts a request just issued by `owner`, then applies the first pending override that
     /// matches it, if any, to `issued`. The draws are already made: only the outcome changes.
-    /// Returns the override's scenario index when it applied.
+    /// Returns the override's scenario index when it set the fault. A forced
+    /// `corrupt_checkpoint` is not yet applied then: [`Self::settle_corrupt`] decides it.
     fn force_request(
         &mut self,
         owner: usize,
@@ -557,8 +557,12 @@ impl<M: StateMachine> Sim<M> {
         let sim_step = self.steps;
         let o = self.request_overrides.iter_mut().find(|o| {
             o.state == OverrideState::Pending
+                && !o.awaiting
                 && match o.matcher {
-                    RequestMatch::Req { owner: o, req: r } => (o, r) == (owner, req.0),
+                    RequestMatch::Req {
+                        owner: want_owner,
+                        req: want_req,
+                    } => (want_owner, want_req) == (owner, req.0),
                     RequestMatch::Nth {
                         owner: slot,
                         class: c,
@@ -577,7 +581,11 @@ impl<M: StateMachine> Sim<M> {
             Ok((fault, latency_us)) => {
                 issued.fault = fault;
                 issued.latency_us = latency_us;
-                o.state = OverrideState::Applied { sim_step };
+                if matches!(fault, Fault::CorruptCheckpoint { .. }) {
+                    o.awaiting = true;
+                } else {
+                    o.state = OverrideState::Applied { sim_step };
+                }
                 Some(o.index)
             }
             Err(why) => {
@@ -585,6 +593,66 @@ impl<M: StateMachine> Sim<M> {
                 None
             }
         }
+    }
+
+    /// Decides the forced `corrupt_checkpoint` of scenario override `index` once its put
+    /// completed: applied if the put stored damaged bytes, otherwise inapplicable, since
+    /// nothing was damaged.
+    fn settle_corrupt(&mut self, index: usize, damaged: bool, empty: bool) {
+        let sim_step = self.steps;
+        let Some(o) = self
+            .request_overrides
+            .iter_mut()
+            .find(|o| o.index == index && o.awaiting)
+        else {
+            return;
+        };
+        o.awaiting = false;
+        o.state = if damaged {
+            OverrideState::Applied { sim_step }
+        } else {
+            let why = if empty {
+                "the checkpoint was empty"
+            } else {
+                "the checkpoint already existed"
+            };
+            OverrideState::Inapplicable {
+                sim_step,
+                why: why.to_owned(),
+            }
+        };
+        if damaged {
+            self.emit(|| Event::OverrideApplied { index });
+        }
+    }
+
+    /// A scenario's forced crash: crashes `owner` and starts a replacement, as a random crash
+    /// does. Errors, changing nothing, when the slot has no machine or has closed. A paused
+    /// owner can be crashed.
+    pub(crate) fn force_crash(&mut self, owner: usize) -> Result<(), &'static str> {
+        let slot = self.machines.get(owner).ok_or("no such owner")?;
+        if slot.machine.is_none() || slot.closed {
+            return Err("not live");
+        }
+        let now = self.now;
+        self.crash_as(owner, now, true);
+        self.start_owner_as(now, StartCause::Restart);
+        Ok(())
+    }
+
+    /// A scenario's forced pause: freezes `owner` for `for_us` and starts a replacement, as a
+    /// random pause does, except that the owner need not be idle and no duration is drawn.
+    /// Inputs that reach it while frozen, replies to requests in flight included, are held
+    /// until it resumes. Errors, changing nothing, unless the slot is live and unpaused.
+    pub(crate) fn force_pause(&mut self, owner: usize, for_us: u64) -> Result<(), &'static str> {
+        if owner >= self.machines.len() {
+            return Err("no such owner");
+        }
+        if !self.is_live(owner) {
+            return Err("not live");
+        }
+        self.pause_until(owner, Instant(self.now.0.saturating_add(for_us)), true);
+        Ok(())
     }
 
     /// Submissions that never got an ack so far.
@@ -685,14 +753,19 @@ impl<M: StateMachine> Sim<M> {
             n => idle[(self.rng.next_u64() % n as u64) as usize],
         };
         let until = Instant(self.now.0 + PAUSE_MIN_US + self.rng.next_u64() % PAUSE_SPREAD_US);
-        self.machines[victim].paused_until = Some(until);
+        self.pause_until(victim, until, false);
+    }
+
+    /// Freezes `owner` until `until`, schedules its resumption and starts a replacement.
+    fn pause_until(&mut self, owner: usize, until: Instant, forced: bool) {
+        self.machines[owner].paused_until = Some(until);
         self.pauses += 1;
         self.emit(|| Event::Paused {
-            owner: victim,
+            owner,
             until_us: until.0,
-            forced: false,
+            forced,
         });
-        self.schedule(victim, until, EventKind::Resume);
+        self.schedule(owner, until, EventKind::Resume);
         let now = self.now;
         self.start_owner_as(now, StartCause::PauseReplacement);
     }
@@ -814,10 +887,19 @@ impl<M: StateMachine> Sim<M> {
                 request,
                 fault,
                 start,
-                forced: _,
+                forced,
             } => {
                 // The storage effect happens whether or not the requester is still alive.
                 self.machines[owner].inflight = self.machines[owner].inflight.saturating_sub(1);
+                let corrupt = match (&request, forced, fault) {
+                    (
+                        StorageRequest::PutIfAbsent { bytes, .. },
+                        Some(index),
+                        Fault::CorruptCheckpoint { .. },
+                    ) => Some((index, bytes.is_empty())),
+                    _ => None,
+                };
+                let damaged_before = self.storage.fault_counts().corrupt_checkpoint;
                 let created = match &request {
                     StorageRequest::PutIfAbsent { key, .. } if !self.storage.contains(key) => {
                         Some(key.clone())
@@ -829,6 +911,7 @@ impl<M: StateMachine> Sim<M> {
                     .then(|| request_key(&request).as_str().to_owned());
                 let resp = self.storage.complete(request, fault, start, now);
                 let created = created.filter(|k| self.storage.contains(k));
+                let damaged = self.storage.fault_counts().corrupt_checkpoint > damaged_before;
                 let delivered = current(self);
                 self.emit(|| Event::Reply {
                     owner,
@@ -843,6 +926,9 @@ impl<M: StateMachine> Sim<M> {
                         let r = m.on_landed(&key, &self.storage, start, now);
                         self.observe(r);
                     }
+                }
+                if let Some((index, empty)) = corrupt {
+                    self.settle_corrupt(index, damaged, empty);
                 }
                 if !delivered {
                     return;
@@ -918,8 +1004,7 @@ impl<M: StateMachine> Sim<M> {
             match out {
                 Output::Storage { req, request } => {
                     let mut issued = self.storage.issue(&mut self.rng, &request);
-                    let applied = self.force_request(owner, req, &request, &mut issued);
-                    let forced = applied.is_some();
+                    let forced = self.force_request(owner, req, &request, &mut issued);
                     let at = Instant(self.now.0 + issued.latency_us);
                     self.machines[owner].inflight += 1;
                     self.emit(|| {
@@ -942,10 +1027,14 @@ impl<M: StateMachine> Sim<M> {
                             bytes,
                             due_us: at.0,
                             planned_fault: FaultName::from(issued.fault),
-                            forced,
+                            forced: forced.is_some(),
                         }
                     });
-                    if let Some(index) = applied {
+                    // A forced corrupt checkpoint applies when its put lands damaged.
+                    if let (Some(index), false) = (
+                        forced,
+                        matches!(issued.fault, Fault::CorruptCheckpoint { .. }),
+                    ) {
                         self.emit(|| Event::OverrideApplied { index });
                     }
                     self.schedule(

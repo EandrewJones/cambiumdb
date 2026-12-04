@@ -83,7 +83,8 @@ pub struct Issued {
     pub fault: Fault,
 }
 
-/// How many of each fault the model has injected, counted when the request completes.
+/// How many of each fault the model has injected, counted when the request completes. Faults
+/// a scenario forced count too: the model cannot tell them from drawn ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FaultCounts {
     pub put_lands_but_ambiguous: u64,

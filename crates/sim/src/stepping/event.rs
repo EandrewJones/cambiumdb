@@ -195,6 +195,9 @@ pub enum Event {
     Resumed {
         owner: usize,
     },
+    /// Scenario override `index` became `applied`, right after the events it caused: a forced
+    /// request fault after its `request_sent` (a `corrupt_checkpoint` after the `reply` of
+    /// the put it damaged), a forced crash or pause after the replacement's start.
     OverrideApplied {
         index: usize,
     },

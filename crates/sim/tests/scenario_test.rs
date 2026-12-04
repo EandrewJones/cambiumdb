@@ -4,7 +4,8 @@ use cambiumdb_sim::real::RealRun;
 use cambiumdb_sim::real::{sim_config, FaultProfile};
 use cambiumdb_sim::scenario::{Scenario, DEFAULT_STALL_US};
 use cambiumdb_sim::stepping::{
-    AckOutcome, Event, KeyClass, OverrideState, ReplyResult, ReqOp, Run, Snapshot, Step,
+    AckOutcome, Event, KeyClass, OverrideState, OwnerStatus, ReplyResult, ReqOp, Run, Snapshot,
+    StartCause, Step,
 };
 
 fn parse(text: &str) -> Scenario {
@@ -74,6 +75,22 @@ fn rejects_bad_scenarios() {
         r#"{"schema":1,"run":{"seed":1},"overrides":[{"when":{"phase":{"owner":0,"is":"fencing"}},"crash":{"owner":0}}]}"#,
         "fencing",
     );
+    rejects(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"when":{"step":3},"crash":{"owner":0},"pause":{"owner":0,"for_us":1}}]}"#,
+        "exactly one",
+    );
+    rejects(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"when":{"step":3}}]}"#,
+        "exactly one",
+    );
+    rejects(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"request":{"class":"log","op":"put","nth":0},"force":"transient","stall_us":5}]}"#,
+        "stall_us",
+    );
+    rejects(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"request":{"class":"log","op":"put","nth":0},"force":"stall","byte":5}]}"#,
+        "byte",
+    );
 }
 
 #[test]
@@ -136,10 +153,15 @@ fn rejects_rates_outside_unit_interval() {
 
 /// A seed-only scenario with `ops: 20`, nothing random, and `overrides` (a JSON array).
 fn forced(faults: &str, overrides: serde_json::Value) -> Scenario {
+    forced_seed(1, faults, overrides)
+}
+
+/// As [`forced`], with another seed.
+fn forced_seed(seed: u64, faults: &str, overrides: serde_json::Value) -> Scenario {
     let json = serde_json::json!({
         "schema": 1,
         "run": {
-            "seed": 1,
+            "seed": seed,
             "faults": faults,
             "ops": 20,
             "crash_rate": 0.0,
@@ -406,5 +428,242 @@ fn draws_do_not_move() {
         };
         assert_eq!(took(&got[at]), took(&sent[at]) + extra, "{force}");
         assert_eq!(d.applied_events(), vec![0], "{force}");
+        if force == "none" {
+            // The drawn fault was none too, so forcing none changes nothing but the flag and
+            // the override's own event.
+            let unforced: Vec<Event> = d
+                .events()
+                .filter(|e| !matches!(e, Event::OverrideApplied { .. }))
+                .cloned()
+                .map(|mut e| {
+                    if let Event::RequestSent { forced, .. } = &mut e {
+                        *forced = false;
+                    }
+                    e
+                })
+                .collect();
+            let want: Vec<Event> = plain.events().cloned().collect();
+            assert_eq!(unforced, want);
+            assert_eq!(d.real.fingerprint(), plain.real.fingerprint());
+        }
+    }
+}
+
+// Forced crashes and pauses.
+
+#[test]
+fn forced_crash_at_step() {
+    // Seed 5's main run lasts past step 30, so the crash lands before the final owner starts.
+    let d = run_all(forced_seed(
+        5,
+        "standard",
+        serde_json::json!([{"when": {"step": 30}, "crash": {"owner": 0}}]),
+    ));
+    let step = d
+        .steps
+        .iter()
+        .find(|s| s.sim_step == 30)
+        .expect("the run reaches step 30");
+    assert!(
+        step.events.contains(&Event::Crashed {
+            owner: 0,
+            forced: true
+        }),
+        "{step:?}"
+    );
+    assert!(
+        step.events.iter().any(|e| matches!(
+            e,
+            Event::OwnerStarted {
+                cause: StartCause::Restart,
+                ..
+            }
+        )),
+        "{step:?}"
+    );
+    assert!(step.events.contains(&Event::OverrideApplied { index: 0 }));
+    assert_eq!(d.statuses(), vec![OverrideState::Applied { sim_step: 30 }]);
+    assert_eq!(d.real.report.crashes, 1);
+    d.real.check().expect("invariants hold");
+}
+
+/// A zombie run whose owner 0 has a request in flight at the end of the step that first
+/// leaves it serving, replying within 20 s (most runs have none then), with `overrides`.
+fn inflight_at_serving(overrides: serde_json::Value) -> Scenario {
+    let json = serde_json::json!({
+        "schema": 1,
+        "run": {"seed": 91, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
+        "overrides": overrides,
+    });
+    parse(&json.to_string())
+}
+
+#[test]
+fn forced_pause_with_inflight_holds_replies() {
+    // First, without the override: owner 0 has requests in flight when it starts serving.
+    let mut run = Run::new(inflight_at_serving(serde_json::json!([])));
+    let serving = loop {
+        let step = run.step().expect("owner 0 reaches serving");
+        if step
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::PhaseChanged { owner: 0, to, .. } if to == "serving"))
+        {
+            break step;
+        }
+    };
+    let inflight = run.snapshot().owners[0].inflight;
+    assert!(inflight > 0, "no requests in flight at {serving:?}");
+
+    let d = run_all(inflight_at_serving(
+        serde_json::json!([{"when": {"phase": {"owner": 0, "is": "serving"}}, "pause": {"owner": 0, "for_us": 20_000_000}}]),
+    ));
+    let at = d
+        .steps
+        .iter()
+        .position(|s| {
+            s.sim_step == serving.sim_step
+                && s.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Paused {
+                            owner: 0,
+                            forced: true,
+                            ..
+                        }
+                    )
+                })
+        })
+        .expect("the pause lands on the step that leaves owner 0 serving");
+    let until = d.steps[at]
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Paused {
+                owner: 0, until_us, ..
+            } => Some(*until_us),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(until, d.steps[at].now_us + 20_000_000);
+    assert!(d.steps[at].events.iter().any(|e| matches!(
+        e,
+        Event::OwnerStarted {
+            cause: StartCause::PauseReplacement,
+            ..
+        }
+    )));
+    let later: Vec<&Event> = d.steps[at + 1..].iter().flat_map(|s| &s.events).collect();
+    // A reply to a request in flight when the pause landed (a paused owner issues nothing) is
+    // held, not delivered.
+    let held = later
+        .windows(2)
+        .position(|w| {
+            matches!(
+                w,
+                [
+                    Event::Reply {
+                        owner: 0,
+                        delivered: true,
+                        ..
+                    },
+                    Event::Held { owner: 0, until_us },
+                ] if *until_us == until
+            )
+        })
+        .expect("a reply to owner 0 is held");
+    let resumed = later
+        .iter()
+        .position(|e| matches!(e, Event::Resumed { owner: 0 }))
+        .expect("owner 0 resumes");
+    assert!(resumed > held);
+    assert!(matches!(d.statuses()[..], [OverrideState::Applied { .. }]));
+    assert_eq!(d.real.report.pauses, 1);
+    d.real.check().expect("invariants hold");
+}
+
+#[test]
+fn action_on_dead_owner_inapplicable() {
+    let d = run_all(forced(
+        "standard",
+        serde_json::json!([
+            {"when": {"step": 10}, "crash": {"owner": 0}},
+            {"when": {"step": 20}, "crash": {"owner": 0}},
+            {"when": {"step": 25}, "pause": {"owner": 0, "for_us": 1000}},
+        ]),
+    ));
+    let s = d.statuses();
+    assert_eq!(s[0], OverrideState::Applied { sim_step: 10 });
+    for st in &s[1..] {
+        assert!(
+            matches!(st, OverrideState::Inapplicable { why, .. } if why == "not live"),
+            "{s:?}"
+        );
+    }
+    assert_eq!(d.applied_events(), vec![0]);
+    assert_eq!(d.snap.owners[0].status, OwnerStatus::Crashed);
+    d.real.check().expect("invariants hold");
+}
+
+#[test]
+fn request_and_action_statuses_merge_in_list_order() {
+    let d = run_all(forced(
+        "standard",
+        serde_json::json!([
+            {"when": {"step": 10}, "crash": {"owner": 0}},
+            {"request": {"class": "epoch", "op": "list", "nth": 9999}, "force": "transient"},
+            {"when": {"step": 99999999}, "crash": {"owner": 0}},
+        ]),
+    ));
+    assert_eq!(
+        d.statuses(),
+        vec![
+            OverrideState::Applied { sim_step: 10 },
+            OverrideState::Pending,
+            OverrideState::Pending,
+        ]
+    );
+    let real: Vec<OverrideState> = d.real.overrides.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(real, d.statuses());
+}
+
+fn example(name: &str) -> Scenario {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/scenarios")
+        .join(name);
+    parse(&std::fs::read_to_string(path).unwrap())
+}
+
+#[test]
+fn scenario_runs_are_reproducible() {
+    let a = run_all(example("pause-before-fence.json"));
+    let b = run_all(example("pause-before-fence.json"));
+    assert_eq!(a.steps, b.steps);
+    assert_eq!(a.real.fingerprint(), b.real.fingerprint());
+    // The quiet path gives the same run.
+    let quiet = Run::new(example("pause-before-fence.json")).finish();
+    assert_eq!(quiet.fingerprint(), a.real.fingerprint());
+    assert_eq!(quiet.overrides, a.real.overrides);
+}
+
+#[test]
+fn example_files_apply() {
+    for name in [
+        "ambiguous-put.json",
+        "corrupt-checkpoint.json",
+        "pause-before-fence.json",
+    ] {
+        let s = example(name);
+        let n = s.overrides.len();
+        let d = run_all(s);
+        assert_eq!(d.statuses().len(), n, "{name}");
+        assert!(
+            d.statuses()
+                .iter()
+                .all(|s| matches!(s, OverrideState::Applied { .. })),
+            "{name}: {:?}",
+            d.statuses()
+        );
+        d.real.check().unwrap_or_else(|v| panic!("{name}: {v:?}"));
     }
 }

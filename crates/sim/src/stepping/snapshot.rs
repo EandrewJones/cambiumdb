@@ -181,7 +181,16 @@ pub struct OverrideStatus {
     pub state: OverrideState,
 }
 
-/// `pending` (never matched), `applied` or `inapplicable`, tagged with `"state"`.
+/// `pending`, `applied` or `inapplicable`, tagged with `"state"`. Each carries the scheduler
+/// step at which it was decided.
+///
+/// `applied` means the override did what it says: a forced crash or pause took effect; a
+/// forced request fault was given to the matched request as it was issued (its outcome is
+/// then fixed), except `corrupt_checkpoint`, which is applied only when its put lands and
+/// stores damaged bytes. `inapplicable` means it fired or matched but could not do that (the
+/// owner was not live, the request was of the wrong kind, the checkpoint already existed),
+/// with `why`. `pending` means neither yet: never fired or matched, or a matched
+/// `corrupt_checkpoint` put still in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum OverrideState {
@@ -368,7 +377,7 @@ impl Run {
                 }),
                 end: b.end.clone().unwrap_or(EndCheck::Pending),
             },
-            overrides: self.sim.override_status(),
+            overrides: self.override_status(),
         }
     }
 

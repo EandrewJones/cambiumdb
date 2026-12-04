@@ -14,7 +14,7 @@ pub use snapshot::{
 
 use crate::invariants::LogChecker;
 use crate::real::{check_parts, namespace, RealRun};
-use crate::scenario::{Override, Scenario};
+use crate::scenario::{Action, Override, Scenario, Trigger};
 use crate::scheduler::{Sim, SimReport};
 use cambiumdb_core::owner::Owner;
 use cambiumdb_core::types::{InstanceId, Instant};
@@ -42,6 +42,17 @@ pub struct Run {
     report: Option<SimReport>,
     /// What the events taught it, for [`Run::snapshot`].
     book: snapshot::Book,
+    /// The scenario's forced crashes and pauses, in list order.
+    actions: Vec<ActionOverride>,
+}
+
+/// A scenario's forced crash or pause, and where it stands.
+struct ActionOverride {
+    /// Its position in the scenario's override list.
+    index: usize,
+    when: Trigger,
+    action: Action,
+    state: OverrideState,
 }
 
 impl Run {
@@ -61,15 +72,21 @@ impl Run {
             owner,
             overrides,
         } = scenario;
-        // Request overrides are the scheduler's to match; forced crashes and pauses come later.
-        let requests = overrides
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, o)| match o {
-                Override::Request { matcher, force } => Some((i, matcher, force)),
-                Override::Action { .. } => None,
-            })
-            .collect();
+        // Request overrides are the scheduler's to match; forced crashes and pauses are the
+        // run's to fire between steps.
+        let mut requests = Vec::new();
+        let mut actions = Vec::new();
+        for (index, o) in overrides.into_iter().enumerate() {
+            match o {
+                Override::Request { matcher, force } => requests.push((index, matcher, force)),
+                Override::Action { when, action } => actions.push(ActionOverride {
+                    index,
+                    when,
+                    action,
+                    state: OverrideState::Pending,
+                }),
+            }
+        }
         let instances = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::clone(&instances);
         let sim = Sim::build(
@@ -95,6 +112,7 @@ impl Run {
             final_start: Instant(0),
             report: None,
             book: snapshot::Book::default(),
+            actions,
         };
         // The initial owner's starting phase; its `owner_started` is already recorded.
         run.phase_changes();
@@ -111,6 +129,7 @@ impl Run {
                 if self.sim.advance() {
                     events = self.sim.take_events();
                     events.extend(self.phase_changes());
+                    self.fire_actions(&mut events);
                 } else {
                     // Whatever stopped the main run, the final owner recovers on what it left.
                     let reason = if self.sim.violation().is_some() {
@@ -136,6 +155,7 @@ impl Run {
                 if self.sim.advance() {
                     events = self.sim.take_events();
                     events.extend(self.phase_changes());
+                    self.fire_actions(&mut events);
                 } else {
                     let report = self.sim.report();
                     // Off, nobody reads the result; `RealRun::check` runs it on demand.
@@ -180,7 +200,7 @@ impl Run {
         self.sim.set_recording(false);
         while self.step().is_some() {}
         let instances = self.instances.borrow().clone();
-        let overrides = self.sim.override_status();
+        let overrides = self.override_status();
         RealRun {
             report: self.report.expect("a finished run has its report"),
             sim: self.sim,
@@ -188,6 +208,65 @@ impl Run {
             final_owner: self.final_owner,
             final_start: self.final_start,
             overrides,
+        }
+    }
+
+    /// Every scenario override's status, request and action ones together, in list order.
+    pub(crate) fn override_status(&self) -> Vec<OverrideStatus> {
+        let mut all = self.sim.override_status();
+        all.extend(self.actions.iter().map(|a| OverrideStatus {
+            index: a.index,
+            state: a.state.clone(),
+        }));
+        all.sort_by_key(|o| o.index);
+        all
+    }
+
+    /// Fires the pending forced crashes and pauses whose trigger the step just taken (and its
+    /// random draws) met, in list order, appending what they caused to `events`.
+    ///
+    /// A phase trigger reads each slot's phase from its machine, the same source as the phase
+    /// diffs, not their cache: that cache is kept only while events are on, and a run must
+    /// fire the same actions with events off.
+    fn fire_actions(&mut self, events: &mut Vec<Event>) {
+        let sim_step = self.sim.steps();
+        for i in 0..self.actions.len() {
+            let a = &self.actions[i];
+            if a.state != OverrideState::Pending {
+                continue;
+            }
+            let fire = match &a.when {
+                Trigger::Step(n) => sim_step >= *n,
+                Trigger::Phase { owner, is } => {
+                    *owner < self.sim.owner_count()
+                        && self
+                            .sim
+                            .machine(*owner)
+                            .is_some_and(|m| m.phase_name() == is)
+                }
+            };
+            if !fire {
+                continue;
+            }
+            let done = match a.action {
+                Action::Crash { owner } => self.sim.force_crash(owner),
+                Action::Pause { owner, for_us } => self.sim.force_pause(owner, for_us),
+            };
+            let index = a.index;
+            self.actions[i].state = match done {
+                Ok(()) => OverrideState::Applied { sim_step },
+                Err(why) => OverrideState::Inapplicable {
+                    sim_step,
+                    why: why.to_owned(),
+                },
+            };
+            if done.is_ok() && self.recording {
+                events.extend(self.sim.take_events());
+                events.push(Event::OverrideApplied { index });
+                // Starts the replacement's phase record; a crashed or paused slot's phase
+                // does not move.
+                events.extend(self.phase_changes());
+            }
         }
     }
 
