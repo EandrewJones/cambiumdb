@@ -394,7 +394,7 @@ This scales linearly in n. With 10,000 idle open namespaces the 1 s poll costs $
 | knob | unit | default | exists | trades | effect | safe range |
 |---|---|---|---|---|---|---|
 | `window_us` (W) | µs | 10,000 | yes (owner) | latency for PUT cost | k = 1 + λW; PUT/s ≤ 1/max(W, L); ack +≈ W | 0 on Express only with `max_put_rate`; 5 ms to 1 s |
-| `max_put_rate` | segments/s per namespace | none | **new** | latency under load for a hard cost cap | effective W = max(W, 1/rate); cost ≤ rate × p_put × 2.628e6 per month | 1 to 100 |
+| `max_put_rate` | segments/s per namespace | none | **new** | latency under load for a hard cost cap | freezes are at least max(L, 1/rate) apart, measured from the last freeze, so a lone op is not delayed; PUT/s ≤ 1/max(W, L, 1/rate); cost ≤ rate × p_put × 2.628e6 per month | 1 to 100 |
 | `target_ops_per_segment` | ops | none | **new** | latency at low load for cost | adaptive W = clamp(k_target/λ̂, W, W_max): waits only when ops are arriving | 1 to 100, with W_max ≤ 1 s |
 | `max_batch_bytes`, `max_batch_ops` | B, ops | 8 MiB, 10,000 | yes | segment size against put latency | caps k; rarely binds below 5,000 ops/s | as today |
 | `inline_threshold` | B | 16 KiB | yes | blob PUTs and ack latency against segment size and pinned dead bytes | each value over it is +1 PUT and +L | 16 KiB to 1 MiB |
@@ -419,24 +419,33 @@ Workload for the predictions: P = 100,000 live paths, 200 B values, Poisson arri
 
 | preset | settings |
 |---|---|
-| **latency-first** | W = 10 ms on Standard, W = 0 on Express; K = 1,000; op window 1 h; compactor (a) within budget; fallback poll 60 s; keep 2 |
+| **latency-first** | W = 10 ms on Standard, W = 0 with `max_put_rate` 140 on Express; K_max = 1,000; op window 1 h; compactor (a) within budget; fallback poll 60 s; keep 2 |
 | **balanced** | W = 50 ms; r = 0.5 with K_max = 10,000; op window 1 h with `max_outcomes` 10⁶; compactor (b); fallback poll 300 s; keep 2 |
 | **cost-first** | W = 500 ms (max 2 PUT/s); r = 1 with K_max = 50,000; op window 10 min; compactor (b); fallback poll 1 h; keep 1 |
 
-Predicted request cost per namespace-month, with $ per million ops in brackets:
+Predicted request cost per namespace-month, with $ per million ops in brackets. Cells marked * were recomputed with the compactor's requests (note below the table):
 
 | | λ = 1/s | λ = 100/s | λ = 1,000/s | ack p50 (approx.) | worst recovery tail |
 |---|---|---|---|---|---|
 | Standard, latency-first | $13.0 ($4.96) | $470 ($1.79) | $506 ($0.19) | 36 ms | 0.65 s |
-| Standard, balanced | $12.5 ($4.76) | $219 ($0.83) | $258 ($0.10) | 60 to 75 ms | 6.3 s |
-| Standard, cost-first | $8.8 ($3.33) | $26 ($0.10) | $27 ($0.010) | 0.3 to 0.5 s | 31 s |
-| Express, latency-first | $3.0 ($1.14) | $257 ($0.98)¹ | $453 ($0.17) | 8 ms | 0.17 s |
-| Express, balanced | $2.8 ($1.08) | $50 ($0.19) | $65 ($0.025) | 35 to 58 ms | 1.6 s |
-| Express, cost-first | $2.0 ($0.75) | $6.3 ($0.024) | $11.1 ($0.004)² | 0.3 to 0.5 s | 7.8 s |
+| Standard, balanced | $13.5* ($5.14) | $237* ($0.90) | $279* ($0.11) | 60 to 75 ms | 6.3 s |
+| Standard, cost-first | $9.5* ($3.60) | $28* ($0.11) | $29* ($0.011) | 0.3 to 0.5 s | 31 s |
+| Express, latency-first | $3.0 ($1.14) | $245 ($0.93) | $453 ($0.17) | 8 ms | 0.17 s |
+| Express, balanced | $2.8 ($1.08) | $50 ($0.19) | $68* ($0.026) | 35 to 58 ms | 1.6 s |
+| Express, cost-first | $2.0 ($0.75) | $6.3 ($0.024) | $11.6* ($0.004) | 0.3 to 0.5 s | 7.8 s |
 
-¹ Corrected 2026-12-04 from $245, which was below its own segment PUTs (k = 0.7 + e^−0.7 = 1.197, so 83.6 PUT/s, $248); checkpoint upload bytes add $7.
+\* Corrected 2026-12-04 (`cost_estimate` in `crates/core/src/cost.rs` reproduces every cell within 5%). The first version of this table left out the compactor's requests, which the spec's design adds. A resident compactor (latency-first) reads each checkpoint back once after its put and follows the log from the commit notices' bytes. A transient one (balanced, cost-first) also GETs the previous checkpoint and every tail segment to build its index: two GETs of C per checkpoint plus one GET per segment (+8% on Standard, §5.1), with retrieval bytes on Express. Every compactor also polls once per fallback interval. Unmarked cells moved by less than 5% under this accounting and are left as first published. The terms of the corrected cells, in $/month:
 
-² Corrected 2026-12-04 from $10.3, which left out the compactor's two GETs of each 15 MB checkpoint (the transient build of §5.2 and the spec's read-back): 1.3 TB a month of retrieval, $0.80.
+| cell | segment PUTs | upload bytes | checkpoint PUT + LIST | compactor GETs and polls | total |
+|---|---|---|---|---|---|
+| Standard, balanced, 1/s | 12.51 | 0 | 0.01 | 1.00 | 13.52 |
+| Standard, balanced, 100/s | 219.00 | 0 | 0.14 | 17.53 | 236.67 |
+| Standard, balanced, 1,000/s | 257.65 | 0 | 0.58 | 20.66 | 278.89 |
+| Standard, cost-first, 1/s | 8.76 | 0 | 0.00 | 0.70 | 9.46 |
+| Standard, cost-first, 100/s | 25.77 | 0 | 0.16 | 2.07 | 28.00 |
+| Standard, cost-first, 1,000/s | 26.23 | 0 | 0.44 | 2.13 | 28.80 |
+| Express, balanced, 1,000/s | 58.23 | 6.39 | 0.13 | 3.55 | 68.30 |
+| Express, cost-first, 1,000/s | 5.93 | 4.24 | 0.10 | 1.35 | 11.62 |
 
 - An idle open namespace adds $0.0175 (latency-first), $0.0035 (balanced) or $0.0003 (cost-first) per month on Standard, from the fallback poll.
 - At λ = 1/s no preset gets far from one PUT per op. Only `target_ops_per_segment` with W_max ≥ 1 s moves that point, and it costs about a second of latency.

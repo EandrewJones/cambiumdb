@@ -4,6 +4,8 @@ use cambiumdb_core::cost::{cost_estimate, BucketKind, CostBreakdown, CostInputs,
 use cambiumdb_core::types::OwnerConfig;
 
 const MONTH_S: f64 = 2.628e6;
+/// Host memory for the presets' compactor budget; only whether it is 0 matters here.
+const HOST_RAM_BYTES: u64 = 8 << 30;
 
 /// Segment PUT latency L: about 26 ms on Standard and 7 ms on Express (cost model §2's
 /// symbol table, and the ceilings in §3).
@@ -41,6 +43,7 @@ fn row(preset: Preset, bucket: BucketKind, ops_per_s: f64) -> CostInputs {
         prices: Prices::us_list_2026_12(bucket),
         owner: preset.owner_config(bucket),
         fallback_poll_us: Some(preset.fallback_poll_us()),
+        compactor_memory_bytes: preset.compactor_memory_bytes(HOST_RAM_BYTES),
         log_retention: true,
     }
 }
@@ -60,19 +63,19 @@ fn assert_within_5pct(what: &str, got: f64, published: f64) {
 }
 
 /// Cost model §10, "Predicted request cost per namespace-month", at λ = 1, 100 and 1,000
-/// ops/s, and its worst-recovery-tail column. Two cells are corrected in the doc (see its
-/// notes under the table): Express latency-first at 100/s and Express cost-first at 1,000/s.
+/// ops/s, and its worst-recovery-tail column. The cells marked * in the doc were corrected
+/// to include the compactor's requests (see the note under its table).
 #[test]
 fn reproduces_the_preset_table() {
     use BucketKind::{Express, Standard};
     use Preset::{Balanced, CostFirst, LatencyFirst};
     let table: [(BucketKind, Preset, [f64; 3], f64); 6] = [
         (Standard, LatencyFirst, [13.0, 470.0, 506.0], 0.65),
-        (Standard, Balanced, [12.5, 219.0, 258.0], 6.3),
-        (Standard, CostFirst, [8.8, 26.0, 27.0], 31.0),
-        (Express, LatencyFirst, [3.0, 257.0, 453.0], 0.17),
-        (Express, Balanced, [2.8, 50.0, 65.0], 1.6),
-        (Express, CostFirst, [2.0, 6.3, 11.1], 7.8),
+        (Standard, Balanced, [13.5, 237.0, 279.0], 6.3),
+        (Standard, CostFirst, [9.5, 28.0, 29.0], 31.0),
+        (Express, LatencyFirst, [3.0, 245.0, 453.0], 0.17),
+        (Express, Balanced, [2.8, 50.0, 68.0], 1.6),
+        (Express, CostFirst, [2.0, 6.3, 11.6], 7.8),
     ];
     for (bucket, preset, dollars, tail_s) in table {
         for (lambda, published) in [1.0, 100.0, 1000.0].into_iter().zip(dollars) {
@@ -249,4 +252,23 @@ fn no_retention_bills_a_month_of_log_growth() {
     let mut i = row(Preset::Balanced, BucketKind::Standard, 100.0);
     i.log_retention = false;
     assert_within_5pct("log growth", cost_estimate(&i).log_storage, 1.59);
+}
+
+/// A transient compactor GETs every tail segment to build its index (one GET per PUT, +8% on
+/// Standard, cost model §5.1); a resident one follows the notices' bytes and only reads each
+/// checkpoint back.
+#[test]
+fn transient_compactor_reads_the_tail() {
+    let mut i = row(Preset::Balanced, BucketKind::Standard, 100.0);
+    i.compactor_memory_bytes = 0;
+    let transient = cost_estimate(&i);
+    i.compactor_memory_bytes = 1 << 30;
+    let resident = cost_estimate(&i);
+    let tail = transient.segments_per_s * MONTH_S * i.prices.get_per_1000 / 1000.0;
+    let extra = transient.compactor_gets - resident.compactor_gets;
+    assert!(
+        extra > tail && extra < tail * 1.01,
+        "{extra} against {tail}"
+    );
+    assert!((tail / transient.commit_puts - 0.08).abs() < 1e-9);
 }

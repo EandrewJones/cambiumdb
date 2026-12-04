@@ -2,7 +2,9 @@
 //!
 //! This is the cost model (`docs/design/2026-12-03-cost-model.md`, cited as "§n") as a pure
 //! function, so it builds for wasm and can be embedded where the formulas are explained. It
-//! does no I/O and holds no owner state, so it uses `f64` freely.
+//! does no I/O and holds no owner state, so it uses `f64` freely. Its float functions come
+//! from `libm`, not std, so the results are bit-identical on every target (budgets derived
+//! from them are committed as golden files).
 //!
 //! The presets live here too ([`Preset`]): they are the single source of the values that
 //! `EngineConfig::preset` and the simulator's request budget use.
@@ -23,10 +25,6 @@ const CHECKPOINT_BYTES_PER_PATH: f64 = 30.0;
 const CHECKPOINT_BYTES_PER_OUTCOME: f64 = 20.0;
 /// PUT-class requests per open: LIST `epoch/`, PUT `epoch/`, LIST `ckpt/`, PUT fence (§8).
 const OPEN_PUT_CLASS_REQUESTS: f64 = 4.0;
-/// GETs of the checkpoint per compactor checkpoint: one to build the index transiently
-/// (§5.2, option (b)) and one to read it back after the put (spec, "Calls made without
-/// asking" 6).
-const COMPACTOR_CHECKPOINT_GETS: f64 = 2.0;
 /// Euler–Mascheroni constant, for H_k.
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
@@ -179,6 +177,10 @@ pub struct CostInputs {
     /// `Some` when a compactor writes the checkpoints (PR 2): its fallback poll, µs. `None`
     /// models the owner checkpointing from its own index (no polls, no checkpoint GETs).
     pub fallback_poll_us: Option<u64>,
+    /// The compactor's resident index budget (`Preset::compactor_memory_bytes`). Above 0 the
+    /// namespace's index is taken to stay resident, so a checkpoint needs no build reads;
+    /// at 0 every checkpoint is built transiently (spec §2, cost model §5.2).
+    pub compactor_memory_bytes: u64,
     /// Log retention on: the log below the oldest kept checkpoint is deleted except pins.
     pub log_retention: bool,
 }
@@ -200,7 +202,8 @@ pub struct CostBreakdown {
     pub checkpoint_puts: f64,
     /// The kept checkpoints; with thinning off, a month's checkpoint bytes, added each month.
     pub checkpoint_storage: f64,
-    /// The compactor's GETs of each checkpoint (with retrieval bytes) and its fallback polls.
+    /// The compactor's GETs (with retrieval bytes): the read-back of each checkpoint, and
+    /// for a transient build the previous checkpoint and the tail; plus its fallback polls.
     pub compactor_gets: f64,
     /// The requests and retrieval bytes of opens (§8).
     pub opens: f64,
@@ -234,7 +237,7 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
     let k = if w >= l {
         1.0 + lambda * w
     } else {
-        lambda * l + (-lambda * (l - w)).exp()
+        lambda * l + libm::exp(-lambda * (l - w))
     };
     let s = lambda / k;
 
@@ -267,13 +270,22 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
     let upload_bytes = per_busy * upload_per_s / GB * p.upload_per_gb;
     let checkpoint_puts = per_busy * f * 2.0 * p.put();
 
-    // §5.1 and §5.2: a compactor GETs each checkpoint it builds from and reads back, and
-    // polls once per `fallback_poll_us` (notices carry the segments, so no segment GETs).
+    // §5.1 and §5.2, as the spec builds them. Every checkpoint is read back after its put
+    // (spec, "Calls made without asking" 6). A resident compactor follows the log from the
+    // notices' bytes, so that is all. A transient one also GETs the previous checkpoint and
+    // every tail segment since it to build the index: one more GET of C per checkpoint and
+    // one GET per segment. Polls run once per `fallback_poll_us` per open namespace.
     let compactor_gets = match i.fallback_poll_us {
         Some(poll_us) => {
-            let per_checkpoint = p.get() + c / GB * p.retrieval_per_gb;
+            let get_c = p.get() + c / GB * p.retrieval_per_gb;
+            let get_segment = p.get() + segment / GB * p.retrieval_per_gb;
+            let per_s = if i.compactor_memory_bytes > 0 {
+                f * get_c
+            } else {
+                f * 2.0 * get_c + s * get_segment
+            };
             let polls = MONTH_S / (poll_us.max(1) as f64 / 1e6);
-            per_busy * f * COMPACTOR_CHECKPOINT_GETS * per_checkpoint + n * polls * p.get()
+            per_busy * per_s + n * polls * p.get()
         }
         None => 0.0,
     };
@@ -325,7 +337,7 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
 
     // §8: ⌈(tail + window) / window⌉ probe rounds of one GET each.
     let worst_tail = cp.max_segments as f64;
-    let worst_recovery_tail_s = ((worst_tail + probe) / probe).ceil() * i.get_latency_s;
+    let worst_recovery_tail_s = libm::ceil((worst_tail + probe) / probe) * i.get_latency_s;
 
     CostBreakdown {
         ops_per_segment: k,
@@ -347,5 +359,5 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
 /// H_k, the k-th harmonic number, for real k ≥ 1 (asymptotic expansion, at least 1).
 fn harmonic(k: f64) -> f64 {
     let k = k.max(1.0);
-    (k.ln() + EULER_GAMMA + 1.0 / (2.0 * k) - 1.0 / (12.0 * k * k)).max(1.0)
+    (libm::log(k) + EULER_GAMMA + 1.0 / (2.0 * k) - 1.0 / (12.0 * k * k)).max(1.0)
 }
