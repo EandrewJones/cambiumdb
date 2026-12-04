@@ -25,6 +25,7 @@ How the log engine in `crates/` works. It is the foundation the project builds o
 | `cambiumdb-storage` | The async `Storage` trait and its backends (memory, local filesystem, S3), plus the conformance suite every backend must pass. |
 | `cambiumdb-engine` | The Tokio driver, the shared content cache and the Rust API (`Engine`, `NamespaceHandle`, `OpBuilder`, `Txn`). |
 | `cambiumdb-sim` | A seeded, deterministic simulator: fault injection, random workloads, per-step invariants and an independent oracle. |
+| `cambiumdb-check` | Exhaustive bounded model checking (Stateright) of the real `Owner` against create-only storage, with ambiguous and transient faults and crashes. Not part of the wasm build. |
 
 ## Data model
 
@@ -92,7 +93,9 @@ See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 - recovery after a crash reproduces the committed state exactly;
 - no `op_id` commits twice.
 
-Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them.
+Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them. With core's `coverage` feature on, `run` also counts every owner transition (T1-T26), slot-rule case and ack outcome over the sweep, and fails a sweep of 10000 or more seeds that never reaches an item its configuration can reach.
+
+A coverage-guided search (`cambiumdb-sim search`) draws and mutates genomes. A genome is every knob of one run: seed, latency and fault profiles, fault, crash and pause rates, workload size and the zombie. The search keeps each genome that reaches a new pair of consecutive owner transitions. Its bounds are chosen so every run ends. The genomes it kept are committed in `crates/sim/corpus/`, and a test replays each one against the invariants. In its first 30-minute run, the guidance found its pairs about 3 times faster than unguided random genomes but no more of them ([measurements](docs/design/measurements/2026-12-03-guided-search.md)).
 
 ## Known limitations
 
@@ -104,7 +107,10 @@ Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`
 
 ## Testing
 
-- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server`).
+- Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check`). This normal debug run also replays the committed search corpus (`crates/sim/corpus/`) against the invariants.
+- Model checking: `cargo test -p cambiumdb-check --profile sweep` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)).
 - The storage conformance suite against memory, the local filesystem and S3 (SeaweedFS via testcontainers).
-- Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on.
-- CI runs fmt, clippy on the whole workspace, all tests and a Docker build on every PR.
+- Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on, so core's `debug_assert!`s are checked; the model check and the genome-bound corners use it too, rather than `--release`.
+- The genome-bound corners (ignored in debug): `cargo test -p cambiumdb-sim --profile sweep --test genome_test -- --ignored`.
+- Mutation testing of `cambiumdb-core` with cargo-mutants ([config](.cargo/mutants.toml)).
+- CI on every PR and push to main: fmt and clippy (default and all features) on the whole workspace; the server's unit and integration tests and the log engine crates' tests (corpus replay included); the genome-bound corners and three gated sweeps (standard, `--zombie`, `--faults checkpoint-damage`, 10000 seeds each) in the `sweep` profile; the model check in its own job, also in the `sweep` profile; a wasm32 build of `cambiumdb-core` and the simulator library; and a Docker build. On PRs, cargo-mutants runs over the diff's mutants of `cambiumdb-core`, and a weekly workflow runs it over the whole crate. A surviving mutant fails either job; timeouts pass and are listed in the job log and summary.

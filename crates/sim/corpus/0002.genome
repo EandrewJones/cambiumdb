@@ -1,0 +1,14 @@
+seed = 17764861476504680182
+latency = s3-express
+profile = standard
+clients = 8
+ops = 400
+paths = 19
+zombie = false
+crash_rate = 0.0000875047227153103
+pause_rate = 0.015490372954987395
+put_lands_but_ambiguous = 0.08490902342009676
+put_ambiguous_not_landed = 0.05349739505854372
+transient = 0.04019610436310216
+stall = 0.08170618167582218
+corrupt_checkpoint = 0.005547467628096292

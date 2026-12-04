@@ -12,7 +12,7 @@ fn namespace_rejects_uppercase_slash_and_empty() {
 }
 #[test]
 fn path_rejects_dotdot_leading_slash_and_overlong() {
-    assert!(Path::new("a/b.txt").is_ok());
+    assert_eq!(Path::new("a/b.txt").unwrap().as_str(), "a/b.txt");
     for bad in ["", "/a", "a/../b", &"p".repeat(1025)] {
         assert!(Path::new(bad).is_err(), "{bad}");
     }
@@ -67,7 +67,10 @@ fn op_validate_rejects_metadata_over_4kib() {
     };
     op.updates.insert(Path::new("a").unwrap(), put(10));
     assert!(op.validate().is_ok());
-    op.updates.insert(Path::new("a").unwrap(), put(4097));
+    // The limit counts keys and values: "k" plus 4095 bytes is exactly 4 KiB.
+    op.updates.insert(Path::new("a").unwrap(), put(4095));
+    assert!(op.validate().is_ok());
+    op.updates.insert(Path::new("a").unwrap(), put(4096));
     assert!(op.validate().is_err());
 }
 #[test]

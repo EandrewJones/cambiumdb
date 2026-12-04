@@ -2,6 +2,7 @@
 //! replay the log tail, then write a fence segment.
 use super::state::{FenceState, LoadState, Phase, ProbeState, Purpose, ServingState};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner};
+use crate::coverage::Transition;
 use crate::encoding::{decode_checkpoint, decode_segment, encode_segment, segment_hash};
 use crate::index::Index;
 use crate::keys;
@@ -52,7 +53,10 @@ impl Owner {
                     match got {
                         Some(b) if b[..] == epoch_record(self.instance)[..] => self.claimed(e),
                         // A rival holds it: they made progress, so look again at once.
-                        Some(_) => self.list_epochs(),
+                        Some(_) => {
+                            self.coverage.record(Transition::T1);
+                            self.list_epochs()
+                        }
                         // Nothing landed: claim again, after backoff, so a store that keeps
                         // answering Ambiguous is not hammered.
                         None => self.send_later(
@@ -73,6 +77,9 @@ impl Owner {
                         .collect();
                     found.sort_unstable();
                     found.dedup();
+                    if found.is_empty() {
+                        self.coverage.record(Transition::T3);
+                    }
                     let Phase::LoadCheckpoint(l) = &mut self.phase else {
                         debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
                         return;
@@ -84,7 +91,10 @@ impl Owner {
             (Purpose::GetCheckpoint(s), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     match self.load_checkpoint(s, got) {
-                        Ok(index) => self.start_probe(index),
+                        Ok(index) => {
+                            self.coverage.record(Transition::T3);
+                            self.start_probe(index)
+                        }
                         #[cfg(feature = "mutation-testing")]
                         Err(CkptError::Bad(reason))
                             if crate::mutation::on(
@@ -94,6 +104,7 @@ impl Owner {
                             self.close(corrupt(reason))
                         }
                         Err(CkptError::Bad(reason)) => {
+                            self.coverage.record(Transition::T26);
                             self.outbox
                                 .push_back(Output::Notice(Notice::CheckpointSkipped {
                                     segment: s,
@@ -153,7 +164,10 @@ impl Owner {
         match r {
             Ok(PutOutcome::Created) => self.claimed(e),
             // Lost the race: someone holds `e`. Re-list and claim past them.
-            Ok(PutOutcome::AlreadyExists) => self.list_epochs(),
+            Ok(PutOutcome::AlreadyExists) => {
+                self.coverage.record(Transition::T1);
+                self.list_epochs()
+            }
             // Unknown effect: the epoch object says whether it is ours.
             Err(StorageError::Ambiguous) => self.send(
                 Purpose::GetEpoch(e),
@@ -168,6 +182,7 @@ impl Owner {
     }
 
     fn claimed(&mut self, e: Epoch) {
+        self.coverage.record(Transition::T2);
         self.epoch = e;
         self.enter(Phase::LoadCheckpoint(LoadState::default()));
         self.send(
@@ -334,17 +349,18 @@ impl Owner {
         }
         if let Some(bytes) = replay_now {
             if let Err(reason) = self.replay_slot(slot, &bytes) {
-                return self.close(reason);
+                return self.close_as(Transition::T6, reason);
             }
         }
         if let Err(reason) = self.drain_probe_buffer() {
-            return self.close(reason);
+            return self.close_as(Transition::T6, reason);
         }
         let next_replay = self.next_replay();
         let Phase::ProbeTail(p) = &self.phase else {
             return;
         };
         if p.first_none == Some(next_replay) {
+            self.coverage.record(Transition::T5);
             self.start_fence();
         } else {
             self.pump_probe();
@@ -389,6 +405,7 @@ impl Owner {
             .map_err(|e| corrupt(e.reason))?;
         self.checkpointer.replayed(bytes.len());
         self.backoff.reset();
+        self.coverage.record(Transition::T4);
         Ok(())
     }
 
@@ -446,9 +463,11 @@ impl Owner {
         if let Err(e) = self.index.apply_chained(&segment, hash) {
             return self.close(corrupt(e.reason));
         }
+        self.coverage.record(Transition::T7);
         let (last, fence_len) = (self.index.last_segment().0, f_len);
         self.checkpointer.seed_from_tail(last, fence_len);
+        // The submissions queued during recovery are admitted by the `serving_pump` that ends
+        // this input's `handle`.
         self.enter(Phase::Serving(Box::new(ServingState::new())));
-        self.start_serving();
     }
 }

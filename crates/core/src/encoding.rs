@@ -42,7 +42,8 @@ fn check_frame<'a>(buf: &'a [u8], magic: &[u8; 4]) -> Result<&'a [u8], CorruptEr
     Ok(&buf[PREFIX..])
 }
 
-fn frame(magic: &[u8; 4], body_parts: &[&[u8]], body_len: usize) -> Vec<u8> {
+fn frame(magic: &[u8; 4], body_parts: &[&[u8]]) -> Vec<u8> {
+    let body_len: usize = body_parts.iter().map(|p| p.len()).sum();
     let mut out = Vec::with_capacity(PREFIX + body_len);
     out.extend_from_slice(magic);
     out.push(VERSION);
@@ -115,7 +116,7 @@ pub fn encode_segment_filled(seg: &Segment) -> (Bytes, Segment) {
         }
     }
     let ml = meta_len.to_le_bytes();
-    let out = frame(SEG_MAGIC, &[&ml, &meta, &data], 4 + meta.len() + data.len());
+    let out = frame(SEG_MAGIC, &[&ml, &meta, &data]);
     (Bytes::from(out), filled)
 }
 
@@ -180,7 +181,7 @@ pub fn segment_hash(encoded: &[u8]) -> [u8; 32] {
 
 pub fn encode_checkpoint(ck: &Checkpoint) -> Bytes {
     let body = postcard::to_allocvec(ck).expect("checkpoint serializes");
-    Bytes::from(frame(CKPT_MAGIC, &[&body], body.len()))
+    Bytes::from(frame(CKPT_MAGIC, &[&body]))
 }
 
 pub fn decode_checkpoint(buf: &[u8]) -> Result<Checkpoint, CorruptError> {

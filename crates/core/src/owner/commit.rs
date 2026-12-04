@@ -20,6 +20,7 @@ use super::state::{
     Batch, BatchOp, FrozenPut, InFlight, PathState, Phase, Purpose, ServingState, Verdict,
 };
 use super::{corrupt, mismatched, CloseReason, Owner};
+use crate::coverage::Transition;
 use crate::encoding::{encode_segment_filled, segment_hash};
 use crate::index::check_requirement;
 use crate::keys;
@@ -85,11 +86,6 @@ impl Owner {
             Phase::Serving(st) => Some(st),
             _ => None,
         }
-    }
-
-    /// Entered Serving: take over the submissions queued during recovery.
-    pub(super) fn start_serving(&mut self) {
-        self.serving_pump();
     }
 
     pub(super) fn on_serving_submit(&mut self, op: Op, tag: ClientTag) {
@@ -223,6 +219,17 @@ impl Owner {
     fn add_to_building(&mut self, op: Op, tag: ClientTag, verdict: Verdict, size: u64) {
         let due = Instant(self.now.0.saturating_add(self.config.window_us));
         let committed_seq = self.index.last_seq();
+        let Some(st) = self.serving() else {
+            return;
+        };
+        let t = if st.inflight.is_some() {
+            Transition::T16
+        } else if st.building.is_empty() {
+            Transition::T9
+        } else {
+            Transition::T10
+        };
+        self.coverage.record(t);
         let Some(st) = self.serving_mut() else {
             return;
         };
@@ -366,8 +373,10 @@ impl Owner {
         self.batch_counter += 1;
 
         if blobs.is_empty() {
+            self.coverage.record(Transition::T12);
             return self.put_segment();
         }
+        self.coverage.record(Transition::T11);
         #[cfg(feature = "mutation-testing")]
         if crate::mutation::on(crate::mutation::Mutation::SegmentBeforeBlobs) {
             self.put_segment();
@@ -453,6 +462,7 @@ impl Owner {
                 Ok(PutOutcome::Created | PutOutcome::AlreadyExists) => self.blob_stored(hash),
                 // Always safe to retry: a repeat put of the same content changes nothing.
                 Err(StorageError::Transient | StorageError::Ambiguous) => {
+                    self.coverage.record(Transition::T13);
                     self.send_later(purpose, request)
                 }
                 Err(StorageError::Permanent(m)) => self.close(CloseReason::StoragePermanent(m)),
@@ -466,12 +476,14 @@ impl Owner {
             return;
         };
         if f.blobs_pending.remove(&hash) && f.blobs_pending.is_empty() && f.put.is_none() {
+            self.coverage.record(Transition::T14);
             self.put_segment();
         }
     }
 
-    /// Our segment is durable at `slot`: apply it and ack every op of the batch.
-    pub(super) fn commit_inflight(&mut self, slot: SegNo) {
+    /// Our segment is durable at `slot`: apply it and ack every op of the batch. `by_slot_rule`
+    /// says how we learned it (T20), rather than from a `Created` put (T15 or T25).
+    pub(super) fn commit_inflight(&mut self, slot: SegNo, by_slot_rule: bool) {
         let Some(st) = self.serving() else {
             return;
         };
@@ -509,6 +521,13 @@ impl Owner {
                 acks.push((tag, outcome.clone()));
             }
         }
+        let waiting = !st.building.is_empty() || !self.queued_submits.is_empty();
+        let t = match (by_slot_rule, waiting) {
+            (true, _) => Transition::T20,
+            (false, true) => Transition::T15,
+            (false, false) => Transition::T25,
+        };
+        self.coverage.record(t);
         for (tag, outcome) in acks {
             self.ack(tag, outcome);
         }

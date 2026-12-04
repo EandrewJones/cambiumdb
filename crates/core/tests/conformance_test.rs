@@ -236,3 +236,49 @@ fn check_except_still_checks_puts_and_missing_reads_of_exempt_keys() {
     let vanished = vec![put("p/a", b"x", C, 0, 1), get("p/a", None, None, 2, 3)];
     assert_eq!(check_except(&vanished, &exempt).unwrap_err().property, 2);
 }
+
+/// Property 6's window boundaries are exact instants. A put that ended exactly when the
+/// ambiguous put started is before it (it does not end the window), and a Get that ends exactly
+/// when the next put starts is still inside the window.
+#[test]
+fn ambiguous_window_boundaries_are_exact() {
+    // B ends at 2, A starts at 2: B is earlier, so A's window stays open and the Gets after A
+    // must agree. None then A's bytes disagree. (Property 7 allows None before bytes.)
+    let t = vec![
+        put("p/a", b"b", Err(StorageError::Ambiguous), 0, 2),
+        put("p/a", b"a", Err(StorageError::Ambiguous), 2, 4),
+        get("p/a", None, None, 5, 6),
+        get("p/a", None, Some(b"a"), 7, 8),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 6);
+
+    // C starts at 6, and a Get ending at 6 is in A's window: it may return None or A's bytes,
+    // not C's, which is a later put, not an earlier one.
+    let t = vec![
+        put("p/a", b"a", Err(StorageError::Ambiguous), 0, 2),
+        get("p/a", None, Some(b"c"), 3, 6),
+        put("p/a", b"c", C, 6, 8),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 6);
+}
+
+/// Property 7 starts from a Get as well as a List: a range Get that returned bytes means the key
+/// exists, and a full Get pins the object's bytes for every later Get.
+#[test]
+fn observed_by_get_then_missing_or_changed_violates_property_7() {
+    let t = vec![
+        put("p/a", b"xy", C, 0, 10),
+        get("p/a", Some(0..1), Some(b"x"), 1, 2),
+        get("p/a", None, None, 3, 4),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 7);
+    // Two ambiguous puts, so either object may be there (properties 5 and 6 accept both), but
+    // not one and then the other.
+    let t = vec![
+        put("p/a", b"y", Err(StorageError::Ambiguous), 0, 1),
+        put("p/a", b"x", Err(StorageError::Ambiguous), 2, 3),
+        get("p/a", None, Some(b"x"), 4, 5),
+        get("p/a", None, Some(b"y"), 6, 7),
+    ];
+    assert_eq!(check(&t).unwrap_err().property, 7);
+}

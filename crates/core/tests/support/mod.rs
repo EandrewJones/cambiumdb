@@ -9,6 +9,8 @@
 //! - `Action::Hold` keeps the request outstanding until `release_held` (delayed completion).
 #![allow(dead_code)]
 
+pub mod arb;
+
 use bytes::Bytes;
 use cambiumdb_core::encoding::{encode_segment_filled, segment_hash};
 use cambiumdb_core::keys;

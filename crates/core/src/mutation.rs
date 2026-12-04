@@ -4,6 +4,7 @@
 //!
 //! The switch is per thread, so tests running in parallel each choose their own, and it is
 //! off (`None`) unless a test turns it on.
+use crate::types::Epoch;
 use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,4 +32,11 @@ pub fn set(m: Option<Mutation>) {
 
 pub(crate) fn on(m: Mutation) -> bool {
     ACTIVE.with(|a| a.get() == Some(m))
+}
+
+/// `HigherEpochAbsorbable`'s condition: a slot that may not absorb a predecessor (a batch slot)
+/// holds a `found` epoch above `ours`. Kept here, with the other deliberate bugs, so the
+/// mutation sweep (which skips this file) does not mutate the injected bug itself.
+pub(crate) fn absorbs_higher_epoch(found: Epoch, ours: Epoch, absorbable: bool) -> bool {
+    on(Mutation::HigherEpochAbsorbable) && found > ours && !absorbable
 }

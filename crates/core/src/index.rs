@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Current committed state: path to entry, plus the outcome of every op seen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Index {
     entries: BTreeMap<Path, Entry>,
     outcomes: BTreeMap<OpId, Outcome>,
@@ -180,9 +180,6 @@ impl Index {
     }
     pub fn epoch_seen_max(&self) -> Epoch {
         self.epoch_seen_max
-    }
-    pub fn set_last_hash(&mut self, hash: [u8; 32]) {
-        self.last_hash = hash;
     }
     pub fn outcomes(&self) -> &BTreeMap<OpId, Outcome> {
         &self.outcomes

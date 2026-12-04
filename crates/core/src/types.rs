@@ -105,20 +105,20 @@ impl Path {
 /// At most 4 KiB encoded, checked by `Op::validate`.
 pub type Metadata = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum Requirement {
     VersionIs(Seq),
     Absent,
     Exists,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum Update {
     Put { content: Bytes, metadata: Metadata },
     Delete,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Op {
     pub op_id: OpId,
     pub origin: String,
@@ -145,7 +145,7 @@ impl Op {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct FailedRequirement {
     pub path: Path,
     pub required: Requirement,
@@ -153,12 +153,12 @@ pub struct FailedRequirement {
     pub actual_live: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct ConflictRecord {
     pub failed: Vec<FailedRequirement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum Outcome {
     Committed {
         seq: Seq,
@@ -173,7 +173,7 @@ pub enum Outcome {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum Location {
     Inline {
         segment: SegNo,
@@ -187,7 +187,7 @@ pub enum Location {
     Tombstone,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Entry {
     pub version: Seq,
     pub location: Location,
@@ -201,7 +201,7 @@ pub struct WriterToken {
     pub batch: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum Content {
     Inline {
         bytes: Bytes,
@@ -215,7 +215,7 @@ pub enum Content {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum LoggedUpdate {
     Put {
         content: Content,
@@ -224,13 +224,13 @@ pub enum LoggedUpdate {
     Delete,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum LogStatus {
     Committed { seq: Seq },
     Rejected { record: ConflictRecord },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct LogEntry {
     pub op_id: OpId,
     pub origin: String,
@@ -239,7 +239,7 @@ pub struct LogEntry {
     pub reads: BTreeMap<Path, Seq>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct SegmentHeader {
     pub namespace: Namespace,
     pub segment: SegNo,
@@ -251,7 +251,7 @@ pub struct SegmentHeader {
 }
 
 /// A fence segment has no entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Segment {
     pub header: SegmentHeader,
     pub entries: Vec<LogEntry>,
@@ -268,7 +268,7 @@ pub struct Checkpoint {
     pub outcomes: BTreeMap<OpId, Outcome>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnerConfig {
     pub window_us: u64,
     pub max_batch_bytes: u64,

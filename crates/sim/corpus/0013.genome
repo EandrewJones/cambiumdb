@@ -1,0 +1,14 @@
+seed = 10895293397646853132
+latency = s3-standard
+profile = checkpoint-damage
+clients = 1
+ops = 98
+paths = 18
+zombie = true
+crash_rate = 0.0029633787492939286
+pause_rate = 0.005012496344110689
+put_lands_but_ambiguous = 0.0898773156195743
+put_ambiguous_not_landed = 0.024529141169995685
+transient = 0.062429281381810045
+stall = 0.08049917752465874
+corrupt_checkpoint = 0.07520723823214988

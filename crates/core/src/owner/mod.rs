@@ -14,6 +14,7 @@ mod recovery;
 mod resolve;
 mod state;
 
+use crate::coverage::{Coverage, SlotCase, Transition};
 use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
@@ -36,14 +37,14 @@ pub enum Input {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CloseReason {
     Fenced,
     Corrupt(String),
     StoragePermanent(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Output {
     Storage {
         req: ReqId,
@@ -62,7 +63,7 @@ pub enum Output {
 }
 
 /// A condition worth an operator's attention that the owner handled on its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Notice {
     /// Recovery skipped `ckpt/<segment>` and will try an older one or replay from `log/1`.
     /// `reason` starts with the checkpoint's full key.
@@ -74,6 +75,7 @@ pub trait StateMachine {
     fn poll(&mut self) -> Option<Output>;
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Owner {
     config: OwnerConfig,
     ns: Namespace,
@@ -102,6 +104,8 @@ pub struct Owner {
     /// `(received + op_deadline_us, tag)` in arrival order, hence in deadline order.
     deadlines: VecDeque<(Instant, ClientTag)>,
     checkpointer: Checkpointer,
+    /// Transitions, slot cases and outcomes reached (counted with the `coverage` feature).
+    coverage: Coverage,
 }
 
 impl Owner {
@@ -176,12 +180,24 @@ impl Owner {
             open: BTreeSet::new(),
             deadlines: VecDeque::new(),
             checkpointer: Checkpointer::default(),
+            coverage: Coverage::default(),
         }
     }
 
     /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `serving` or `closed`.
     pub fn phase_name(&self) -> &'static str {
         self.phase.name()
+    }
+
+    /// What this owner reached so far; empty unless the `coverage` feature is on.
+    pub fn coverage(&self) -> &Coverage {
+        &self.coverage
+    }
+
+    /// Mutable coverage, so tests can show that coverage never splits states.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn coverage_mut(&mut self) -> &mut Coverage {
+        &mut self.coverage
     }
 
     pub fn index(&self) -> &Index {
@@ -195,6 +211,13 @@ impl Owner {
     /// resubmit to a new owner, where exactly-once dedups it.
     pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
         self.index.outcomes().get(op_id).cloned()
+    }
+
+    /// Whether the owner still awaits the response to `req`. It ignores the response to any
+    /// other request (one of an abandoned phase, or already answered), so a driver may drop it,
+    /// though a put's effect on storage still happens.
+    pub fn awaits(&self, req: ReqId) -> bool {
+        self.pending.contains_key(&req)
     }
 
     // ---- plumbing shared by every phase -------------------------------------------------
@@ -258,9 +281,15 @@ impl Owner {
     /// op whose segment put was issued (it may have landed), `NotCommitted` for the rest. A
     /// caller that knows better (fencing) acks first; an acked tag is never acked again.
     fn close(&mut self, reason: CloseReason) {
+        self.close_as(Transition::T24, reason);
+    }
+
+    /// `close`, counted as transition `t` (T6 and T23 name their closes; T24 is the rest).
+    fn close_as(&mut self, t: Transition, reason: CloseReason) {
         if matches!(self.phase, Phase::Closed) {
             return;
         }
+        self.coverage.record(t);
         self.ack_batches(Outcome::Unknown);
         for (_, tag) in std::mem::take(&mut self.queued_submits) {
             self.ack(tag, Outcome::NotCommitted);
@@ -298,10 +327,13 @@ impl Owner {
     fn on_submit(&mut self, op: Op, tag: ClientTag) {
         match self.phase {
             // Never opened: acked at once.
-            Phase::Closed => self.outbox.push_back(Output::Ack {
-                tag,
-                outcome: Outcome::NotCommitted,
-            }),
+            Phase::Closed => {
+                self.coverage.record_outcome(&Outcome::NotCommitted);
+                self.outbox.push_back(Output::Ack {
+                    tag,
+                    outcome: Outcome::NotCommitted,
+                })
+            }
             Phase::Serving(_) => {
                 self.open_submission(tag);
                 self.on_serving_submit(op, tag);
@@ -323,6 +355,12 @@ impl Owner {
             // The slot rule: one path for the fence and for a batch.
             (Purpose::PutSegment(s), StorageResponse::Put(r)) => self.on_segment_put(s, r),
             (Purpose::GetSlot(s), StorageResponse::Get(r)) => {
+                if let Err(e) = &r {
+                    self.coverage.record_slot(SlotCase::GetFailed);
+                    if !matches!(e, StorageError::Permanent(_)) {
+                        self.coverage.record(Transition::T19);
+                    }
+                }
                 if let Some(got) = self.take_read(purpose, request, r) {
                     self.on_slot_read(s, got);
                 }

@@ -177,6 +177,26 @@ fn three_ops_in_window_share_one_segment() {
     assert_eq!(read_entry(&s, &owner, "b"), Bytes::from_static(b"2"));
 }
 
+/// A submission is admitted before the window is checked: an op that arrives after the window
+/// passed, but before the wake-up for it, still joins the batch, which then closes at once.
+#[test]
+fn op_arriving_past_the_window_before_its_wake_joins_the_batch() {
+    let (mut s, mut owner) = serving();
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.now = Instant(WINDOW + 1);
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(2));
+    assert_eq!(segment_puts_issued(&s, 2), 1, "the batch closed on arrival");
+    s.run(&mut owner);
+
+    assert_eq!(s.closed, None);
+    assert_eq!(
+        s.acks,
+        vec![(ClientTag(1), committed(1)), (ClientTag(2), committed(2))]
+    );
+    assert_eq!(seg_at(&s, 2).entries.len(), 2);
+    assert!(!s.objects.contains_key(&log_key(3)));
+}
+
 #[test]
 fn cap_closes_batch_early_at_10000_ops() {
     let (mut s, mut owner) = serving();
@@ -974,4 +994,116 @@ fn live_index_matches_recovered_index() {
             "{p}"
         );
     }
+}
+
+/// Whether a fresh serving owner with `max_batch_bytes = cap` freezes the batch as soon as `o`
+/// arrives: a batch closes at once when its estimated size reaches the cap.
+fn closes_on_arrival(o: &Op, cap: u64) -> bool {
+    let config = OwnerConfig {
+        max_batch_bytes: cap,
+        inline_threshold: 100,
+        ..cfg()
+    };
+    let (mut s, mut owner) = serving_with(config);
+    let before = s.issued.len();
+    s.submit(&mut owner, o.clone(), ClientTag(1));
+    s.issued.len() > before
+}
+
+/// Pins the batch size estimate term by term: it is exactly the cap at which the batch closes
+/// on the op's arrival. Per entry 64 bytes plus the origin; per read path its length plus 16;
+/// for a committed op, per updated path its length plus 16, the inline content's length or 40
+/// for a blob reference (content above `inline_threshold`), and per metadata pair its key and
+/// value lengths plus 16; for a rejected op, per failed requirement its path length plus 32.
+#[test]
+fn batch_size_estimate_is_exact_per_term() {
+    let with_meta = |content: &[u8]| Update::Put {
+        content: Bytes::copy_from_slice(content),
+        metadata: Metadata::from([("key".to_string(), "value!".to_string())]),
+    };
+    let mut reads_op = op(1, vec![("upd", put(b"x"))], vec![]);
+    reads_op.origin = "origin-7".into();
+    reads_op.reads = BTreeMap::from([(path("r1"), Seq(0)), (path("read-2"), Seq(0))]);
+    let cases: Vec<(&str, Op, u64)> = vec![
+        // 64 + 4 ("test") + (3 + 16) + 1
+        ("inline put", op(1, vec![("upd", put(b"x"))], vec![]), 88),
+        // 64 + 8 + (2 + 16) + (6 + 16) + (3 + 16) + 1
+        ("origin and reads", reads_op, 132),
+        // at the threshold the content is inline: 64 + 4 + (1 + 16) + 100 + (3 + 6 + 16)
+        (
+            "metadata, inline at the threshold",
+            op(1, vec![("a", with_meta(&[1; 100]))], vec![]),
+            210,
+        ),
+        // above it, a 40-byte blob reference: 64 + 4 + (1 + 16) + 40 + (3 + 6 + 16)
+        (
+            "metadata, blob above the threshold",
+            op(1, vec![("a", with_meta(&[1; 101]))], vec![]),
+            150,
+        ),
+        // 64 + 4 + (2 + 16) + (3 + 16)
+        (
+            "delete",
+            op(
+                1,
+                vec![("ab", Update::Delete), ("cde", Update::Delete)],
+                vec![],
+            ),
+            105,
+        ),
+        // rejected: updates do not count. 64 + 4 + (4 + 16 + 16)
+        (
+            "rejected",
+            op(
+                1,
+                vec![("upd", put(b"x"))],
+                vec![("miss", Requirement::Exists)],
+            ),
+            104,
+        ),
+    ];
+    for (name, o, est) in cases {
+        assert!(closes_on_arrival(&o, est), "{name}: closes at {est}");
+        assert!(
+            !closes_on_arrival(&o, est + 1),
+            "{name}: stays open below {}",
+            est + 1
+        );
+    }
+}
+
+/// An op whose estimate brings the batch exactly to `max_batch_bytes` still joins it (the
+/// batch is then full and closes at once); only one that would exceed the cap waits.
+#[test]
+fn op_that_exactly_fills_the_byte_cap_joins_the_batch() {
+    // Each op is estimated at 88 bytes (see `batch_size_estimate_is_exact_per_term`).
+    let config = OwnerConfig {
+        max_batch_bytes: 176,
+        ..cfg()
+    };
+    let (mut s, mut owner) = serving_with(config);
+    s.submit(&mut owner, put_op(1, "upd", b"x"), ClientTag(1));
+    assert_eq!(segment_puts_issued(&s, 2), 0);
+    s.submit(&mut owner, put_op(2, "upd", b"y"), ClientTag(2));
+    assert_eq!(segment_puts_issued(&s, 2), 1, "full at exactly the cap");
+    s.run(&mut owner);
+    assert_eq!(seg_at(&s, 2).entries.len(), 2);
+    assert!(!s.objects.contains_key(&log_key(3)));
+}
+
+/// Every segment this owner freezes carries a fresh writer token: the fence takes batch 0 and
+/// each batch the next number.
+#[test]
+fn each_frozen_segment_gets_a_fresh_writer_token() {
+    let (mut s, mut owner) = serving();
+    for n in 1..=3 {
+        s.submit(&mut owner, put_op(n, "a", b"x"), ClientTag(u64::from(n)));
+        s.run(&mut owner);
+    }
+    let tokens: Vec<WriterToken> = (1..=4).map(|slot| seg_at(&s, slot).header.writer).collect();
+    assert!(tokens.iter().all(|t| t.instance == US));
+    assert_eq!(
+        tokens.iter().map(|t| t.batch).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
 }

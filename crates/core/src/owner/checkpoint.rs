@@ -28,7 +28,7 @@ use crate::types::*;
 use bytes::Bytes;
 
 /// Log accumulated since the last checkpoint, and the checkpoint being written, if any.
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Checkpointer {
     segments: u64,
     bytes: u64,
@@ -39,6 +39,7 @@ pub(crate) struct Checkpointer {
     inflight: Option<CkptInFlight>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CkptInFlight {
     slot: SegNo,
     /// The encoded checkpoint: compared with what a verifying Get returns.

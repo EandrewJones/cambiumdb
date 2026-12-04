@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 pub mod conformance;
+pub mod coverage;
 pub mod encoding;
 pub mod index;
 pub mod keys;

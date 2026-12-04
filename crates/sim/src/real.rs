@@ -6,6 +6,7 @@ use crate::invariants::{
 };
 use crate::scheduler::{Sim, SimConfig, SimReport};
 use crate::storage_model::LatencyProfile;
+use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
 use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
 use rand_chacha::rand_core::RngCore;
@@ -86,8 +87,14 @@ impl FaultProfile {
 }
 
 /// A standard run: 4 clients, 200 ops over 16 paths, the profile's faults, a crash every 500
-/// steps and a pause attempt every 200 steps on average, and clients that retry until they get a definitive
-/// answer.
+/// steps and a pause attempt every 33 steps on average, and clients that retry until they get a
+/// definitive answer.
+///
+/// The pause rate is set so a gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each
+/// configuration reaches every transition it can (see [`crate::coverage`]): a pause that
+/// lands while an owner waits out a backoff during recovery lets its replacement overtake it
+/// (T6, T24), and one that lands just before the replacement's fence lets the paused owner's
+/// next segment race that fence (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
 pub fn sim_config(
     seed: u64,
     latency: LatencyProfile,
@@ -103,7 +110,7 @@ pub fn sim_config(
         paths: 16,
         zombie,
         crash_rate: 0.002,
-        pause_rate: 0.005,
+        pause_rate: 0.03,
         max_resubmits: 1_000,
         max_steps: 2_000_000,
     }
@@ -157,6 +164,20 @@ impl RealRun {
             sim.trace(),
             &ctx,
         )
+    }
+
+    /// Coverage summed over every owner of the run: crashed, live, paused and closed.
+    pub fn coverage(&self) -> Coverage {
+        let mut total = Coverage::default();
+        for m in self.sim.dead_machines() {
+            total.merge(m.coverage());
+        }
+        for i in 0..self.sim.owner_count() {
+            if let Some(m) = self.sim.machine(i) {
+                total.merge(m.coverage());
+            }
+        }
+        total
     }
 
     /// How many checkpoints the final owner skipped, and how many existed when it started.

@@ -1,30 +1,81 @@
 //! `cambiumdb-sim run --seeds A..B [--profile P] [--faults F] [--zombie] [--jobs N]` (`--jobs`
 //! defaults to 4)
 //! `cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]`
+//! `cambiumdb-sim replay --genome FILE [--trace]`
+//! `cambiumdb-sim search --secs N [--search-seed S] [--out DIR] [--random-baseline |
+//! --seed-baseline]`
 //!
 //! `run` checks every seed in `A..B` (end exclusive) against the invariants, in parallel, and
-//! exits 1 if any fails. `replay` re-runs one seed deterministically, optionally printing its
-//! storage trace and acks. Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`.
-//! Fault profiles: `standard` (default), `checkpoint-damage`.
+//! exits 1 if any fails. It then prints the owners' transition coverage summed over the sweep
+//! and, with at least `GATE_MIN_SEEDS` seeds, also exits 1 if an item the configuration is
+//! expected to reach never was (see `cambiumdb_sim::coverage`). `replay` re-runs one seed (or
+//! one genome file) deterministically, optionally printing its storage trace and acks.
+//! Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`. Fault profiles:
+//! `standard` (default), `checkpoint-damage`.
+//!
+//! `search` runs the coverage-guided genome search (`cambiumdb_sim::search`) for N seconds of
+//! wall time, writing each kept genome to `DIR/NNNN.genome` as it is found (default
+//! `target/search-corpus/`, created if missing; files are numbered after the highest index
+//! already there), and prints the distinct transition pairs seen over time. The committed
+//! corpus in `crates/sim/corpus/` is a trimmed set: refresh it by searching into a scratch
+//! directory and trimming, never by searching into it (see the crate README). Two unguided
+//! baselines print the same lines for the same time: `--random-baseline` runs fresh
+//! `Genome::random` draws from the search seed (the search's own genome space, without its
+//! corpus or mutation), and `--seed-baseline` runs plain seeds 0.. of `run`'s configuration.
+//!
+//! Flags a command would ignore are rejected: `search` takes `--profile`, `--faults` and
+//! `--zombie` only with `--seed-baseline`, and `replay --genome` takes no `--seed` or
+//! configuration flags (the genome holds its whole configuration).
+use cambiumdb_core::coverage::Coverage;
+use cambiumdb_core::coverage::Transition;
 use cambiumdb_core::owner::Notice;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::Outcome;
+use cambiumdb_core::types::OwnerConfig;
+use cambiumdb_sim::coverage::{gate, table, GATE_MIN_SEEDS};
+use cambiumdb_sim::genome::Genome;
 use cambiumdb_sim::invariants::InvariantViolation;
-use cambiumdb_sim::real::{run_seed, sim_config, simulate, FaultProfile};
-use cambiumdb_sim::{LatencyProfile, SimReport};
+use cambiumdb_sim::real::{sim_config, simulate, FaultProfile};
+use cambiumdb_sim::search::Search;
+use cambiumdb_sim::{LatencyProfile, SimConfig, SimReport};
+use rand_chacha::rand_core::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   cambiumdb-sim run --seeds A..B [--profile s3-standard|s3-express|seaweedfs-local]
       [--faults standard|checkpoint-damage] [--zombie] [--jobs N]
       --jobs N   worker threads (default 4, fixed; the sweep never sizes itself to the machine)
-  cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]";
+  cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]
+  cambiumdb-sim replay --genome FILE [--trace]
+  cambiumdb-sim search --secs N [--search-seed S] [--out DIR] [--random-baseline | --seed-baseline]
+      --out DIR          where kept genomes go (default target/search-corpus/)
+      --random-baseline  run random genomes from the search seed instead, unguided
+      --seed-baseline    run plain seeds 0.. (with --profile, --faults, --zombie) instead";
+
+/// Where `search` writes kept genomes unless `--out` says otherwise: a scratch directory, not
+/// the committed (trimmed) corpus in `crates/sim/corpus/`.
+const DEFAULT_SEARCH_DIR: &str = "target/search-corpus/";
+
+/// `search` prints a progress line at least this often.
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 /// Worker threads for `run`. A fixed constant, so a sweep never takes over the whole machine.
 const DEFAULT_JOBS: usize = 4;
+
+/// An unguided run of `search`'s time budget, for comparison with the search.
+#[derive(Clone, Copy)]
+enum Baseline {
+    /// Fresh `Genome::random` draws from the search seed: the search's genome space.
+    RandomGenomes,
+    /// Seeds 0.. of `run`'s configuration (`--profile`, `--faults`, `--zombie`).
+    Seeds,
+}
 
 struct Args {
     cmd: String,
@@ -35,6 +86,23 @@ struct Args {
     zombie: bool,
     trace: bool,
     jobs: usize,
+    secs: Option<u64>,
+    search_seed: u64,
+    out: PathBuf,
+    baseline: Option<Baseline>,
+    genome: Option<PathBuf>,
+    /// Every flag given, in order, so a command can reject the ones it would ignore.
+    given: Vec<String>,
+}
+
+impl Args {
+    /// An error naming the first of `flags` that was given, if any: `what` does not take it.
+    fn reject(&self, what: &str, flags: &[&str]) -> Result<(), String> {
+        match self.given.iter().find(|f| flags.contains(&f.as_str())) {
+            Some(f) => Err(format!("{what} does not take {f}")),
+            None => Ok(()),
+        }
+    }
 }
 
 fn parse() -> Result<Args, String> {
@@ -49,8 +117,15 @@ fn parse() -> Result<Args, String> {
         zombie: false,
         trace: false,
         jobs: DEFAULT_JOBS,
+        secs: None,
+        search_seed: 0,
+        out: PathBuf::from(DEFAULT_SEARCH_DIR),
+        given: Vec::new(),
+        baseline: None,
+        genome: None,
     };
     while let Some(flag) = it.next() {
+        a.given.push(flag.clone());
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--seeds" => {
@@ -73,10 +148,28 @@ fn parse() -> Result<Args, String> {
                 a.faults = FaultProfile::parse(&v).ok_or(format!("unknown fault profile {v}"))?;
             }
             "--jobs" => a.jobs = value()?.parse().map_err(|e| format!("--jobs: {e}"))?,
+            "--secs" => a.secs = Some(value()?.parse().map_err(|e| format!("--secs: {e}"))?),
+            "--search-seed" => {
+                a.search_seed = value()?
+                    .parse()
+                    .map_err(|e| format!("--search-seed: {e}"))?
+            }
+            "--out" => a.out = PathBuf::from(value()?),
+            "--random-baseline" => a.baseline = Some(Baseline::RandomGenomes),
+            "--seed-baseline" => a.baseline = Some(Baseline::Seeds),
+            "--genome" => a.genome = Some(PathBuf::from(value()?)),
             "--zombie" => a.zombie = true,
             "--trace" => a.trace = true,
             f => return Err(format!("unknown flag {f}")),
         }
+    }
+    if a.cmd == "replay" && a.genome.is_some() {
+        let what = "replay --genome (the genome holds its whole configuration)";
+        a.reject(what, &["--seed", "--profile", "--faults", "--zombie"])?;
+    }
+    if a.cmd == "search" && !matches!(a.baseline, Some(Baseline::Seeds)) {
+        let what = "search (only --seed-baseline runs a fixed configuration)";
+        a.reject(what, &["--profile", "--faults", "--zombie"])?;
     }
     Ok(a)
 }
@@ -89,9 +182,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match (args.cmd.as_str(), args.seeds, args.seed) {
-        ("run", Some(range), _) => run(range, &args),
-        ("replay", _, Some(seed)) => replay(seed, &args),
+    match (
+        args.cmd.as_str(),
+        args.seeds,
+        args.seed,
+        args.genome.as_deref(),
+        args.secs,
+    ) {
+        ("run", Some(range), ..) => run(range, &args),
+        ("replay", _, _, Some(path), _) => replay_genome(path, &args),
+        ("replay", _, Some(seed), ..) => replay_seed(seed, &args),
+        ("search", .., Some(secs)) if args.baseline.is_some() => {
+            baseline(Duration::from_secs(secs), &args)
+        }
+        ("search", .., Some(secs)) => search(Duration::from_secs(secs), &args),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -114,6 +218,8 @@ struct Totals {
     corrupted_checkpoints: u64,
     skipped_checkpoints: u64,
     failures: Vec<(u64, InvariantViolation)>,
+    /// Every owner's coverage, over every seed (failed ones too).
+    coverage: Coverage,
 }
 
 impl Totals {
@@ -152,10 +258,16 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
                 if seed >= hi {
                     break;
                 }
-                let result = run_seed(seed, args.profile, args.zombie, args.faults);
+                let run = simulate(
+                    sim_config(seed, args.profile, args.zombie, args.faults),
+                    args.faults.owner_config(),
+                );
+                let result = run.check();
+                let coverage = run.coverage();
                 let mut t = totals.lock().expect("no panics while holding the lock");
+                t.coverage.merge(&coverage);
                 match result {
-                    Ok(r) => t.add(&r),
+                    Ok(()) => t.add(&run.report),
                     Err(v) => t.failures.push((seed, v)),
                 }
             });
@@ -192,16 +304,53 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
     for (seed, v) in &t.failures {
         println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
     }
-    if t.failures.is_empty() {
+    println!("coverage:");
+    print!("{}", table(&t.coverage, args.zombie, args.faults));
+    let gate_ok = if hi.saturating_sub(lo) >= GATE_MIN_SEEDS {
+        let missing = gate(&t.coverage, args.zombie, args.faults);
+        for item in &missing {
+            println!("  MISSING {item}: expected in this configuration, never reached");
+        }
+        missing.is_empty()
+    } else {
+        println!("coverage gate skipped: fewer than {GATE_MIN_SEEDS} seeds");
+        true
+    };
+    if t.failures.is_empty() && gate_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-fn replay(seed: u64, args: &Args) -> ExitCode {
+/// Replays the genome in `path`, as `replay` does a seed.
+fn replay_genome(path: &Path, args: &Args) -> ExitCode {
+    let genome = match std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| Genome::parse(&text))
+    {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let (cfg, owner) = genome.to_config();
+    replay(&path.display().to_string(), cfg, owner, args)
+}
+
+fn replay_seed(seed: u64, args: &Args) -> ExitCode {
+    let label = format!(
+        "seed {seed}{}{}",
+        if args.zombie { " (zombie)" } else { "" },
+        faults_label(args.faults)
+    );
     let cfg = sim_config(seed, args.profile, args.zombie, args.faults);
-    let run = simulate(cfg, args.faults.owner_config());
+    replay(&label, cfg, args.faults.owner_config(), args)
+}
+
+fn replay(label: &str, cfg: SimConfig, owner: OwnerConfig, args: &Args) -> ExitCode {
+    let run = simulate(cfg, owner);
     if args.trace {
         for (i, e) in run.sim.trace().iter().enumerate() {
             println!(
@@ -234,10 +383,8 @@ fn replay(seed: u64, args: &Args) -> ExitCode {
     }
     let r = &run.report;
     println!(
-        "seed {seed}{}{}: steps {}, trace {}, acks {}, crashes {}, pauses {}, resubmits {}, \
+        "{label}: steps {}, trace {}, acks {}, crashes {}, pauses {}, resubmits {}, \
          lost {}, owners {}, closed {:?}",
-        if args.zombie { " (zombie)" } else { "" },
-        faults_label(args.faults),
         r.steps,
         r.trace_len,
         r.acks.len(),
@@ -257,6 +404,163 @@ fn replay(seed: u64, args: &Args) -> ExitCode {
             println!("invariant {} violated: {}", v.id, v.detail);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// One progress line of `search`; `--random-baseline` prints the same.
+fn progress(started: Instant, steps: u64, corpus: usize, pairs: usize) {
+    println!(
+        "{:>6.0}s steps {steps} corpus {corpus} pairs {pairs}",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+/// The next free genome index in `dir`: one past the highest `NNNN.genome` there.
+fn next_index(dir: &Path) -> std::io::Result<u32> {
+    let mut next = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let index = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".genome"))
+            .and_then(|n| n.parse::<u32>().ok());
+        if let Some(i) = index {
+            next = next.max(i + 1);
+        }
+    }
+    Ok(next)
+}
+
+fn search(budget: Duration, args: &Args) -> ExitCode {
+    if let Err(e) = std::fs::create_dir_all(&args.out) {
+        eprintln!("{}: {e}", args.out.display());
+        return ExitCode::FAILURE;
+    }
+    let mut index = match next_index(&args.out) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{}: {e}", args.out.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "search seed {} for {}s, writing to {} from index {index:04}",
+        args.search_seed,
+        budget.as_secs(),
+        args.out.display()
+    );
+    let started = Instant::now();
+    let mut last_print = started;
+    let mut search = Search::new(args.search_seed);
+    let mut steps = 0u64;
+    let mut printed = 0u64;
+    let mut failures = Vec::new();
+    while started.elapsed() < budget {
+        let r = search.step();
+        steps += 1;
+        if r.kept {
+            let path = args.out.join(format!("{index:04}.genome"));
+            index += 1;
+            if let Err(e) = std::fs::write(&path, r.genome.to_text()) {
+                eprintln!("{}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+            if let Some(v) = &r.violation {
+                println!(
+                    "FAIL {}: invariant {} violated: {}",
+                    path.display(),
+                    v.id,
+                    v.detail
+                );
+                failures.push(path);
+            }
+        }
+        if last_print.elapsed() >= PROGRESS_EVERY {
+            last_print = Instant::now();
+            printed = steps;
+            progress(started, steps, search.corpus().len(), search.pairs_seen());
+        }
+    }
+    if printed != steps {
+        progress(started, steps, search.corpus().len(), search.pairs_seen());
+    }
+    if failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        println!(
+            "{} failing genomes (replay each with `replay --genome FILE --trace`):",
+            failures.len()
+        );
+        for path in &failures {
+            println!("  {}", path.display());
+        }
+        ExitCode::FAILURE
+    }
+}
+
+fn baseline(budget: Duration, args: &Args) -> ExitCode {
+    let mode = args.baseline.expect("baseline mode");
+    match mode {
+        Baseline::RandomGenomes => println!(
+            "random-genome baseline, search seed {}, for {}s",
+            args.search_seed,
+            budget.as_secs()
+        ),
+        Baseline::Seeds => println!(
+            "seed baseline{}{} for {}s",
+            if args.zombie { " (zombie)" } else { "" },
+            faults_label(args.faults),
+            budget.as_secs()
+        ),
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(args.search_seed);
+    let started = Instant::now();
+    let mut last_print = started;
+    let mut seen: BTreeSet<(Transition, Transition)> = BTreeSet::new();
+    let mut failures = 0u64;
+    let mut runs = 0u64;
+    let mut printed = 0u64;
+    while started.elapsed() < budget {
+        let (run, genome) = match mode {
+            Baseline::RandomGenomes => {
+                let g = Genome::random(&mut rng);
+                (g.run(), Some(g))
+            }
+            Baseline::Seeds => (
+                simulate(
+                    sim_config(runs, args.profile, args.zombie, args.faults),
+                    args.faults.owner_config(),
+                ),
+                None,
+            ),
+        };
+        if let Err(v) = run.check() {
+            match genome {
+                Some(g) => println!(
+                    "FAIL random genome {runs}: invariant {}: {}\n{}",
+                    v.id,
+                    v.detail,
+                    g.to_text()
+                ),
+                None => println!("FAIL seed {runs}: invariant {}: {}", v.id, v.detail),
+            }
+            failures += 1;
+        }
+        seen.extend(run.coverage().pairs().map(|(pair, _)| pair));
+        runs += 1;
+        if last_print.elapsed() >= PROGRESS_EVERY {
+            last_print = Instant::now();
+            printed = runs;
+            progress(started, runs, 0, seen.len());
+        }
+    }
+    if printed != runs {
+        progress(started, runs, 0, seen.len());
+    }
+    if failures == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

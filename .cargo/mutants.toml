@@ -1,0 +1,70 @@
+# cargo-mutants configuration (27.1). Mutates cambiumdb-core only; each mutant is tested with
+# the core's own tests plus the simulator's tests and its short invariant sweep.
+#
+# This file is also the exclusions file: every excluded mutant or file carries a comment that
+# says why. A surviving mutant fails the job unless it is excluded here with a reason.
+
+# Which files: run with `-p cambiumdb-core` (every file of the core). `examine_globs` is
+# deliberately not set here: cargo-mutants adds the config's globs to `--file`, so setting it
+# would make `--file crates/core/src/keys.rs` examine the whole crate.
+
+# Test packages run for every mutant. `cambiumdb-sim` holds the simulator and its sweep.
+test_package = ["cambiumdb-core", "cambiumdb-sim"]
+
+# Release speed with debug assertions on: the core's `debug_assert!`s are part of its checks.
+profile = "sweep"
+
+# The leading `--` hands the rest to the test harness. `--include-ignored` runs the ignored
+# tests too: `mutant_sweep` (500 seeds) and `corner_genomes_finish` (the genome-bound corners,
+# about 3 s per mutant). It would also run the 30000-seed coverage test, so that one is
+# skipped: CI's sweeps already apply its gate.
+additional_cargo_test_args = [
+  "--",
+  "--include-ignored",
+  "--skip",
+  "sweep_reaches_every_expected_item",
+]
+
+# A mutant that makes a loop spin or a run hang is cut off at this multiple of the unmutated
+# test time (and at least `minimum_test_timeout` seconds).
+timeout_multiplier = 5
+minimum_test_timeout = 60
+
+# Whole files are excluded with `exclude_globs`, individual mutants with `exclude_re` (matched
+# against the names `cargo mutants --list` prints).
+exclude_globs = [
+  # Deliberate runtime bugs that the simulator's non-vacuity tests switch on; mutating them
+  # only makes more bugs, and the tests assert exactly those bugs are caught.
+  "crates/core/src/mutation.rs",
+  # Test-only transition counters. They observe the core and never feed back into it, so a
+  # mutant here cannot change behaviour that a correctness test could see.
+  "crates/core/src/coverage.rs",
+]
+
+# Each entry is anchored to one file and function (not line numbers, which drift) and matches only
+# the mutants named in its comment. Entries added after the first full run
+# (docs/design/measurements/2026-12-03-mutants-core.md).
+exclude_re = [
+  # `Owner::send` numbers requests with `next_req += 1`. With `-=` the counter wraps (the sweep
+  # profile turns overflow checks off) and still hands out distinct ids, which is all a `ReqId`
+  # promises: the driver echoes it back and the owner looks it up. Equivalent.
+  # Anchored to the function, not the line: re-check it if the function gains another matching
+  # operator.
+  '^crates/core/src/owner/mod\.rs:\d+:\d+: replace \+= with -= in Owner::send$',
+  # The `s == slot` guards on a checkpoint response cannot be false: only one checkpoint
+  # request is outstanding at a time, a response is matched to its request by `ReqId` before
+  # it gets here, and the in-flight checkpoint is cleared only by that request's own answer or
+  # by closing (which drops every pending request). Defensive, so `true` is equivalent.
+  # Anchored to the function, not the line: re-check it if the function gains another matching
+  # operator.
+  '^crates/core/src/owner/checkpoint\.rs:\d+:\d+: replace match guard s == slot with true in Owner::on_checkpoint_response$',
+  # `Owner::on_probe` handling a `None` at `slot`: `slot < n` (is this a lower end than the one
+  # known?) and `retain(|&r| r < slot)` (keep only refetches below the end) differ from `<=`
+  # only when `slot` equals the known end or a pending refetch. Neither can happen: a slot is
+  # answered once per issue, nothing at or above the known end is issued again, and a slot
+  # leaves `refetch` when it is re-issued, so the slot answering `None` is in neither.
+  # Equivalent.
+  # Anchored to the function, not the line: re-check it if the function gains another matching
+  # operator.
+  '^crates/core/src/owner/recovery\.rs:\d+:\d+: replace < with <= in Owner::on_probe$',
+]

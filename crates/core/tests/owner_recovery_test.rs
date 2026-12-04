@@ -300,6 +300,22 @@ fn corrupt_segment_closes_corrupt() {
         s.closed
     );
     assert_eq!(owner.phase_name(), "closed");
+
+    // A valid segment of this namespace stored under another slot's key is caught by the slot
+    // check itself, before any replay.
+    let log = build_log(&ns(), &specs());
+    let mut s = ScriptedStorage::new();
+    s.insert_epochs(&ns(), &[1]);
+    s.insert_log(&ns(), &log[..1]);
+    s.insert(keys::log(&ns(), SegNo(2)), log[0].bytes.clone());
+    let owner = s.start(cfg(), &ns(), US);
+    assert_eq!(
+        s.closed,
+        Some(CloseReason::Corrupt(
+            "slot 2 holds namespace \"ws\" segment 1".into()
+        ))
+    );
+    assert_eq!(owner.phase_name(), "closed");
 }
 
 /// The zombie (epoch 1) lands slot 2 just before our fence put.
@@ -545,6 +561,32 @@ fn submit_during_recovery_is_acked_not_committed_on_close() {
     s.run(&mut owner);
     assert_eq!(s.acks, vec![(ClientTag(1), Outcome::NotCommitted)]);
     assert!(s.closed.is_some());
+}
+
+#[test]
+fn submit_after_close_is_acked_not_committed_at_once() {
+    let mut s = ScriptedStorage::new();
+    s.on(
+        |r| matches!(r, StorageRequest::List { .. }),
+        Action::Respond(StorageResponse::List(Err(StorageError::Permanent(
+            "x".into(),
+        )))),
+    );
+    let mut owner = s.start(cfg(), &ns(), US);
+    assert_eq!(owner.phase_name(), "closed");
+    let op = Op {
+        op_id: OpId([4; 16]),
+        origin: "t".into(),
+        requirements: BTreeMap::new(),
+        updates: BTreeMap::from([(path("a"), Update::Delete)]),
+        reads: BTreeMap::new(),
+    };
+    s.submit(&mut owner, op, ClientTag(9));
+    assert_eq!(s.acks, vec![(ClientTag(9), Outcome::NotCommitted)]);
+    assert!(s
+        .issued
+        .iter()
+        .all(|r| matches!(r, StorageRequest::List { .. })));
 }
 
 #[test]
@@ -946,4 +988,179 @@ fn fallback_lengthens_tail_so_next_checkpoint_triggers_sooner() {
     assert!(checkpoints_after_one_commit(true));
     // Control: since ckpt/3 the tail is slots 4-7: 4 segments, below 5.
     assert!(!checkpoints_after_one_commit(false));
+}
+
+/// A Get other than `next_replay` is issued only while one largest-seen segment per outstanding
+/// Get, its own included, fits `probe_bytes`, and a reservation that fits exactly is allowed.
+/// With in-order answers nothing is buffered, so a budget of `k` segments allows `k` Gets in
+/// flight.
+#[test]
+fn probe_reserves_the_largest_segment_per_get_up_to_the_exact_budget() {
+    let log = build_log(&ns(), &many(12));
+    let len = log[0].bytes.len() as u64;
+    assert!(log.iter().all(|b| b.bytes.len() as u64 == len));
+    for k in [2u64, 3, 5] {
+        let mut s = ScriptedStorage::new();
+        s.insert_epochs(&ns(), &[1]);
+        s.insert_log(&ns(), &log);
+        let config = OwnerConfig {
+            probe_bytes: k * len,
+            ..cfg()
+        };
+        let owner = s.start(config, &ns(), US);
+        assert_serving(&owner, &s);
+        assert_eq!(owner.index().last_segment(), SegNo(13));
+        assert_eq!(
+            s.max_outstanding_log_gets as u64, k,
+            "budget of {k} segments"
+        );
+    }
+}
+
+/// A `None` below slots already buffered or awaiting a refetch ends the log there: the buffered
+/// bytes above it are released and only the refetches below it are kept, so the probe still
+/// replays every slot below the hole and fences at it.
+#[test]
+fn hole_in_the_tail_drops_what_lies_above_it() {
+    const KIB: usize = 1 << 10;
+    let big = Bytes::from(vec![5u8; 20 * KIB]);
+    let mut specs: Vec<SegSpec> = (0..5)
+        .map(|i| SegSpec::puts(1, vec![(i as u8, "small", b"s")]))
+        .collect();
+    specs.extend((5..15).map(|i| SegSpec {
+        epoch: 1,
+        writer: ZOMBIE,
+        puts: vec![(i as u8, "big", big.clone())],
+    }));
+    let log = build_log(&ns(), &specs);
+    for hole in [9u64, 12, 14] {
+        let mut s = ScriptedStorage::new();
+        s.order = Order::ReverseBatch;
+        s.insert_epochs(&ns(), &[1]);
+        s.insert_log(&ns(), &log);
+        s.objects.remove(&keys::log(&ns(), SegNo(hole)));
+        let config = OwnerConfig {
+            probe_bytes: 64 * KIB as u64,
+            ..cfg()
+        };
+        let owner = s.start(config, &ns(), US);
+        assert_eq!(owner.phase_name(), "serving", "hole at {hole}");
+        assert_eq!(
+            owner.index().last_segment(),
+            SegNo(hole),
+            "fence at the hole"
+        );
+        assert_same_entries(
+            owner.index(),
+            &replay_all(&log[..hole as usize - 1]),
+            &BTreeSet::from(["small", "big"]),
+        );
+    }
+}
+
+/// Probe byte accounting with the answers' order pinned by holding Gets: a buffered segment
+/// counts against `probe_bytes` until it is replayed, a segment that brings the buffer exactly
+/// to the budget is buffered (not dropped for a refetch), and replaying releases its bytes.
+#[test]
+fn probe_buffer_accounting_is_exact() {
+    // Equal small segments, except slot 4, which is at least twice their size.
+    let mut specs = many(8);
+    specs[3] = SegSpec {
+        epoch: 1,
+        writer: ZOMBIE,
+        puts: vec![(3, "p3", Bytes::from(vec![9u8; 1_000]))],
+    };
+    let log = build_log(&ns(), &specs);
+    let len = log[0].bytes.len() as u64;
+    let big = log[3].bytes.len() as u64;
+    assert!(big >= 2 * len);
+    assert!(log
+        .iter()
+        .enumerate()
+        .all(|(i, b)| i == 3 || b.bytes.len() as u64 == len));
+    let get_of = |slot: u64| {
+        let k = keys::log(&ns(), SegNo(slot));
+        move |r: &StorageRequest| is_get_of(r, &k)
+    };
+    let setup = |budget: u64| {
+        let mut s = ScriptedStorage::new();
+        s.insert_epochs(&ns(), &[1]);
+        s.insert_log(&ns(), &log);
+        s.on(get_of(2), Action::Hold);
+        let config = OwnerConfig {
+            probe_bytes: budget,
+            ..cfg()
+        };
+        let owner = s.start(config, &ns(), US);
+        assert_eq!(owner.phase_name(), "probe_tail");
+        (s, owner)
+    };
+
+    // Budget `len + big`: with slot 2 held, slots from 3 on are issued against reservations of
+    // `len` and answered in order. Slot 3 is buffered, and slot 4, larger than reserved, brings
+    // the buffer exactly to the budget, so it is buffered too, not fetched again. (Later slots
+    // no longer fit and are refetched.)
+    let (mut s, mut owner) = setup(len + big);
+    s.release_held();
+    s.run(&mut owner);
+    assert_serving(&owner, &s);
+    for slot in 1..=4 {
+        assert_eq!(s.count_issued(get_of(slot)), 1, "slot {slot} fetched once");
+    }
+
+    // Budget of two small segments: slot 3 is buffered behind held slot 2. Once both replay the
+    // buffer is empty again, so slots 4 and 5 are both issued while 4 is held.
+    let (mut s, mut owner) = setup(2 * len);
+    assert_eq!(s.count_issued(get_of(4)), 0);
+    s.on(get_of(4), Action::Hold);
+    s.release_held();
+    s.run(&mut owner);
+    assert_eq!(s.held_count(), 1);
+    assert_eq!(
+        s.count_issued(get_of(5)),
+        1,
+        "the replayed bytes were released"
+    );
+    s.release_held();
+    s.run(&mut owner);
+    assert_serving(&owner, &s);
+}
+
+#[test]
+fn awaits_only_requests_still_pending() {
+    use cambiumdb_core::owner::{Input, StateMachine};
+    let storage_reqs = |outs: Vec<Output>| -> Vec<ReqId> {
+        outs.into_iter()
+            .filter_map(|o| match o {
+                Output::Storage { req, .. } => Some(req),
+                _ => None,
+            })
+            .collect()
+    };
+    let (mut owner, initial) = Owner::new(cfg(), ns(), US, Instant(0));
+    let list = storage_reqs(initial);
+    assert_eq!(list.len(), 1);
+    assert!(owner.awaits(list[0]));
+    assert!(!owner.awaits(ReqId(list[0].0 + 100)));
+
+    owner.handle(
+        Input::Storage {
+            req: list[0],
+            resp: StorageResponse::List(Ok(vec![])),
+        },
+        Instant(0),
+    );
+    let put = storage_reqs(std::iter::from_fn(|| owner.poll()).collect());
+    assert!(!owner.awaits(list[0]), "answered");
+    assert!(owner.awaits(put[0]));
+
+    // A transient answer moves the retry to a timer: the old id is no longer awaited.
+    owner.handle(
+        Input::Storage {
+            req: put[0],
+            resp: StorageResponse::Put(Err(StorageError::Transient)),
+        },
+        Instant(0),
+    );
+    assert!(!owner.awaits(put[0]));
 }

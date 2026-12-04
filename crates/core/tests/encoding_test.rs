@@ -442,3 +442,42 @@ fn version_1_is_rejected() {
         "unsupported version"
     );
 }
+
+/// A frame with valid magic, version and CRC but a body too short for what follows is rejected
+/// at the body, not as a truncated header: the header check is exactly the 9-byte prefix.
+#[test]
+fn short_bodies_are_rejected_past_the_header() {
+    let framed = |magic: &[u8; 4], body: &[u8]| {
+        let mut buf = magic.to_vec();
+        buf.push(2);
+        buf.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
+        buf.extend_from_slice(body);
+        buf
+    };
+    assert_eq!(
+        decode_segment(&framed(b"CDBL", &[])[..8])
+            .unwrap_err()
+            .reason,
+        "truncated header"
+    );
+    assert_eq!(
+        decode_segment(&framed(b"CDBL", &[])).unwrap_err().reason,
+        "truncated meta length"
+    );
+    assert_eq!(
+        decode_segment(&framed(b"CDBL", &[0, 0, 0]))
+            .unwrap_err()
+            .reason,
+        "truncated meta length"
+    );
+    assert_eq!(
+        decode_segment(&framed(b"CDBL", &[0, 0, 0, 0]))
+            .unwrap_err()
+            .reason,
+        "undecodable segment meta"
+    );
+    assert_eq!(
+        decode_checkpoint(&framed(b"CDBC", &[])).unwrap_err().reason,
+        "undecodable checkpoint"
+    );
+}
