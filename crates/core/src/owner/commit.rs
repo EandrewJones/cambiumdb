@@ -13,15 +13,16 @@
 //!      state, then the in-flight batch, then earlier ops of the building batch. The verdict is
 //!      final for that batch, but is acked only once the segment recording it is durable.
 //! - **The expiry cutoff.** Each frozen segment (a batch here, the fence in recovery) records
-//!   `max(frozen_cutoff, wall_ms - op_retention_ms, count_cutoff)`; applying it prunes the
-//!   outcomes below it. It never makes an op apply twice. Say op X with id time `t` was logged
+//!   `max(frozen_cutoff, min(wall_ms - op_retention_ms, newest), count_cutoff)`, `newest` being
+//!   the newest outcome's id time; applying it prunes the outcomes below it. It never makes an op apply twice. Say op X with id time `t` was logged
 //!   in segment `s` and is resubmitted later. Header cutoffs never decrease along the log, as
 //!   each is a `max` with the one before. If X's outcome is still in the index, step 1 returns
 //!   it. If it was pruned, some applied cutoff `c' > t`, so the frozen cutoff is at least `c'`
 //!   and step 3 answers `Expired` before anything is evaluated. Every owner's index is a
 //!   replay of the same log, so this holds across owners. Wall time and `max_outcomes` only
 //!   choose which outcomes are kept: clock skew gives a spurious `Expired` or longer
-//!   retention, never a second application. An op admitted before a raise is still logged
+//!   retention, never a second application. The clamp to `newest` bounds a wild owner clock:
+//!   it can expire only ids at or below what is already logged, never honest new ones. An op admitted before a raise is still logged
 //!   (the log check uses the cutoff before its segment) and acked `Committed`.
 //! - **Batches.** The first op of a batch arms the window. A batch closes when the window
 //!   passes or when the next op would exceed `max_batch_ops` / `max_batch_bytes` (it closes at
@@ -304,17 +305,21 @@ impl Owner {
     }
 
     /// The cutoff to record in a segment frozen now (a batch or the fence):
-    /// `max(frozen_cutoff, wall_ms - op_retention_ms, count_cutoff)`. The wall term is skipped
-    /// before the first `WallClock` and when retention is unbounded; `count_cutoff` is the id
-    /// time of the oldest of the newest `max_outcomes` outcomes, when there are more.
+    /// `max(frozen_cutoff, min(wall_ms - op_retention_ms, newest), count_cutoff)`, where
+    /// `newest` is the id time of the newest outcome. The wall term is skipped before the first
+    /// `WallClock`, when retention is unbounded and when there are no outcomes; `count_cutoff`
+    /// is the id time of the oldest of the newest `max_outcomes` outcomes, when there are more.
     pub(super) fn next_cutoff(&self) -> u64 {
-        let wall = match self.wall_ms {
-            Some(w) if self.config.op_retention_ms != u64::MAX => {
-                w.saturating_sub(self.config.op_retention_ms)
+        let outcomes = self.index.outcomes();
+        // Clamped to the newest outcome's id time, so a wild wall clock (an NTP glitch, a
+        // far-future reading) can expire only ids at or below what is already logged.
+        let newest = outcomes.keys().next_back().map(OpId::unix_ms);
+        let wall = match (self.wall_ms, newest) {
+            (Some(w), Some(newest)) if self.config.op_retention_ms != u64::MAX => {
+                w.saturating_sub(self.config.op_retention_ms).min(newest)
             }
             _ => 0,
         };
-        let outcomes = self.index.outcomes();
         let excess = (outcomes.len() as u64).saturating_sub(self.config.max_outcomes);
         let count = if excess > 0 {
             // Walks only the excess.

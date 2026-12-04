@@ -67,6 +67,7 @@ Local-cache and field-node retention wait for #8 and field nodes (see Non-goals)
   - `count_cutoff` is the id time of the outcome at position `len − max_outcomes` from the oldest end of the owner's outcome set when `len > max_outcomes`, and 0 otherwise. Finding it walks only the excess: `iter().nth(len − max_outcomes)`.
   - Same-millisecond ties may keep a few more than `max_outcomes`.
   - An owner that never received `WallClock` skips the wall term.
+  - The wall term is clamped to the newest outcome's id time (`min(wall_ms − op_retention_ms, newest)`, skipped when the outcome set is empty), so a wild owner clock can only expire ids at or below what is already logged.
   - `Index` and `Checkpoint` carry the cutoff. `apply_segment` raises the index's cutoff to the header's (never lowers it) and prunes outcomes below it, so replay stays a pure function of the log.
 - **Admission order:**
   1. The stored outcome, if known.

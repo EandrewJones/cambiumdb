@@ -1171,19 +1171,32 @@ fn times_logged(s: &ScriptedStorage, id: OpId) -> usize {
         .count()
 }
 
-/// Commits op 1 at t = 9_500 under wall clock 10_000 (slot 2, cutoff 9_000), then, under wall
-/// clock 20_000, submits op 2 at t = 20_000 and freezes it with its segment put (slot 3,
+/// Serving under `expiry_cfg`, with one op (`z`, id time 30_000, seq 1) committed in slot 2
+/// before any wall clock. The wall term of the cutoff is clamped to the newest outcome's id
+/// time, so this op lets wall clocks up to 31_000 set the cutoff in full. Scenarios start at
+/// slot 3 and seq 2.
+fn serving_primed() -> (ScriptedStorage, Owner) {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    commit(&mut s, &mut owner, put_at(30_000, 1_000, "z"), 1_000);
+    assert_eq!(s.acks, vec![(ClientTag(1_000), committed(1))]);
+    assert_eq!(owner.index().expiry_cutoff_ms(), 0);
+    s.acks.clear();
+    (s, owner)
+}
+
+/// Commits op 1 at t = 9_500 under wall clock 10_000 (slot 3, cutoff 9_000), then, under wall
+/// clock 20_000, submits op 2 at t = 20_000 and freezes it with its segment put (slot 4,
 /// cutoff 19_000) held in flight.
 fn with_raise_in_flight() -> (ScriptedStorage, Owner) {
-    let (mut s, mut owner) = serving_with(expiry_cfg());
+    let (mut s, mut owner) = serving_primed();
     wall_clock(&mut s, &mut owner, 10_000);
     commit(&mut s, &mut owner, put_at(9_500, 1, "a"), 1);
     assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
     wall_clock(&mut s, &mut owner, 20_000);
-    s.on(move |r| is_put_to(r, &log_key(3)), Action::Hold);
+    s.on(move |r| is_put_to(r, &log_key(4)), Action::Hold);
     commit(&mut s, &mut owner, put_at(20_000, 2, "b"), 2);
-    assert_eq!(s.held_count(), 1, "slot 3 is in flight");
-    let inflight = segments_put(&s).pop().expect("slot 3 put");
+    assert_eq!(s.held_count(), 1, "slot 4 is in flight");
+    let inflight = segments_put(&s).pop().expect("slot 4 put");
     assert_eq!(inflight.header.expiry_cutoff_ms, 19_000);
     assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
     (s, owner)
@@ -1200,18 +1213,41 @@ fn wall_clock_sets_cutoff_in_next_segment() {
     wall_clock(&mut s, &mut owner, 10_000);
     commit(&mut s, &mut owner, put_at(10_000, 1, "a"), 1);
     assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
-    assert_eq!(seg_at(&s, 2).header.expiry_cutoff_ms, 9_000);
+    assert_eq!(
+        seg_at(&s, 2).header.expiry_cutoff_ms,
+        0,
+        "no outcome yet to clamp the wall term to: it is skipped"
+    );
+    commit(&mut s, &mut owner, put_at(10_000, 2, "a"), 2);
+    assert_eq!(seg_at(&s, 3).header.expiry_cutoff_ms, 9_000);
     assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
 
     // The owner keeps the largest wall clock it saw.
     wall_clock(&mut s, &mut owner, 5_000);
-    commit(&mut s, &mut owner, put_at(10_000, 2, "a"), 2);
-    assert_eq!(seg_at(&s, 3).header.expiry_cutoff_ms, 9_000);
+    commit(&mut s, &mut owner, put_at(10_000, 3, "a"), 3);
+    assert_eq!(seg_at(&s, 4).header.expiry_cutoff_ms, 9_000);
+}
+
+#[test]
+fn wild_wall_clock_cannot_expire_new_ops() {
+    let (mut s, mut owner) = serving_with(expiry_cfg());
+    wall_clock(&mut s, &mut owner, 10_000);
+    commit(&mut s, &mut owner, put_at(10_000, 1, "a"), 1);
+    commit(&mut s, &mut owner, put_at(10_050, 2, "a"), 2);
+    // A bogus reading far in the future; the owner keeps it as its max.
+    wall_clock(&mut s, &mut owner, u64::MAX);
+    commit(&mut s, &mut owner, put_at(10_060, 3, "a"), 3);
+    let h = seg_at(&s, 4).header.expiry_cutoff_ms;
+    assert_eq!(h, 10_050, "clamped to the newest logged id time");
+    // A fresh op stamped by a sane clock, just after the newest logged one, still commits.
+    commit(&mut s, &mut owner, put_at(10_061, 4, "a"), 4);
+    assert_eq!(s.acks.last(), Some(&(ClientTag(4), committed(4))));
+    assert!(seg_at(&s, 5).header.expiry_cutoff_ms <= 10_060);
 }
 
 #[test]
 fn old_id_acked_expired_and_not_logged() {
-    let (mut s, mut owner) = serving_with(expiry_cfg());
+    let (mut s, mut owner) = serving_primed();
     wall_clock(&mut s, &mut owner, 10_000);
     commit(&mut s, &mut owner, put_at(10_000, 1, "a"), 1);
     assert_eq!(owner.index().expiry_cutoff_ms(), 9_000);
@@ -1224,7 +1260,7 @@ fn old_id_acked_expired_and_not_logged() {
     );
     // At the cutoff itself the id is still admitted.
     commit(&mut s, &mut owner, put_at(9_000, 3, "c"), 3);
-    assert_eq!(s.acks.last(), Some(&(ClientTag(3), committed(2))));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(3), committed(3))));
 
     assert_eq!(times_logged(&s, oid_at(8_999, 2)), 0);
     assert_eq!(owner.index().version(&path("b")), Seq(0));
@@ -1236,9 +1272,9 @@ fn known_outcome_wins_over_expiry() {
     let (mut s, mut owner) = with_raise_in_flight();
     // Op 1 (t = 9_500) is below the in-flight cutoff, but its outcome is still known.
     s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(3));
-    assert_eq!(s.acks.last(), Some(&(ClientTag(3), committed(1))));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(3), committed(2))));
 
-    // Once slot 3 lands its outcome is pruned, and the same id is expired.
+    // Once slot 4 lands its outcome is pruned, and the same id is expired.
     s.release_held();
     s.run(&mut owner);
     assert_eq!(owner.index().expiry_cutoff_ms(), 19_000);
@@ -1259,7 +1295,7 @@ fn inflight_cutoff_governs_admission() {
     s.release_held();
     s.run(&mut owner);
     assert_eq!(s.closed, None);
-    assert_eq!(s.acks.last(), Some(&(ClientTag(4), committed(3))));
+    assert_eq!(s.acks.last(), Some(&(ClientTag(4), committed(4))));
     assert_eq!(times_logged(&s, oid_at(15_000, 3)), 0);
 }
 
@@ -1267,15 +1303,15 @@ fn inflight_cutoff_governs_admission() {
 /// old cutoff, is still logged and acked `Committed`, and a later resubmit is expired.
 #[test]
 fn pending_across_raise_commits_then_expires() {
-    let (mut s, mut owner) = serving_with(expiry_cfg());
+    let (mut s, mut owner) = serving_primed();
     wall_clock(&mut s, &mut owner, 10_000);
     s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(1));
     // The wall clock moves before the batch freezes: its segment records cutoff 19_000.
     wall_clock(&mut s, &mut owner, 20_000);
     s.run(&mut owner);
     assert_eq!(s.closed, None);
-    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
-    assert_eq!(seg_at(&s, 2).header.expiry_cutoff_ms, 19_000);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(2))]);
+    assert_eq!(seg_at(&s, 3).header.expiry_cutoff_ms, 19_000);
     s.submit(&mut owner, put_at(9_500, 1, "a"), ClientTag(2));
     assert_eq!(s.acks.last(), Some(&(ClientTag(2), Outcome::Expired)));
 }
@@ -1294,12 +1330,12 @@ fn far_future_id_not_committed() {
 
 #[test]
 fn slow_client_clock_expires_never_reapplies() {
-    let (mut s, mut owner) = serving_with(expiry_cfg());
+    let (mut s, mut owner) = serving_primed();
     wall_clock(&mut s, &mut owner, 10_000);
     // A client clock 900 ms slow: its op is admitted and commits once.
     let x = put_at(9_100, 1, "a");
     commit(&mut s, &mut owner, x.clone(), 1);
-    assert_eq!(s.acks, vec![(ClientTag(1), committed(1))]);
+    assert_eq!(s.acks, vec![(ClientTag(1), committed(2))]);
     wall_clock(&mut s, &mut owner, 10_200);
     commit(&mut s, &mut owner, put_at(10_200, 2, "b"), 2);
     assert_eq!(owner.index().expiry_cutoff_ms(), 9_200);
@@ -1308,8 +1344,8 @@ fn slow_client_clock_expires_never_reapplies() {
     commit(&mut s, &mut owner, x.clone(), 3);
     assert_eq!(s.acks.last(), Some(&(ClientTag(3), Outcome::Expired)));
     assert_eq!(times_logged(&s, x.op_id), 1);
-    assert_eq!(owner.index().version(&path("a")), Seq(1));
-    assert_eq!(owner.index().last_seq(), Seq(2));
+    assert_eq!(owner.index().version(&path("a")), Seq(2));
+    assert_eq!(owner.index().last_seq(), Seq(3));
 
     // A fresh op stamped by the slow clock is spuriously expired, and never logged.
     commit(&mut s, &mut owner, put_at(9_150, 4, "c"), 4);
