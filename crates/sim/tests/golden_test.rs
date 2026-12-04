@@ -15,7 +15,7 @@ use cambiumdb_sim::stepping::{Run, Stop, StopReason};
 use cambiumdb_sim::storage_model::LatencyProfile;
 
 /// The corpus genomes, listed explicitly so the test needs no filesystem on wasip1.
-const CORPUS: [&str; 15] = [
+const CORPUS: [&str; 16] = [
     include_str!("../corpus/0000.genome"),
     include_str!("../corpus/0001.genome"),
     include_str!("../corpus/0002.genome"),
@@ -31,6 +31,7 @@ const CORPUS: [&str; 15] = [
     include_str!("../corpus/0012.genome"),
     include_str!("../corpus/0013.genome"),
     include_str!("../corpus/0014.genome"),
+    include_str!("../corpus/0015.genome"),
 ];
 
 fn runs() -> Vec<(String, SimConfig, OwnerConfig)> {

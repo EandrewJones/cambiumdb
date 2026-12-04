@@ -1584,6 +1584,80 @@ fn hash_break_below_a_witnessed_floor_restarts() {
         "the junk is read once, before the restart"
     );
     assert_eq!(owner.compactor_seed().checkpoint, SegNo(3));
+    #[cfg(feature = "coverage")]
+    {
+        use cambiumdb_core::coverage::{Item, Transition};
+        let cov = owner.coverage();
+        assert_eq!(cov.count(Item::Transition(Transition::T28)), 1);
+        assert_eq!(cov.count(Item::Transition(Transition::T27)), 0);
+    }
+}
+
+#[test]
+fn hash_break_in_the_slot_rules_absorb_restarts() {
+    // GC deleted log/2 under ckpt/3 and its summary. The probe ends at the hole, and just
+    // before our fence put there a stale owner's junk fence (epoch 2) lands in it. The slot
+    // rule absorbs the junk (a lower epoch while fencing) and fences at 3, where the real
+    // log/3 does not chain onto the junk: the break witness restarts from ckpt/3.
+    let CkptFixture {
+        log, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.insert_epochs(&ns(), &[1, 2]);
+    s.objects.remove(&keys::log(&ns(), SegNo(2)));
+    let junk = build_next(&ns(), 2, 2, log[0].hash, &SegSpec::puts(2, vec![]), 9);
+    let (k2, k3, b3) = (
+        keys::log(&ns(), SegNo(2)),
+        ckpt_key(3),
+        encode_checkpoint(&ck3),
+    );
+    let k2c = k2.clone();
+    s.on(
+        move |r| is_put_to(r, &k2c),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(k2, junk.bytes);
+            summarise(objs, &k3);
+            objs.insert(k3, b3);
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(fence_at(&s, 6).header.prev_hash, log[4].hash);
+    // The absorbed junk was forwarded to the compactor before the break (it chain-checks
+    // notices); only the real fence after it is served.
+    assert_eq!(committed_slots(&s), vec![SegNo(2), SegNo(6)]);
+    assert_eq!(sum_lists(&s), 1);
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(3));
+}
+
+#[test]
+fn break_restarts_use_up_the_restarts_and_close_history_trimmed() {
+    // The witnessed break of `junk_in_hole`, but ckpt/3 (summarised when written) is damaged:
+    // the first pass skips it and meets the break; every restart finds only the damaged
+    // ckpt/3 at or above the broken slot.
+    let CkptFixture { ck3, mut s, .. } = ckpt_fixture();
+    s.insert_epochs(&ns(), &[1, 2]);
+    let junk = build_next(
+        &ns(),
+        2,
+        2,
+        s.objects
+            .get(&keys::log(&ns(), SegNo(1)))
+            .map(|b| segment_hash(b))
+            .unwrap(),
+        &SegSpec::puts(2, vec![]),
+        9,
+    );
+    s.insert(keys::log(&ns(), SegNo(2)), junk.bytes);
+    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
+    s.insert(sum_of(&ckpt_key(3)), Bytes::from_static(b"a summary"));
+    let owner = s.start(cfg(), &ns(), US);
+    assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
+    assert_eq!(owner.phase_name(), "closed");
+    // The first pass and 3 restarts each skip ckpt/3; one break witness List.
+    assert_eq!(skipped_segments(&s), vec![SegNo(3); 4]);
+    assert_eq!(sum_lists(&s), 1);
+    assert_eq!(log_gets(&s, 2), 1, "never replayed through the junk again");
+    assert!(s.committed.is_empty());
 }
 
 #[test]

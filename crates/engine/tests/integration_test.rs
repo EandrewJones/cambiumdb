@@ -247,11 +247,13 @@ async fn cold_start_reports_phase_split_and_median() {
         .map(str::trim)
         .skip(1)
         .collect();
-    assert_eq!(cells.len(), 7, "{median}");
-    for c in cells {
+    assert_eq!(cells.len(), 8, "{median}");
+    // check_break (the 7th column) is empty: no open here meets a broken hash chain.
+    assert_eq!(cells[6], "-", "{median}");
+    for (i, c) in cells.into_iter().enumerate().filter(|(i, _)| *i != 6) {
         assert!(
             c.parse::<f64>().is_ok(),
-            "non-numeric cell {c:?} in {median}"
+            "non-numeric cell {i} {c:?} in {median}"
         );
     }
 }

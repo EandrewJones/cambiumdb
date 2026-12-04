@@ -422,11 +422,11 @@ Kept fences can later be bounded by lease expiry once #15 exists.
   - log retention with `keep_checkpoints = 1`, a small trigger, a second racing compactor, and delete faults;
   - pauses and the zombie supply stale owners;
   - invariants read the storage model's *history* of first-landed objects;
-  - **12:** a `Created` put at a previously occupied log key is an empty fence, and its owner acks nothing before restarting;
+  - **12:** a `Created` put at a previously occupied log key is an empty fence, and its owner acks nothing before restarting; or it is the very segment that first landed there (a serving owner re-putting its own `Ambiguous` batch after a stalled slot-rule Get found the slot deleted; ruling R40, D1);
   - **13:** kept fences and the newest checkpoint are never deleted;
-  - **14:** every live index entry and every eligible retained checkpoint resolves to a present object with matching CRC or SHA-256;
-  - **15:** every deleted log slot is at or below a listed checkpoint;
-  - coverage expects T27 and the GC transitions.
+  - **14:** every live entry of the final state, and of every eligible retained checkpoint at or above the highest floor any GC pass chose, resolves to a present object with matching CRC or SHA-256 (below that floor a checkpoint may lose history legitimately until the next pass deletes it: a pass cut short by a crash, or a racing compactor's checkpoint landing below a floor after that pass listed `ckpt/`; ruling R40, D3);
+  - **15:** every deleted log slot is strictly below, and every deleted blob at or below, as many checkpoints as the deleting compactor keeps, each of which landed with its summary before the delete (it reads landing times from the store, not the floor the compactor reports; ruling R40, D2, extended to blobs);
+  - coverage expects T27 and the GC transitions; T28 (the break witness, ruling R39) is too rare for the sweeps and is reached by a corpus genome.
 - **The Stateright trim model is required:** two owners, one crash, the compactor as atomic `WriteCheckpoint`, `WriteSummary` and `PlanGc` actions plus individual `Delete(key)` actions, keep 1.
   - Properties: committed acks in history; resurrection only by an empty fence whose owner never acks before restarting; kept fences never deleted.
   - Reachability: a delete happened; **a lower-epoch owner's segment put answered `AlreadyExists` at a kept fence after deletions below it**; T27 reached; a checkpoint present without its summary.

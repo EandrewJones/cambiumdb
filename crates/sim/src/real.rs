@@ -356,7 +356,10 @@ pub(crate) fn check_parts(
 ) -> Result<(), InvariantViolation> {
     // Invariant 5 compares every owner's index with the log, except an owner that replayed a
     // stale owner's junk fence in a GC hole and never served: its recovery was cut short
-    // (a crash, or a pause until the end) before the break witness restarted it.
+    // (a crash, or a pause until the end) before the break witness restarted it. The excuse
+    // is per incarnation: an owner slot holds one machine for its whole life (a crash or
+    // pause replacement starts in a new slot, `Sim::start_owner`), and the trace's
+    // `Actor::Owner(slot)` and `ack_owners` name that slot, stale requests included.
     let junk = junk_readers(sim.storage(), sim.trace(), sim.trace_actors(), &namespace());
     let excused = |slot: usize, m: &Owner| {
         junk.contains(&slot)

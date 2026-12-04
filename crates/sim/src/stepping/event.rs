@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// file format, and the two may diverge.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Why an owner (or a compactor: `initial` or `restart`) was started.
+/// Why an owner (or a compactor: `initial`, `restart` or `late`) was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartCause {
@@ -29,6 +29,9 @@ pub enum StartCause {
     PauseReplacement,
     /// The owner started on the finished log for the final recovery.
     Final,
+    /// A run's late compactor (`CompactorSetup::late`), started at a random time while the
+    /// others run.
+    Late,
 }
 
 /// The kind of a storage request.

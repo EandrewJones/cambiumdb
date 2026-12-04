@@ -1,7 +1,8 @@
 //! The owner's phases and the bookkeeping each one carries.
 //!
 //! Recovery walks `ClaimEpoch -> LoadCheckpoint -> ProbeTail -> WriteFence -> CheckFence ->
-//! Serving`, and `CheckFence` may restart it at `LoadCheckpoint` (T27); any phase may end in
+//! Serving`, and `CheckFence` may restart it at `LoadCheckpoint` (T27), as may `CheckBreak`
+//! (entered from `ProbeTail` or `WriteFence` on a broken hash chain, T28); any phase may end in
 //! `Closed`, which is terminal. Entering a phase forgets every outstanding request and
 //! retry timer of the previous one, so a late response to an abandoned request is ignored.
 use crate::storage::StorageRequest;
@@ -28,7 +29,7 @@ pub(crate) enum Phase {
     /// The break witness: replay met a segment whose `prev_hash` is not our last hash; list
     /// `sum/` before closing. A summary at or above the broken slot means log retention
     /// deleted history there and what we replayed before the break may be a stale owner's
-    /// junk fence in the hole, so recovery restarts (T27) instead of closing `Corrupt`.
+    /// junk fence in the hole, so recovery restarts (T28) instead of closing `Corrupt`.
     CheckBreak(BreakState),
     /// S5-S8: group commit (see `commit`).
     Serving(Box<ServingState>),

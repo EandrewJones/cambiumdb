@@ -1,4 +1,4 @@
-//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T27), slot-rule
+//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T28), slot-rule
 //! cases and ack outcomes it reaches, and the transition pairs it takes; the compactor counts
 //! its transitions (C1-C14).
 mod support;
@@ -246,12 +246,13 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 27 + 7 + 5 + 14);
+    assert_eq!(all.len(), 28 + 7 + 5 + 14);
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::Transition(T27));
-    assert_eq!(all[27], Item::SlotCase(SlotCase::Ours));
-    assert_eq!(all[34], Item::Outcome(OutcomeKind::Committed));
-    assert_eq!(all[39], Item::Compactor(CompactorTransition::C1));
+    assert_eq!(all[27], Item::Transition(T28));
+    assert_eq!(all[28], Item::SlotCase(SlotCase::Ours));
+    assert_eq!(all[35], Item::Outcome(OutcomeKind::Committed));
+    assert_eq!(all[40], Item::Compactor(CompactorTransition::C1));
     assert_eq!(Item::Compactor(CompactorTransition::C10).to_string(), "C10");
     assert!(CompactorTransition::C8.describe().contains("reload"));
     assert_eq!(Item::Transition(T7).to_string(), "T7");
@@ -266,6 +267,7 @@ fn items_list_and_display() {
     );
     assert!(T26.describe().contains("checkpoint"));
     assert!(T27.describe().contains("fence slot"));
+    assert!(T28.describe().contains("hash chain"));
 }
 
 /// GC deleted `log/2` under `ckpt/2` (summarised), which the owner's listing missed: the fence lands in the

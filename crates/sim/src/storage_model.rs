@@ -101,6 +101,10 @@ pub struct StorageModel {
     /// Every object that ever landed, per key, in landing order. A delete removes the key from
     /// `objects` but never from here.
     history: BTreeMap<Key, Vec<Bytes>>,
+    /// When each version in `history` landed, parallel to it.
+    landed_at: BTreeMap<Key, Vec<Instant>>,
+    /// The completion time of the request being applied, which is when its effect lands.
+    now: Instant,
     /// Keys a `Delete` removed at least once.
     ever_deleted: BTreeSet<Key>,
     /// Completed requests by kind and by what the key names (`epoch`, `log`, `ckpt`, `blob`,
@@ -119,6 +123,8 @@ impl StorageModel {
         StorageModel {
             objects: BTreeMap::new(),
             history: BTreeMap::new(),
+            landed_at: BTreeMap::new(),
+            now: Instant(0),
             ever_deleted: BTreeSet::new(),
             request_counts: BTreeMap::new(),
             trace: Vec::new(),
@@ -136,6 +142,11 @@ impl StorageModel {
     /// Every object that ever landed, per key, oldest first. `overwrite` is not recorded.
     pub fn history(&self) -> &BTreeMap<Key, Vec<Bytes>> {
         &self.history
+    }
+
+    /// When each version of [`history`](Self::history) landed, parallel to it.
+    pub fn landed_at(&self) -> &BTreeMap<Key, Vec<Instant>> {
+        &self.landed_at
     }
 
     /// Keys a `Delete` has removed at least once.
@@ -247,6 +258,7 @@ impl StorageModel {
         start: Instant,
         end: Instant,
     ) -> StorageResponse {
+        self.now = end;
         let may_be_ambiguous = matches!(
             request,
             StorageRequest::PutIfAbsent { .. } | StorageRequest::Delete { .. }
@@ -309,6 +321,10 @@ impl StorageModel {
             .entry(key.clone())
             .or_default()
             .push(bytes.clone());
+        self.landed_at
+            .entry(key.clone())
+            .or_default()
+            .push(self.now);
         self.objects.insert(key.clone(), bytes);
     }
 

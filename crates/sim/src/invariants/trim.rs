@@ -22,12 +22,13 @@
 //!   before checkpoints, so one cut short by a crash leaves older checkpoints behind, and a
 //!   racing compactor's checkpoint may land below a floor after that pass listed `ckpt/`. The
 //!   next pass deletes them.
-//! - **15.** Every log slot a delete may have removed was below a summary-witnessed floor: at
-//!   least as many checkpoints above it as the deleting compactor keeps (`keep_checkpoints`),
-//!   each of whose put, and whose summary's put, started before that delete and landed. (The
-//!   spec asks for one checkpoint at or above the slot; the floor's own slot is kept, so the
-//!   floor is strictly above, and counting `keep` of them also checks that eligibility, not
-//!   just any listed checkpoint, chose the floor.)
+//! - **15.** Every log slot or blob a delete may have removed was below a summary-witnessed
+//!   floor: at least as many checkpoints as the deleting compactor keeps (`keep_checkpoints`),
+//!   each of which, and its summary, had landed before that delete started, strictly above a
+//!   log slot (the floor's own slot is kept) and at or above a blob's slot. Counting `keep` of
+//!   them also checks that eligibility, not just any listed checkpoint, chose the floor; and
+//!   because it reads landing times from the store, not the floor a compactor reports, a bug
+//!   that inflates the floor cannot widen it (14's exemption below that floor relies on it).
 use super::{fail, read_log, InvariantViolation, Model, RunContext};
 use crate::scheduler::Actor;
 use crate::storage_model::StorageModel;
@@ -258,53 +259,73 @@ pub(super) fn check_kept_fences(
     Ok(())
 }
 
-/// 15: every log slot a delete may have removed was below at least `keep` checkpoints, each
-/// put with its summary before the delete started and landed, where `keep` is the deleting
-/// compactor's `keep_checkpoints` (at least 1): it was below a summary-witnessed floor, the
-/// oldest of the newest `keep` eligible checkpoints.
+/// 15: every log slot or blob a delete may have removed was below a summary-witnessed floor
+/// of the deleting compactor: at least `keep` (its `keep_checkpoints`) checkpoints whose
+/// object and summary had both landed before the delete started, each strictly above a log
+/// slot, or at or above a blob's slot (GC deletes blobs keyed at or below the floor, log slots
+/// only below it). A delete by an owner, or by a compactor without log retention, fails.
 pub(super) fn check_deletes_witnessed(
     storage: &StorageModel,
     trace: &[TraceEvent],
     ctx: &RunContext,
 ) -> Result<(), InvariantViolation> {
     let ns = ctx.ns;
-    // When each checkpoint and summary that landed was first put, by (segment, last_seq).
-    let landed_put = |parse: fn(&Key) -> Option<(SegNo, Seq)>| {
-        let mut first = BTreeMap::new();
-        for e in trace {
-            if let StorageRequest::PutIfAbsent { key, .. } = &e.req {
-                if let Some(id) = parse(key).filter(|_| storage.history().contains_key(key)) {
-                    first.entry(id).or_insert(e.start);
-                }
+    // When each checkpoint and summary first landed, by (segment, last_seq).
+    let first_landed = |parse: fn(&Key) -> Option<(SegNo, Seq)>| {
+        let mut first: BTreeMap<(SegNo, Seq), Instant> = BTreeMap::new();
+        for (key, times) in storage.landed_at() {
+            if let (Some(id), Some(t)) = (parse(key), times.first()) {
+                let e = first.entry(id).or_insert(*t);
+                *e = (*e).min(*t);
             }
         }
         first
     };
-    let ckpts = landed_put(keys::parse_ckpt);
-    let sums = landed_put(keys::parse_sum);
+    let ckpts = first_landed(keys::parse_ckpt);
+    let sums = first_landed(keys::parse_sum);
+    let blob_prefix = keys::blob_prefix(ns);
     for (e, actor) in trace.iter().zip(ctx.trace_actors) {
-        let Some(key) = delete_may_have_landed(e).filter(|k| is_log(ns, k)) else {
+        let Some(key) = delete_may_have_landed(e) else {
             continue;
         };
-        let Some(slot) = keys::parse_number(key) else {
+        // The lowest checkpoint segment that may witness the delete.
+        let lowest = if is_log(ns, key) {
+            keys::parse_number(key).map(|s| s + 1)
+        } else if key.as_str().starts_with(blob_prefix.as_str()) {
+            keys::parse_blob(key).map(|(s, _)| s.0)
+        } else {
+            continue;
+        };
+        let Some(lowest) = lowest else {
             continue;
         };
         let keep = match actor {
-            Actor::Compactor(c) => ctx.compactor_keep.get(*c).copied().unwrap_or(0).max(1),
+            Actor::Compactor(c) => ctx.compactor_keep.get(*c).copied().unwrap_or(0),
             Actor::Owner(o) => return fail(15, format!("owner slot {o} deleted {}", key.as_str())),
         };
+        if keep == 0 {
+            return fail(
+                15,
+                format!(
+                    "{} was deleted by a compactor without log retention",
+                    key.as_str()
+                ),
+            );
+        }
         let witnesses = ckpts
             .iter()
-            .filter(|(id, put)| {
-                id.0 .0 > slot && **put < e.start && sums.get(*id).is_some_and(|s| *s < e.start)
+            .filter(|(id, landed)| {
+                id.0 .0 >= lowest
+                    && **landed < e.start
+                    && sums.get(*id).is_some_and(|s| *s < e.start)
             })
             .count();
         if witnesses < keep as usize {
             return fail(
                 15,
                 format!(
-                    "{} was deleted at {}us below {witnesses} summarised checkpoint(s) put \
-                     before it; its compactor keeps {keep}",
+                    "{} was deleted at {}us with {witnesses} summarised checkpoint(s) landed \
+                     at or above segment {lowest}; its compactor keeps {keep}",
                     key.as_str(),
                     e.start.0
                 ),
@@ -584,10 +605,20 @@ mod tests {
             (vec![(C, ckpt(3)), (C, del(log(2))), (C, sum(3))], 1),
             // An owner never deletes.
             (vec![(C, ckpt(3)), (C, sum(3)), (O, del(log(2)))], 1),
+            // A compactor without log retention never deletes history.
+            (vec![(C, ckpt(3)), (C, sum(3)), (C, del(log(2)))], 0),
+            // A blob keyed above the only summarised checkpoint.
+            (vec![(C, ckpt(3)), (C, sum(3)), (C, del(blob(4)))], 1),
         ] {
             let v = verdict(tail, keep).expect_err("not witnessed");
             assert_eq!(v.id, 15, "{}", v.detail);
         }
+        // A blob keyed at the floor's own slot may go (blobs at or below the floor).
+        verdict(vec![(C, ckpt(3)), (C, sum(3)), (C, del(blob(3)))], 1).expect("witnessed");
+    }
+
+    fn blob(n: u64) -> Key {
+        keys::blob(&namespace(), SegNo(n), &[7; 32])
     }
 
     #[test]

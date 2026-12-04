@@ -171,7 +171,7 @@ pub struct Owner {
     coverage: Coverage,
     /// What recovery loaded and read, for [`Owner::compactor_seed`].
     recovered: Recovered,
-    /// Recovery restarts so far (T27 and the re-lists after it); at `max_recovery_restarts`
+    /// Recovery restarts so far (T27, T28 and the re-lists after them); at `max_recovery_restarts`
     /// the next one closes `HistoryTrimmed` instead.
     restarts: u32,
     /// The slot and hash of the fence the last restart abandoned. Recovery after a restart

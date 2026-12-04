@@ -183,6 +183,19 @@ fn phase_names_are_triggerable() {
             }
         }
     }
+    // `check_break` (the break witness) needs a stale owner replaying another's junk fence in a
+    // GC hole: the corpus genome kept for it.
+    let genome = include_str!("../corpus/0015.genome");
+    let json = serde_json::json!({"schema": 1, "run": {"genome": genome}});
+    let mut run = Run::new(parse(&json.to_string()));
+    while let Some(step) = run.step() {
+        for e in &step.events {
+            if let Event::PhaseChanged { from, to, .. } = e {
+                seen.insert(from.clone());
+                seen.insert(to.clone());
+            }
+        }
+    }
     let phases: std::collections::BTreeSet<String> =
         PHASES.iter().map(|p| (*p).to_owned()).collect();
     assert_eq!(seen, phases);

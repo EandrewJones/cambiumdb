@@ -38,8 +38,9 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
     // one, which is everything the second owner adds (T6, T21, T22, T24, OlderWhileFencing),
     // and a compactor crash leaves a dead compactor's checkpoint landing under its
     // replacement, which reaches C8 without a second compactor. C4, C9 and C12 to C14 depend
-    // on `faults`; an owner's recovery, unlike a compactor's load, reaches T26 without damage, since a
-    // recovery that lists a checkpoint the compactor then thins finds it missing.
+    // on `faults`; an owner's recovery, unlike a compactor's load, reaches T26 without
+    // damage, since a recovery that lists a checkpoint the compactor then thins finds it
+    // missing.
     let _ = zombie;
     let mut out = vec![
         (
@@ -51,6 +52,13 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
             Item::SlotCase(SlotCase::OlderAfterFence),
             "an older owner puts slot n+1 only after slot n is durably its own, so our landed \
              fence stops it at the fence slot; only a corrupt store reaches a slot above it",
+        ),
+        (
+            Item::Transition(Transition::T28),
+            "too rare to gate: the break witness restarts an owner whose replay read another \
+             stale owner's junk fence in a GC hole; no sweep configuration reaches it in \
+             seeds 0..10000 (only longer stalls do, as in corpus/0015.genome, which the corpus \
+             replay and the BreakClosesCorrupt mutation test run)",
         ),
         (
             Item::Compactor(CompactorTransition::C11),

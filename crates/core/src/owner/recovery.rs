@@ -33,7 +33,7 @@
 //! absorbing it while fencing). The floor's own slot is never deleted, so the next real slot
 //! does not chain onto the junk: a `prev_hash` break. Before closing `Corrupt` on such a
 //! break, the owner lists `sum/`. A summary at or above the broken slot means a GC floor may
-//! stand there, so recovery restarts (T27, counted like the fence witness's), trying only
+//! stand there, so recovery restarts (T28, counted like the fence witness's T27), trying only
 //! checkpoints at or above that slot. Without one, the log itself is broken: `Corrupt`.
 use super::state::{BreakState, FenceState, LoadState, Phase, Purpose, ServingState};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
@@ -285,7 +285,7 @@ impl Owner {
             return;
         };
         match l.remaining.pop() {
-            None if self.restart_floor.is_some() => self.restart(false),
+            None if self.restart_floor.is_some() => self.restart(None),
             None => self.start_probe(Index::empty()),
             Some((s, seq)) => self.send(
                 Purpose::GetCheckpoint(s, seq),
@@ -522,22 +522,23 @@ impl Owner {
         {
             self.abandoned = Some((slot, hash));
             self.raise_restart_floor(slot);
-            self.restart(true);
+            self.restart(Some(Transition::T27));
         } else {
             self.serve_on_fence();
         }
     }
 
-    /// Restarts recovery at `LoadCheckpoint` with a fresh List (`witnessed`: on the witness's
-    /// word, T27; otherwise after the checkpoints at or above the abandoned fence all failed);
-    /// or, with `max_recovery_restarts` taken, closes `HistoryTrimmed`.
-    fn restart(&mut self, witnessed: bool) {
+    /// Restarts recovery at `LoadCheckpoint` with a fresh List (`witnessed`: on a witness's
+    /// word, counted as that transition, T27 for the fence witness and T28 for the break
+    /// witness; `None` after the checkpoints at or above the restart floor all failed); or,
+    /// with `max_recovery_restarts` taken, closes `HistoryTrimmed`.
+    fn restart(&mut self, witnessed: Option<Transition>) {
         if self.restarts >= self.config.max_recovery_restarts {
             return self.close(CloseReason::HistoryTrimmed);
         }
         self.restarts += 1;
-        if witnessed {
-            self.coverage.record(Transition::T27);
+        if let Some(t) = witnessed {
+            self.coverage.record(t);
         }
         // The compactor's seed describes the final pass only.
         self.recovered.checkpoint = 0;
@@ -581,7 +582,7 @@ impl Owner {
     /// The break witness's `sum/` listing. A summary at or above the broken slot: a GC floor
     /// may stand there, so the segments replayed before the break may include a stale owner's
     /// junk fence in a hole below it; restart and try only checkpoints at or above the slot
-    /// (T27, counted against `max_recovery_restarts`). None: the log itself is broken, and
+    /// (T28, counted against `max_recovery_restarts`). None: the log itself is broken, and
     /// the owner closes `Corrupt` as it always did.
     fn on_break_witness(&mut self, listed: &[crate::storage::Key]) {
         let Phase::CheckBreak(b) = &self.phase else {
@@ -594,7 +595,7 @@ impl Owner {
             .any(|(s, _)| s >= slot)
         {
             self.raise_restart_floor(slot);
-            self.restart(true);
+            self.restart(Some(Transition::T28));
         } else {
             self.close_as(t, corrupt(reason));
         }

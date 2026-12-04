@@ -570,7 +570,8 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         &self.dead
     }
 
-    /// The slot each of [`Sim::dead_machines`] had, parallel to it.
+    /// The slot each of [`Sim::dead_machines`] had, parallel to it. A slot never gets a second
+    /// machine, so a slot names one incarnation.
     pub fn dead_machine_slots(&self) -> &[usize] {
         &self.dead_slots
     }
@@ -1182,7 +1183,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                 return;
             }
             EventKind::StartCompactor { config } => {
-                self.start_compactor(StartCause::Zombie, config);
+                self.start_compactor(StartCause::Late, config);
                 return;
             }
             EventKind::ToCompactor { compactor, input } => {

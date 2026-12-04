@@ -91,7 +91,13 @@ A compactor starts once its owner serves, seeded from the owner's recovery, so a
 
 ### Coming later
 
-`max_recovery_restarts` (`OwnerConfig`, default 3, safe range 1 to 10) is not in the tables yet: it bounds how many times recovery restarts after finding its fence in history log retention deleted, before the open fails `HistoryTrimmed`. The full log retention guide comes with the rest of PR 3's documentation.
+`max_recovery_restarts` (`OwnerConfig`, default 3, safe range 1 to 10) is not in the tables yet: it bounds how many times recovery restarts, before the open fails `HistoryTrimmed`. Recovery restarts in two cases: its fence landed in history that log retention deleted (the fence witness), or its replay met a segment that does not chain onto the one before it while a checkpoint summary stands at or above that slot (the break witness: a stale owner's empty fence left in a deleted slot). The full log retention guide comes with the rest of PR 3's documentation.
+
+How to read `HistoryTrimmed` and `Corrupt` with log retention on:
+
+- **`HistoryTrimmed` is not proof that history was lost.** With retention on, a broken hash chain below a summarised checkpoint restarts recovery instead of closing `Corrupt`. If the log really is damaged there and every retained checkpoint at or above it is also unreadable, the restarts run out and the open fails `HistoryTrimmed`, though the cause was damage. A summary whose checkpoint was deleted first (an orphan, left by a compactor that stopped between the two deletes) is enough to witness such a break, so newer checkpoints need not be damaged for the restart path to be taken. Check the newest checkpoints and the log around the floor before assuming retention trimmed something a client needed.
+- **`Corrupt` still means a broken log or checkpoint** wherever no summary witnesses the break.
+- **Compactors may be notified of a junk fence.** When an opening owner absorbs another stale owner's empty fence while writing its own, it forwards that segment to the compactors before replay finds the break and restarts. Compactors check the hash chain of every notice and reload on a mismatch, so this costs a reload, not wrong data.
 
 ### How to read the knobs
 

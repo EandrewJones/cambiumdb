@@ -458,24 +458,10 @@ fn trim_catches_gc_uses_unsummarised_floor() {
     caught_by(Mutation::GcUsesUnsummarisedFloor, &[15]);
 }
 
-/// The genome the search found (finding F1): a stale owner absorbs another stale owner's junk
-/// fence in a GC hole while fencing, and the next real slot does not chain onto it.
-const JUNK_BREAK_GENOME: &str = "\
-seed = 15212468561087560978\n\
-latency = seaweedfs-local\n\
-profile = trim\n\
-clients = 5\n\
-ops = 292\n\
-paths = 22\n\
-zombie = true\n\
-crash_rate = 0.0001775642359431733\n\
-pause_rate = 0.004676824769334476\n\
-put_lands_but_ambiguous = 0.028241917632550087\n\
-put_ambiguous_not_landed = 0.029560353576478227\n\
-transient = 0.06434727503928737\n\
-stall = 0.08617490244285347\n\
-corrupt_checkpoint = 0.08395915402538516\n\
-";
+/// The genome the search found (finding F1), kept in the corpus for T28: a stale owner absorbs
+/// another stale owner's junk fence in a GC hole while fencing, and the next real slot does not
+/// chain onto it.
+const JUNK_BREAK_GENOME: &str = include_str!("../corpus/0015.genome");
 
 #[test]
 fn trim_catches_break_closes_corrupt() {
