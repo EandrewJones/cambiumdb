@@ -120,7 +120,8 @@ pub enum Trigger {
     Phase { owner: usize, is: String },
 }
 
-/// A forced crash or pause.
+/// A forced crash or pause. Fires only in the main stage: one still pending when the run
+/// enters its final recovery check ends `inapplicable`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Crash { owner: usize },

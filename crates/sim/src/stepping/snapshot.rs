@@ -189,7 +189,8 @@ pub struct OverrideStatus {
 /// then fixed), except `corrupt_checkpoint`, which is applied only when its put lands and
 /// stores damaged bytes. `inapplicable` means it fired or matched but could not do that (the
 /// owner was not live, the request was of the wrong kind, the checkpoint already existed),
-/// with `why`. `pending` means neither yet: never fired or matched, or a matched
+/// with `why`; a forced crash or pause still pending when the run enters its final stage is
+/// inapplicable then, since actions fire only in the main stage. `pending` means neither yet: never fired or matched, or a matched
 /// `corrupt_checkpoint` put still in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

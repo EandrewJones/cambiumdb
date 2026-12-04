@@ -103,7 +103,7 @@ A scenario is a run configuration plus overrides, read from JSON. The same JSON 
 
 **Status and reporting**: every override ends `applied`, `inapplicable` or `pending` (never matched). Status is in the snapshot, applying one emits `override_applied`, and `RealRun` carries the list. `replay --scenario` prints each status and exits 1 if any override is not `applied`, so a committed scenario cannot silently stop teaching what it was written for.
 
-Overrides apply in every stage, including the final owner's.
+Request overrides apply in every stage, including the final owner's. Forced crashes and pauses fire only in the main stage: the final stage checks that one owner recovers the quiescent log, and a replacement started there would outrun it. Any action still pending when the run enters its final stage ends `inapplicable` ("the run is in its final recovery check").
 
 ### 7. Finding a seed for a scenario
 

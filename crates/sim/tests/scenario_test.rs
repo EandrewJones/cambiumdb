@@ -243,6 +243,15 @@ impl Done {
         s.iter().map(|o| o.state.clone()).collect()
     }
 
+    /// The scheduler step at which the run entered its final stage.
+    fn final_stage_step(&self) -> u64 {
+        self.steps
+            .iter()
+            .find(|s| s.events.iter().any(|e| matches!(e, Event::Quiesced { .. })))
+            .expect("the run quiesces")
+            .sim_step
+    }
+
     fn applied_events(&self) -> Vec<usize> {
         self.events()
             .filter_map(|e| match e {
@@ -582,6 +591,29 @@ fn forced_pause_with_inflight_holds_replies() {
     d.real.check().expect("invariants hold");
 }
 
+const FINAL_WHY: &str = "the run is in its final recovery check";
+
+#[test]
+fn action_in_final_stage_is_inapplicable() {
+    // Seed 1's main run ends before step 30, so the crash would land on the final recovery.
+    let d = run_all(forced(
+        "standard",
+        serde_json::json!([{"when": {"step": 30}, "crash": {"owner": 0}}]),
+    ));
+    assert!(d.final_stage_step() < 30);
+    assert_eq!(
+        d.statuses(),
+        vec![OverrideState::Inapplicable {
+            sim_step: d.final_stage_step(),
+            why: FINAL_WHY.to_owned(),
+        }]
+    );
+    assert!(d.applied_events().is_empty());
+    assert!(d.events().all(|e| !matches!(e, Event::Crashed { .. })));
+    assert_eq!(d.real.report.crashes, 0);
+    d.real.check().expect("the end check passes");
+}
+
 #[test]
 fn action_on_dead_owner_inapplicable() {
     let d = run_all(forced(
@@ -620,7 +652,10 @@ fn request_and_action_statuses_merge_in_list_order() {
         vec![
             OverrideState::Applied { sim_step: 10 },
             OverrideState::Pending,
-            OverrideState::Pending,
+            OverrideState::Inapplicable {
+                sim_step: d.final_stage_step(),
+                why: FINAL_WHY.to_owned(),
+            },
         ]
     );
     let real: Vec<OverrideState> = d.real.overrides.iter().map(|o| o.state.clone()).collect();

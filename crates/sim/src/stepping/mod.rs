@@ -149,13 +149,13 @@ impl Run {
                     events.extend(self.sim.take_events());
                     events.extend(self.phase_changes());
                     self.stage = Stage::Final;
+                    self.close_actions();
                 }
             }
             Stage::Final => {
                 if self.sim.advance() {
                     events = self.sim.take_events();
                     events.extend(self.phase_changes());
-                    self.fire_actions(&mut events);
                 } else {
                     let report = self.sim.report();
                     // Off, nobody reads the result; `RealRun::check` runs it on demand.
@@ -220,6 +220,21 @@ impl Run {
         }));
         all.sort_by_key(|o| o.index);
         all
+    }
+
+    /// Ends every forced crash or pause still pending as the run enters its final stage:
+    /// actions fire only in the main stage, since a replacement started during the final
+    /// recovery check would outrun the owner it checks.
+    fn close_actions(&mut self) {
+        let sim_step = self.sim.steps();
+        for a in &mut self.actions {
+            if a.state == OverrideState::Pending {
+                a.state = OverrideState::Inapplicable {
+                    sim_step,
+                    why: "the run is in its final recovery check".to_owned(),
+                };
+            }
+        }
     }
 
     /// Fires the pending forced crashes and pauses whose trigger the step just taken (and its
