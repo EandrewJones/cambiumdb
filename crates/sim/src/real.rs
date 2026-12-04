@@ -6,12 +6,14 @@ use crate::invariants::{
 };
 use crate::scenario::Scenario;
 use crate::scheduler::{Sim, SimConfig, SimReport};
-use crate::stepping::{OverrideStatus, Run};
+use crate::stepping::{OverrideStatus, ReqOp, Run};
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
+use cambiumdb_core::cost::{BucketKind, Preset};
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
 use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
+use std::collections::BTreeMap;
 
 /// The namespace every simulated owner serves.
 pub fn namespace() -> Namespace {
@@ -283,6 +285,82 @@ pub(crate) fn check_parts(
 /// has recovered and gone idle. A [`Run`] of the plain scenario, without events, finished.
 pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
     Run::quiet(Scenario::plain(cfg, owner)).finish()
+}
+
+/// The workload of [`budget_run`]: ops offered.
+pub const BUDGET_OPS: u32 = 10_000;
+/// The workload of [`budget_run`]: clients. The generator spaces each client's arrivals by a
+/// mean of 10 ms (`workload::MAX_GAP_US` / 2), so 10 clients offer 1,000 ops/s.
+pub const BUDGET_CLIENTS: u32 = 10;
+
+/// What [`budget_run`] measured.
+#[derive(Debug, Clone)]
+pub struct RequestCounts {
+    /// Completed requests by kind and key prefix (`epoch`, `log`, `ckpt`, `blob`, `sum`, `other`),
+    /// over the workload, not the final recovery's owner (which opens a finished log: its
+    /// epoch put, listings, reads and fence segment are an open's cost, not the steady state's).
+    pub counts: BTreeMap<(ReqOp, &'static str), u64>,
+    /// Ops the clients submitted.
+    pub ops: u32,
+    /// The mean encoded size of a log segment, bytes.
+    pub mean_segment_bytes: u64,
+    /// The encoded size of the newest checkpoint, 0 if none was written.
+    pub last_checkpoint_bytes: u64,
+}
+
+impl RequestCounts {
+    /// Completed requests of `op` under `prefix` (0 if none).
+    pub fn count(&self, op: ReqOp, prefix: &str) -> u64 {
+        self.counts
+            .iter()
+            .filter(|((o, p), _)| *o == op && *p == prefix)
+            .map(|(_, n)| *n)
+            .sum()
+    }
+}
+
+/// The request-budget workload (spec section 1.5): [`BUDGET_OPS`] ops at about 1,000/s, no
+/// faults, no crashes or pauses, the S3 Standard latency profile, under `preset`'s own owner
+/// configuration on a Standard bucket (not the sim's pinned `window_us`: the budget is per
+/// preset). Returns what the storage model counted.
+pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
+    let cfg = SimConfig {
+        seed,
+        latency: LatencyProfile::s3_standard(),
+        faults: FaultRates::none(),
+        clients: BUDGET_CLIENTS,
+        ops: BUDGET_OPS,
+        paths: 16,
+        zombie: false,
+        crash_rate: 0.0,
+        pause_rate: 0.0,
+        max_resubmits: 0,
+        max_steps: 5_000_000,
+    };
+    let run = simulate(cfg, preset.owner_config(BucketKind::Standard));
+    if let Err(v) = run.check() {
+        panic!("budget run violated invariant {}: {}", v.id, v.detail);
+    }
+    assert!(!run.report.hit_step_cap, "budget run hit the step cap");
+    let ns = namespace();
+    let objects = run.sim.storage().objects();
+    let log_prefix = format!("ns/{}/log/", ns.as_str());
+    let ckpt_prefix = format!("ns/{}/ckpt/", ns.as_str());
+    let logs: Vec<u64> = objects
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with(&log_prefix))
+        .map(|(_, v)| v.len() as u64)
+        .collect();
+    let newest_ckpt = objects
+        .iter()
+        .rfind(|(k, _)| k.as_str().starts_with(&ckpt_prefix))
+        .map_or(0, |(_, v)| v.len() as u64);
+    RequestCounts {
+        counts: run.sim.storage().request_counts_before(run.final_start),
+        ops: BUDGET_OPS,
+        mean_segment_bytes: logs.iter().sum::<u64>() / logs.len().max(1) as u64,
+        last_checkpoint_bytes: newest_ckpt,
+    }
 }
 
 /// One run of `seed` under `profile`, checked.

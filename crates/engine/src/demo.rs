@@ -38,7 +38,7 @@ use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::keys;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use cambiumdb_storage::s3::{S3Config, S3Storage};
+use cambiumdb_storage::s3::{is_directory_bucket, S3Config, S3Storage};
 use cambiumdb_storage::{LocalFsStorage, MemoryStorage, Storage};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
-const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w> [--preset <latency|balanced|cost>]\n  cold-start: --paths <n> [--preset <latency|balanced|cost>] [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
+const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w> [--preset <latency|balanced|cost>]  (--window-ms overrides the preset's window)\n  cold-start: --paths <n> [--preset <latency|balanced|cost>] [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
 
 pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
@@ -139,7 +139,7 @@ fn preset_owner(preset: Option<&str>, backend_spec: &str) -> Res<OwnerConfig> {
     };
     let express = backend_spec
         .strip_prefix("s3:")
-        .is_some_and(|b| b.ends_with("--x-s3"));
+        .is_some_and(is_directory_bucket);
     let bucket = if express {
         BucketKind::Express
     } else {

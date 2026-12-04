@@ -32,15 +32,15 @@ How the log engine in `crates/` works. It is the foundation the project builds o
 
 - **Namespace:** the unit of ownership, ordering and atomicity. All of its objects live under `ns/<name>/`.
 - **Seq:** a `u64` assigned to each committed operation, contiguous per namespace. A path's version is the `Seq` of the operation that last wrote it, so versions never rewind, even across deletes.
-- **Op:** an `op_id` (128 bits), an `origin` (the writer, for provenance), **requirements** on paths (`Absent`, `Exists`, `VersionIs(v)`), **updates** (`Put` or `Delete`), and **reads**: the versions the writer observed. `Txn` records reads automatically. They are stored in the log for lineage and are not validated.
+- **Op:** an `op_id` (128 bits, whose high 48 bits are the client's wall-clock milliseconds, so an id says how old it is), an `origin` (the writer, for provenance), **requirements** on paths (`Absent`, `Exists`, `VersionIs(v)`), **updates** (`Put` or `Delete`), and **reads**: the versions the writer observed. `Txn` records reads automatically. They are stored in the log for lineage and are not validated.
 - **Outcome:** `Committed { seq }`; `Conflict { record }`, naming the failed requirements and the actual versions; `NotCommitted`, which is safe to resubmit; or `Unknown`, meaning look it up with `outcome(op_id)`.
-- **Exactly-once:** every `op_id` that committed or conflicted is remembered. Resubmitting the same id returns the stored outcome and never applies twice. After a conflict, retry with a new id.
+- **Exactly-once, bounded:** every `op_id` that committed or conflicted is remembered for `op_retention_ms` (1 h by default) and at most `max_outcomes` of them (1,000,000). Resubmitting an id within that bound returns the stored outcome and never applies twice. Each segment records the cutoff time below which outcomes were forgotten, so replay forgets the same ids the owner did. An op older than the cutoff, and a lookup of such an id, answers `Expired`: it may have committed, so inspect state rather than resubmit. After a conflict, retry with a new id.
 
 ## Storage contract
 
-Backends speak three requests: `PutIfAbsent`, `Get` (optionally a byte range) and `List` (complete, unordered). Every object is written once; there is no overwrite and no delete. Errors are `Transient` (did not take effect), `Ambiguous` (a put that may or may not have landed) or `Permanent`.
+Backends speak four requests: `PutIfAbsent`, `Get` (optionally a byte range), `List` (complete, unordered) and `Delete`. Every object is written once; there is no overwrite. `Delete` removes a key and succeeds on a missing one; today only checkpoint thinning issues it. Errors are `Transient` (did not take effect), `Ambiguous` (a put that may or may not have landed) or `Permanent`.
 
-Backends are deliberately dumb. They make one attempt per request and never resolve ambiguity themselves, so every retry and ambiguity decision lives in the core, where the simulator can exercise it. Seven conformance properties are written once in core as checks over a request and response trace. They are run against every backend, including S3 on SeaweedFS in CI, and against the simulator's storage model. Examples: exactly one of N racing `PutIfAbsent`s wins, and an ambiguous put either landed completely or not at all.
+Backends are deliberately dumb. They make one attempt per request and never resolve ambiguity themselves, so every retry and ambiguity decision lives in the core, where the simulator can exercise it. Ten conformance properties are written once in core as checks over a request and response trace. They are run against every backend, including S3 on SeaweedFS in CI, and against the simulator's storage model. Examples: exactly one of N racing `PutIfAbsent`s wins, and an ambiguous put either landed completely or not at all. Properties 8 to 10 cover `Delete`: deleting a missing key returns `Ok`; after a delete returns, reads do not see the key until a later create; and a delete changes no other key. An ambiguous delete may or may not have taken effect, and the checker accepts either reading.
 
 ## Layout in the bucket
 
@@ -77,7 +77,7 @@ The `Owner` is a pure state machine. The driver feeds it `Submit`, `Tick` and st
 | a lower epoch, while writing our fence segment | the old owner committed first | replay it as history and fence at `s + 1` |
 | anything else | impossible under honest storage | close as corrupt |
 
-**Checkpoints** are written every 1,000 segments or 256 MiB of log, so recovery reads a bounded tail.
+**Checkpoints** bound the recovery tail. One is due when the uncheckpointed tail's bytes reach `ratio` (0.5 by default) times the last checkpoint's size and the tail has at least `min_segments` (100) segments, or when it reaches `max_segments` (10,000) whatever the ratio says. The ratio keeps checkpoint write amplification at most 1/ratio, where a fixed interval makes total checkpoint bytes grow quadratically. After each checkpoint the owner thins: it keeps the newest `keep_checkpoints` (2) and deletes the rest; the newest is never deleted. The simulator's request budget (`crates/sim/budgets/requests.txt`) pins the PUTs per 1,000 ops each preset makes.
 
 ## Driver and API
 
@@ -101,8 +101,8 @@ A coverage-guided search (`cambiumdb-sim search`) draws and mutates genomes. A g
 ## Known limitations
 
 1. **One owner per namespace, and no automatic failover yet.** A new owner fences out the old one, but nothing detects a dead owner or hands over a namespace. Two live owners can repeatedly fence each other. Leases come in the failover slice.
-2. **Checkpoints are encoded on the commit path,** causing a latency spike every 1,000 segments. A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
-3. **Storage only grows.** There is no compaction, retention or garbage collection yet, and the op-id set is unbounded ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
+2. **Checkpoints are encoded on the commit path,** causing a latency spike at each one (with the ratio trigger, rarer as the namespace grows). A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
+3. **The log only grows.** The op-id set is bounded and checkpoints are thinned, but segments and blobs are never deleted: compaction, a retention floor and garbage collection are the rest of [#9](https://github.com/EandrewJones/cambiumdb/issues/9).
 4. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
 5. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
 

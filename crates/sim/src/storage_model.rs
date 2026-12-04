@@ -150,6 +150,18 @@ impl StorageModel {
         &self.request_counts
     }
 
+    /// [`request_counts`](Self::request_counts) over the requests that started before `t`,
+    /// recounted from the trace (so it is exact, and costs a pass over it).
+    pub fn request_counts_before(&self, t: Instant) -> BTreeMap<(ReqOp, &'static str), u64> {
+        let mut counts = BTreeMap::new();
+        for e in self.trace.iter().filter(|e| e.start < t) {
+            *counts
+                .entry((request_op(&e.req), prefix_kind(request_target(&e.req))))
+                .or_default() += 1;
+        }
+        counts
+    }
+
     pub fn contains(&self, key: &Key) -> bool {
         self.objects.contains_key(key)
     }

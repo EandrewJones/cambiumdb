@@ -1,0 +1,26 @@
+# preset request prefix count_per_1000_ops budget_per_1000_ops
+# budget: PUT log = 1.1 * 1000 / k_model, rounded up to whole segments per run;
+# PUT ckpt = 1.1 * the trigger's prediction;
+# others = their own count (a ratchet). Rewrite with UPDATE_BUDGETS=1.
+balanced PUT blob 8.300 8.300
+balanced PUT ckpt 0.100 0.110
+balanced PUT epoch 0.100 0.100
+balanced PUT log 19.500 21.600
+balanced GET log 0.100 0.100
+balanced LIST ckpt 0.200 0.200
+balanced LIST epoch 0.100 0.100
+cost-first PUT blob 8.300 8.300
+cost-first PUT ckpt 0.000 0.000
+cost-first PUT epoch 0.100 0.100
+cost-first PUT log 2.200 2.200
+cost-first GET log 0.100 0.100
+cost-first LIST ckpt 0.100 0.100
+cost-first LIST epoch 0.100 0.100
+latency-first PUT blob 8.300 8.300
+latency-first PUT ckpt 0.300 0.330
+latency-first PUT epoch 0.100 0.100
+latency-first PUT log 31.300 41.600
+latency-first GET log 0.100 0.100
+latency-first LIST ckpt 0.400 0.400
+latency-first LIST epoch 0.100 0.100
+latency-first DELETE ckpt 0.100 0.100
