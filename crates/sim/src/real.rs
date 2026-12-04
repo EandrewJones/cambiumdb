@@ -129,6 +129,39 @@ pub struct RealRun {
 }
 
 impl RealRun {
+    /// A 64-bit FNV-1a hash of everything observable about the run: the report's fields, the
+    /// storage trace, who acked what, the owner instance ids and the final owner. Stable
+    /// across refactors; any change means the run changed. It hashes explicit fields, not
+    /// the `Debug` of [`SimReport`], so fields added to the report later do not move it.
+    pub fn fingerprint(&self) -> u64 {
+        fn feed(h: &mut u64, x: &dyn std::fmt::Debug) {
+            for b in format!("{x:?}").bytes().chain(std::iter::once(b'\n')) {
+                *h = (*h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let r = &self.report;
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        feed(&mut h, &r.steps);
+        feed(&mut h, &r.acks);
+        feed(&mut h, &r.closed);
+        feed(&mut h, &r.notices);
+        feed(&mut h, &r.trace_len);
+        feed(&mut h, &r.fault_counts);
+        feed(&mut h, &r.hit_step_cap);
+        feed(&mut h, &r.crashes);
+        feed(&mut h, &r.pauses);
+        feed(&mut h, &r.resubmits);
+        feed(&mut h, &r.lost);
+        feed(&mut h, &r.violation);
+        feed(&mut h, &self.sim.trace());
+        feed(&mut h, &self.sim.ack_owners());
+        feed(&mut h, &self.instances);
+        feed(&mut h, &self.final_owner);
+        feed(&mut h, &self.final_start);
+        feed(&mut h, &self.sim.owner_count());
+        h
+    }
+
     /// Checks spec section 5.7's invariants 1-10 on this run.
     pub fn check(&self) -> Result<(), InvariantViolation> {
         let sim = &self.sim;
