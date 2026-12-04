@@ -366,7 +366,7 @@ impl<M: StateMachine> Sim<M> {
     }
 
     /// Processes the earliest event. Returns false when the queue is empty.
-    pub fn step(&mut self) -> bool {
+    fn step(&mut self) -> bool {
         let Some(Reverse(ev)) = self.queue.pop() else {
             return false;
         };
@@ -376,18 +376,31 @@ impl<M: StateMachine> Sim<M> {
         true
     }
 
-    /// Steps until the queue is empty, the step cap is reached or the monitor reports a
-    /// violation, crashing and pausing owners at their rates along the way.
-    pub fn run(&mut self) -> SimReport {
-        while self.violation.is_none() && self.steps < self.max_steps && self.step() {
-            // No draw when a fault is off, so runs without it keep their random stream.
-            if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
-                self.crash_and_restart();
-            }
-            if self.pause_rate > 0.0 && unit(&mut self.rng) < self.pause_rate {
-                self.pause_and_replace();
-            }
+    /// Takes one step, then crashes and pauses owners at their rates. Returns false, doing
+    /// nothing, once the queue is empty, the step cap is reached or the monitor has reported
+    /// a violation.
+    pub fn advance(&mut self) -> bool {
+        if self.violation.is_some() || self.steps >= self.max_steps || !self.step() {
+            return false;
         }
+        // No draw when a fault is off, so runs without it keep their random stream.
+        if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
+            self.crash_and_restart();
+        }
+        if self.pause_rate > 0.0 && unit(&mut self.rng) < self.pause_rate {
+            self.pause_and_replace();
+        }
+        true
+    }
+
+    /// Advances until the queue is empty, the step cap is reached or the monitor reports a
+    /// violation.
+    pub fn run(&mut self) -> SimReport {
+        while self.advance() {}
+        self.report()
+    }
+
+    pub fn report(&self) -> SimReport {
         SimReport {
             steps: self.steps,
             acks: self.acks.clone(),
