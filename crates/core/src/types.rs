@@ -298,6 +298,27 @@ pub struct Checkpoint {
     pub outcomes: BTreeMap<OpId, Outcome>,
     /// See `SegmentHeader::expiry_cutoff_ms`.
     pub expiry_cutoff_ms: u64,
+    /// The first segment of each epoch, ascending (the fences GC keeps). Last field, so the
+    /// encoding of everything before it is unchanged.
+    pub epoch_starts: Vec<SegNo>,
+}
+
+/// What GC needs to know about one checkpoint without reading it (spec section 2.3). Stored
+/// at `sum/<segment>-<last_seq>`; the checkpoint is eligible only while this exists and
+/// `checkpoint_sha256` matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub segment: SegNo,
+    pub last_seq: Seq,
+    pub checkpoint_sha256: [u8; 32],
+    /// Segments with at least one live inline entry, ascending.
+    pub pinned_segments: Vec<SegNo>,
+    /// Live `Location::Blob` entries. Empty until blobs are slot-keyed.
+    pub pinned_blobs: Vec<(SegNo, [u8; 32])>,
+    pub epoch_starts: Vec<SegNo>,
+    /// Blob refs in segments `(covers_from, segment]`. Filled by the caller.
+    pub blobs_written: Vec<(SegNo, [u8; 32])>,
+    pub covers_from: SegNo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

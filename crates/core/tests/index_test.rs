@@ -450,3 +450,78 @@ fn checkpoint_carries_cutoff() {
     assert_eq!(back.expiry_cutoff_ms(), 6);
     assert_eq!(back, idx);
 }
+
+/// One segment per epoch in `epochs`, each committing one put, hash-chained.
+fn epoch_chain(epochs: &[u64]) -> Vec<(Segment, [u8; 32])> {
+    let mut prev = [0; 32];
+    epochs
+        .iter()
+        .zip(1u64..)
+        .map(|(e, no)| {
+            let mut s = seg(
+                no,
+                no,
+                no,
+                prev,
+                vec![committed(no as u8, no, vec![("a", put(0..1))])],
+            );
+            s.header.epoch = Epoch(*e);
+            prev = h(no as u8 + 100);
+            (s, prev)
+        })
+        .collect()
+}
+
+#[test]
+fn epoch_starts_records_fences() {
+    let idx = replay(None, epoch_chain(&[1, 1, 2, 2, 3])).unwrap();
+    assert_eq!(idx.epoch_starts(), &[SegNo(1), SegNo(3), SegNo(5)]);
+    // Survives a checkpoint round trip, and keeps growing after it.
+    let mut resumed = Index::from_checkpoint(&idx.to_checkpoint(&ns()));
+    assert_eq!(resumed.epoch_starts(), idx.epoch_starts());
+    let mut s = seg(
+        6,
+        6,
+        6,
+        h(105),
+        vec![committed(6, 6, vec![("a", put(0..1))])],
+    );
+    s.header.epoch = Epoch(4);
+    resumed.apply_chained(&s, h(106)).unwrap();
+    assert_eq!(
+        resumed.epoch_starts(),
+        &[SegNo(1), SegNo(3), SegNo(5), SegNo(6)]
+    );
+}
+
+#[test]
+fn pinned_segments_follow_overwrites_and_deletes() {
+    // three(): a@1, b@1, then a deleted in segment 2.
+    let idx = index();
+    assert_eq!(idx.pinned_segments().collect::<Vec<_>>(), vec![SegNo(1)]);
+    let mut idx = replay(None, epoch_chain(&[1, 1])).unwrap();
+    // "a" was overwritten by segment 2, so segment 1 is no longer pinned.
+    assert_eq!(idx.pinned_segments().collect::<Vec<_>>(), vec![SegNo(2)]);
+    let del = seg(
+        3,
+        3,
+        3,
+        h(102),
+        vec![committed(3, 3, vec![("a", LoggedUpdate::Delete)])],
+    );
+    idx.apply_chained(&del, h(103)).unwrap();
+    assert_eq!(idx.pinned_segments().count(), 0);
+}
+
+#[test]
+fn summary_reflects_index() {
+    let idx = index();
+    let s = idx.summary([9; 32], SegNo(0), vec![(SegNo(1), [5; 32])]);
+    assert_eq!((s.segment, s.last_seq), (SegNo(2), Seq(3)));
+    assert_eq!(s.checkpoint_sha256, [9; 32]);
+    assert_eq!(s.pinned_segments, vec![SegNo(1)]);
+    assert_eq!(s.epoch_starts, vec![SegNo(1)]);
+    assert_eq!(s.blobs_written, vec![(SegNo(1), [5; 32])]);
+    assert_eq!(s.covers_from, SegNo(0));
+    assert!(s.pinned_blobs.is_empty());
+}

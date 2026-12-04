@@ -40,6 +40,11 @@ proptest! {
     }
 
     #[test]
+    fn summary_round_trips(s in arb::summary()) {
+        prop_assert_eq!(decode_summary(&encode_summary(&s)), Ok(s));
+    }
+
+    #[test]
     fn checkpoint_round_trips(c in arb::checkpoint()) {
         prop_assert_eq!(decode_checkpoint(&encode_checkpoint(&c)), Ok(c));
     }

@@ -16,6 +16,10 @@ pub struct Index {
     last_segment: SegNo,
     last_hash: [u8; 32],
     epoch_seen_max: Epoch,
+    /// Live inline entries per segment. Derived from `entries`, so never encoded.
+    inline_refs: BTreeMap<SegNo, u32>,
+    /// First segment of each epoch, ascending.
+    epoch_starts: Vec<SegNo>,
     /// Unix ms; outcomes with an older op id are forgotten. Never decreases.
     expiry_cutoff_ms: u64,
 }
@@ -35,12 +39,22 @@ impl Index {
             last_segment: SegNo(0),
             last_hash: [0; 32],
             epoch_seen_max: Epoch(0),
+            inline_refs: BTreeMap::new(),
+            epoch_starts: Vec::new(),
             expiry_cutoff_ms: 0,
         }
     }
 
     pub fn from_checkpoint(c: &Checkpoint) -> Index {
+        let mut inline_refs = BTreeMap::new();
+        for e in c.entries.values() {
+            if let Location::Inline { segment, .. } = e.location {
+                *inline_refs.entry(segment).or_insert(0) += 1;
+            }
+        }
         Index {
+            inline_refs,
+            epoch_starts: c.epoch_starts.clone(),
             entries: c.entries.clone(),
             outcomes: c.outcomes.clone(),
             last_seq: c.last_seq,
@@ -61,6 +75,47 @@ impl Index {
             entries: self.entries.clone(),
             outcomes: self.outcomes.clone(),
             expiry_cutoff_ms: self.expiry_cutoff_ms,
+            epoch_starts: self.epoch_starts.clone(),
+        }
+    }
+
+    /// The summary for a checkpoint of this index (spec section 2.3). `blobs_written` is
+    /// supplied by the caller; `pinned_blobs` stays empty until blobs are slot-keyed.
+    pub fn summary(
+        &self,
+        checkpoint_sha256: [u8; 32],
+        covers_from: SegNo,
+        blobs_written: Vec<(SegNo, [u8; 32])>,
+    ) -> CheckpointSummary {
+        CheckpointSummary {
+            segment: self.last_segment,
+            last_seq: self.last_seq,
+            checkpoint_sha256,
+            pinned_segments: self.pinned_segments().collect(),
+            pinned_blobs: Vec::new(),
+            epoch_starts: self.epoch_starts.clone(),
+            blobs_written,
+            covers_from,
+        }
+    }
+
+    /// Segments holding at least one live inline entry, ascending.
+    pub fn pinned_segments(&self) -> impl Iterator<Item = SegNo> + '_ {
+        self.inline_refs.keys().copied()
+    }
+
+    /// The first segment of each epoch seen, ascending.
+    pub fn epoch_starts(&self) -> &[SegNo] {
+        &self.epoch_starts
+    }
+
+    fn unref(&mut self, e: &Entry) {
+        if let Location::Inline { segment, .. } = e.location {
+            let n = self.inline_refs.get_mut(&segment).expect("ref counted");
+            *n -= 1;
+            if *n == 0 {
+                self.inline_refs.remove(&segment);
+            }
         }
     }
 
@@ -140,8 +195,13 @@ impl Index {
             match &e.status {
                 LogStatus::Committed { seq } => {
                     for (path, u) in &e.updates {
-                        self.entries
-                            .insert(path.clone(), entry_for(h.segment, *seq, u));
+                        let new = entry_for(h.segment, *seq, u);
+                        if let Location::Inline { segment, .. } = new.location {
+                            *self.inline_refs.entry(segment).or_insert(0) += 1;
+                        }
+                        if let Some(old) = self.entries.insert(path.clone(), new) {
+                            self.unref(&old);
+                        }
                     }
                     self.outcomes
                         .insert(e.op_id, Outcome::Committed { seq: *seq });
@@ -155,6 +215,9 @@ impl Index {
                     );
                 }
             }
+        }
+        if h.epoch > self.epoch_seen_max || h.segment.0 == 1 {
+            self.epoch_starts.push(h.segment);
         }
         self.last_seq = h.last_seq;
         self.last_segment = h.segment;

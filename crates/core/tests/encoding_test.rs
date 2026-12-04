@@ -189,6 +189,7 @@ fn checkpoint_round_trips_including_outcomes() {
         entries,
         outcomes,
         expiry_cutoff_ms: 0,
+        epoch_starts: vec![SegNo(1), SegNo(7)],
     };
     let enc = encode_checkpoint(&ck);
     assert_eq!(decode_checkpoint(&enc).unwrap(), ck);
@@ -333,6 +334,7 @@ fn golden_checkpoint() -> Checkpoint {
         )]),
         outcomes: BTreeMap::from([(OpId::new(0, [1; 10]), Outcome::Committed { seq: Seq(3) })]),
         expiry_cutoff_ms: 0,
+        epoch_starts: vec![],
     }
 }
 
@@ -340,7 +342,7 @@ fn golden_checkpoint() -> Checkpoint {
 // serde type, postcard, or the framing): that breaks every existing segment and checkpoint.
 const GOLDEN_FENCE: &str = "4344424c03c7040c193b000000036e73310703090909090909090909090909090909092a050405050505050505050505050505050505050505050505050505050505050505050000";
 const GOLDEN_INLINE: &str = "4344424c03743bca0784000000036e73310703090909090909090909090909090909092a01010505050505050505050505050505050505050505050505050505050505050505000200000000000001010101010101010101016f00010101610000000002c2b3f7ac0f01016b01760000000000000002020202020202020202016f010101610005010101016201010161016869";
-const GOLDEN_CKPT: &str = "434442430357fd18f5036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0cc2b3f7ac0f00020100000000000001010101010101010101000300";
+const GOLDEN_CKPT: &str = "434442430394f567d7036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0cc2b3f7ac0f0002010000000000000101010101010101010100030000";
 
 #[test]
 fn golden_fence_segment_bytes() {
@@ -483,4 +485,32 @@ fn short_bodies_are_rejected_past_the_header() {
         decode_checkpoint(&framed(b"CDBC", &[])).unwrap_err().reason,
         "undecodable checkpoint"
     );
+}
+
+#[test]
+fn summary_key_and_frame() {
+    let k = keys::sum(&ns(), SegNo(7), Seq(9));
+    assert_eq!(
+        k.as_str(),
+        "ns/ns1/sum/00000000000000000007-00000000000000000009"
+    );
+    assert_eq!(keys::parse_sum(&k), Some((SegNo(7), Seq(9))));
+    assert_eq!(keys::parse_sum(&keys::ckpt(&ns(), SegNo(7))), None);
+    assert_eq!(keys::parse_sum(&keys::epoch(&ns(), Epoch(7))), None);
+    let s = CheckpointSummary {
+        segment: SegNo(7),
+        last_seq: Seq(9),
+        checkpoint_sha256: [1; 32],
+        pinned_segments: vec![SegNo(2)],
+        pinned_blobs: vec![],
+        epoch_starts: vec![SegNo(1)],
+        blobs_written: vec![],
+        covers_from: SegNo(3),
+    };
+    let enc = encode_summary(&s);
+    assert_eq!(&enc[..4], b"CDBS");
+    assert_eq!(decode_summary(&enc).unwrap(), s);
+    // A checkpoint's bytes are not a summary and vice versa.
+    assert!(decode_checkpoint(&enc).is_err());
+    assert!(decode_summary(&encode_checkpoint(&golden_checkpoint())).is_err());
 }

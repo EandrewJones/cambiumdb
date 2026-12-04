@@ -9,12 +9,14 @@
 //! so the exact byte range of each payload inside the object is known and stable.
 //!
 //! Checkpoint layout: `"CDBC" | version u8 | crc32c u32le | postcard(Checkpoint)`.
-use crate::types::{Checkpoint, Content, CorruptError, LoggedUpdate, Segment};
+//! Summary layout: the same with magic `"CDBS"` and `postcard(CheckpointSummary)`.
+use crate::types::{Checkpoint, CheckpointSummary, Content, CorruptError, LoggedUpdate, Segment};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 const SEG_MAGIC: &[u8; 4] = b"CDBL";
 const CKPT_MAGIC: &[u8; 4] = b"CDBC";
+const SUM_MAGIC: &[u8; 4] = b"CDBS";
 const VERSION: u8 = 3;
 /// magic + version + crc
 const PREFIX: usize = 9;
@@ -187,4 +189,14 @@ pub fn encode_checkpoint(ck: &Checkpoint) -> Bytes {
 pub fn decode_checkpoint(buf: &[u8]) -> Result<Checkpoint, CorruptError> {
     let body = check_frame(buf, CKPT_MAGIC)?;
     postcard::from_bytes(body).map_err(|_| corrupt("undecodable checkpoint"))
+}
+
+pub fn encode_summary(s: &CheckpointSummary) -> Bytes {
+    let body = postcard::to_allocvec(s).expect("summary serializes");
+    Bytes::from(frame(SUM_MAGIC, &[&body]))
+}
+
+pub fn decode_summary(buf: &[u8]) -> Result<CheckpointSummary, CorruptError> {
+    let body = check_frame(buf, SUM_MAGIC)?;
+    postcard::from_bytes(body).map_err(|_| corrupt("undecodable summary"))
 }

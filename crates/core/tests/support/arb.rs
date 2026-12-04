@@ -215,6 +215,7 @@ pub fn checkpoint() -> impl Strategy<Value = Checkpoint> {
         btree_map(path(), entry(), 0..=6),
         btree_map(op_id(), outcome(), 0..=5),
         any::<u64>(),
+        proptest::collection::vec(any::<u64>().prop_map(SegNo), 0..=4),
     )
         .prop_map(
             |(
@@ -226,6 +227,7 @@ pub fn checkpoint() -> impl Strategy<Value = Checkpoint> {
                 entries,
                 outcomes,
                 expiry_cutoff_ms,
+                epoch_starts,
             )| Checkpoint {
                 namespace,
                 segment: SegNo(segment),
@@ -235,6 +237,46 @@ pub fn checkpoint() -> impl Strategy<Value = Checkpoint> {
                 entries,
                 outcomes,
                 expiry_cutoff_ms,
+                epoch_starts,
+            },
+        )
+}
+
+pub fn summary() -> impl Strategy<Value = CheckpointSummary> {
+    let segs = || proptest::collection::vec(any::<u64>().prop_map(SegNo), 0..=4);
+    let blobs =
+        || proptest::collection::vec((any::<u64>().prop_map(SegNo), any::<[u8; 32]>()), 0..=3);
+    (
+        any::<u64>(),
+        seq(),
+        any::<[u8; 32]>(),
+        segs(),
+        blobs(),
+        segs(),
+        blobs(),
+        any::<u64>(),
+    )
+        .prop_map(
+            |(
+                segment,
+                last_seq,
+                sha,
+                pinned_segments,
+                pinned_blobs,
+                epoch_starts,
+                blobs_written,
+                from,
+            )| {
+                CheckpointSummary {
+                    segment: SegNo(segment),
+                    last_seq,
+                    checkpoint_sha256: sha,
+                    pinned_segments,
+                    pinned_blobs,
+                    epoch_starts,
+                    blobs_written,
+                    covers_from: SegNo(from),
+                }
             },
         )
 }

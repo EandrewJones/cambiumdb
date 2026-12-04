@@ -210,6 +210,24 @@ fn build(ns: &Namespace, ops: &[Op], sizes: &[usize], cutoffs: &[u64]) -> Built 
     Built { model, segments }
 }
 
+/// `pinned_segments()` must equal the segments referenced by live inline entries, found by
+/// scanning every path the ops can touch.
+fn assert_pinned_matches_scan(index: &Index) -> Result<(), TestCaseError> {
+    let mut want = std::collections::BTreeSet::new();
+    for name in POOL {
+        if let Some(Entry {
+            location: Location::Inline { segment, .. },
+            ..
+        }) = index.get(&Path::new(name).unwrap())
+        {
+            want.insert(*segment);
+        }
+    }
+    let got: Vec<SegNo> = index.pinned_segments().collect();
+    prop_assert_eq!(got, want.into_iter().collect::<Vec<_>>());
+    Ok(())
+}
+
 fn assert_agrees(index: &Index, built: &Built) -> Result<(), TestCaseError> {
     let model = &built.model;
     prop_assert_eq!(index.last_seq(), Seq(model.last_seq));
@@ -267,6 +285,7 @@ fn replay_matches_naive_model() {
             let chain = || built.segments.iter().map(|(s, h, _)| (s.clone(), *h));
             let full = replay(None, chain()).map_err(|e| TestCaseError::fail(e.reason))?;
             assert_agrees(&full, &built)?;
+            assert_pinned_matches_scan(&full)?;
 
             // A checkpoint after `k` segments (0..=all), round-tripped through its encoding,
             // plus the remaining segments must rebuild the same index.
@@ -277,6 +296,7 @@ fn replay_matches_naive_model() {
             let resumed =
                 replay(Some(ck), chain().skip(k)).map_err(|e| TestCaseError::fail(e.reason))?;
             prop_assert_eq!(&resumed, &full);
+            assert_pinned_matches_scan(&resumed)?;
             Ok(())
         })
         .unwrap();
@@ -373,6 +393,7 @@ proptest! {
                 entries,
                 outcomes: BTreeMap::new(),
                 expiry_cutoff_ms: 0,
+                epoch_starts: vec![],
             });
             let reqs = [
                 Requirement::Absent,

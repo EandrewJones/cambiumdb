@@ -1,6 +1,6 @@
 //! Object key naming. Numbers are zero-padded to 20 digits so lexicographic order is numeric order.
 use crate::storage::Key;
-use crate::types::{Epoch, Namespace, SegNo};
+use crate::types::{Epoch, Namespace, SegNo, Seq};
 
 fn key(s: String) -> Key {
     // Namespace is validated (<=128 bytes, no ".."), so the key is always within Key's limits.
@@ -29,6 +29,30 @@ pub fn log(ns: &Namespace, s: SegNo) -> Key {
 }
 pub fn ckpt(ns: &Namespace, s: SegNo) -> Key {
     numbered(ns, "ckpt", s.0)
+}
+
+/// `ns/<n>/sum/<20-digit segment>-<20-digit last_seq>`.
+pub fn sum(ns: &Namespace, s: SegNo, last_seq: Seq) -> Key {
+    key(format!(
+        "ns/{}/sum/{:020}-{:020}",
+        ns.as_str(),
+        s.0,
+        last_seq.0
+    ))
+}
+pub fn sum_prefix(ns: &Namespace) -> Key {
+    key(format!("ns/{}/sum/", ns.as_str()))
+}
+
+/// The `(segment, last_seq)` of a `sum/` key; `None` for anything else.
+pub fn parse_sum(key: &Key) -> Option<(SegNo, Seq)> {
+    let last = key.as_str().rsplit('/').next()?;
+    let (a, b) = last.split_once('-')?;
+    let digits = |s: &str| s.len() == 20 && s.bytes().all(|c| c.is_ascii_digit());
+    if !digits(a) || !digits(b) || !key.as_str().contains("/sum/") {
+        return None;
+    }
+    Some((SegNo(a.parse().ok()?), Seq(b.parse().ok()?)))
 }
 
 /// `ns/<n>/blob/<lowercase hex sha256>`.
