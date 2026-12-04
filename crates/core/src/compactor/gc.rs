@@ -351,7 +351,8 @@ impl Compactor {
                 pinned_bytes,
                 live_bytes,
             }));
-        // Sizes below the floor matter only while pinned.
+        // Sizes below the floor matter only while pinned. (A pass that finds no floor prunes
+        // too, in `end_gc`.)
         self.seg_sizes
             .retain(|s, _| *s >= floor.segment || floor.pinned_segments.contains(s));
         self.prev_floor = Some(floor.clone());
@@ -363,6 +364,16 @@ impl Compactor {
     fn end_gc(&mut self, floor: Option<CheckpointSummary>) {
         self.coverage
             .record_compactor(if floor.is_some() { C13 } else { C14 });
+        if floor.is_none() {
+            // No floor yet (or the pass aborted): keep sizes only above the newest checkpoint
+            // known, and those the previous floor pinned, so the map stays bounded while
+            // fewer than `keep_checkpoints` are eligible. `pinned_bytes` is a lower bound
+            // anyway: a floor that later pins a slot whose size was dropped counts it 0.
+            let newest = SegNo(self.newest_checkpoint);
+            let prev = self.prev_floor.as_ref();
+            self.seg_sizes
+                .retain(|s, _| *s > newest || prev.is_some_and(|p| p.pinned_segments.contains(s)));
+        }
         self.pending.retain(|_, (p, _)| !p.is_gc());
         self.timers.retain(|t| !t.purpose.is_gc());
         self.backoff.reset();

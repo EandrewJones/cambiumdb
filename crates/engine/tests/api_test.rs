@@ -1164,9 +1164,59 @@ async fn live_read_unaffected_by_trim() {
     );
 }
 
+/// Damage at or above the floor is not trimming: keeping 2, a slot of the floor's own
+/// checkpoint range that goes missing reads `Corrupt`, though a newer summarised checkpoint
+/// exists.
+#[tokio::test]
+async fn missing_slot_at_floor_is_corrupt_not_trimmed() {
+    let (engine, storage) = engine_retaining(2);
+    let ns = engine_open(&engine, "damaged").await;
+    let seqs = put_a(&ns, 0..8).await;
+    let name = Namespace::new("damaged").unwrap();
+    // Settled: the newest two checkpoints, 8 and 9 (slot 1 is the fence), and GC below 8.
+    let settled = || async {
+        let ckpts = list(&storage.inner, keys::ckpt_prefix(&name)).await;
+        ckpts.len() == 2 && ckpts[1] == keys::ckpt(&name, SegNo(9), seqs[7]).as_str()
+    };
+    let mut waited = 0;
+    while !settled().await {
+        waited += 1;
+        assert!(waited < 1000, "checkpoints never settled at 8 and 9");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_trimmed(&storage, "damaged", 7).await;
+    // The floor is ckpt/8 (last_seq seqs[6]); its "a" lives in slot 8. Damage it.
+    let floor_seq = seqs[6];
+    let key = keys::log(&name, SegNo(8));
+    assert!(matches!(
+        storage.inner.execute(StorageRequest::Delete { key }).await,
+        StorageResponse::Delete(Ok(()))
+    ));
+    let snap = ns.state_at(floor_seq).await.unwrap();
+    match snap.read("a").await {
+        Err(ReadError::Corrupt(_)) => {}
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    // Below the floor it is trimming.
+    assert!(matches!(
+        ns.state_at(seqs[0]).await,
+        Err(ReadError::Trimmed { oldest }) if oldest == floor_seq
+    ));
+}
+
 #[tokio::test]
 async fn log_retention_keeping_none_is_rejected() {
     let (engine, _) = engine_retaining(0);
+    let config = EngineConfig {
+        compactor: Some(CompactorConfig {
+            log_retention: Some(LogRetention {
+                keep_checkpoints: 0,
+            }),
+            ..CompactorConfig::default()
+        }),
+        ..EngineConfig::default()
+    };
+    assert!(config.validate().is_err());
     assert!(matches!(
         engine.open("zero").await,
         Err(OpenError::InvalidConfig(_))

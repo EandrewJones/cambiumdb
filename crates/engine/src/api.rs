@@ -85,7 +85,8 @@ pub enum OpenError {
     /// restarts no readable checkpoint covers it.
     #[error("no readable checkpoint covers the trimmed history")]
     HistoryTrimmed,
-    /// The engine's configuration is invalid (`CompactorConfig::validate`).
+    /// The engine's configuration is invalid (`EngineConfig::validate`, checked when the
+    /// engine was built).
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     /// The driver stopped before recovery finished (a panic in the owner or the backend).
@@ -122,10 +123,10 @@ pub enum ReadError {
     #[error("seq {requested:?} is beyond the last committed seq {last:?}")]
     BeyondLastSeq { requested: Seq, last: Seq },
     /// Log retention deleted history this read needed: the floor has passed its seq (spec
-    /// section 3.5). `oldest` is the `last_seq` of the oldest checkpoint above that seq that
-    /// a summary witnesses; a `state_at` at or above the floor succeeds, and the floor is at
-    /// or above `oldest`. Only an engine whose compactor runs log retention reports it (a
-    /// missing object is damage otherwise, `Corrupt`).
+    /// section 3.5). `oldest` is the floor's `last_seq` as the reader sees it (the
+    /// `keep_checkpoints`-th newest checkpoint with a summary); a `state_at` at or above it
+    /// does not meet trimmed history. Only an engine whose compactor runs log retention
+    /// reports it; otherwise a missing object is damage, `Corrupt`.
     #[error("history before seq {oldest:?} was trimmed by log retention")]
     Trimmed { oldest: Seq },
 }
@@ -244,9 +245,10 @@ struct Fetcher {
     cache: Arc<Mutex<ContentCache>>,
     backoff_initial_us: u64,
     backoff_max_us: u64,
-    /// This engine runs log retention: a missing object or failed check below the floor is
-    /// `ReadError::Trimmed`. Without it nothing is trimmed, so such a failure is damage.
-    trims: bool,
+    /// The `keep_checkpoints` of this engine's log retention, if it runs it: a missing
+    /// object or failed check below the floor is `ReadError::Trimmed`. Without retention
+    /// nothing is trimmed, so such a failure is damage.
+    retention_keep: Option<u32>,
 }
 
 fn retryable(resp: &StorageResponse) -> bool {
@@ -481,33 +483,40 @@ impl Fetcher {
     }
 
     /// A read at `seq` met a missing object or failed check (`err`): `Trimmed` if a re-list
-    /// shows the floor has passed `seq`, else `err`.
+    /// shows the floor has passed `seq`, else `err` (spec section 3.5).
     ///
-    /// GC deletes only what no state at or above its floor needs, and the floor's checkpoint
-    /// and summary stay until a newer eligible checkpoint exists. So when retention deleted
-    /// what a read at `seq` needs, a checkpoint above `seq` with its summary is listed. Without
-    /// one, nothing was trimmed under this read: the failure is damage, reported as such.
+    /// The floor, as a reader can see it: the `keep_checkpoints`-th newest listed checkpoint
+    /// whose summary is listed too. GC's floor is the same choice over the checkpoints whose
+    /// summaries it verified, a subset of these, so this estimate is at or above the floor
+    /// that trimmed anything. GC deletes only what no state at or above its floor needs, so a
+    /// read at or above the estimate that fails met damage, reported as such; below it, the
+    /// failure is the trim. (Damage below the floor reads as `Trimmed`: that history is gone
+    /// either way.)
     async fn trimmed_or(&self, seq: Seq, ckpts: &[(SegNo, Seq)], err: ReadError) -> ReadError {
-        if !self.trims {
+        let Some(keep) = self.retention_keep else {
             return err;
-        }
+        };
         let Ok(sums) = self.list(keys::sum_prefix(&self.ns)).await else {
             return err;
         };
         let sums: std::collections::BTreeSet<(SegNo, Seq)> =
             sums.iter().filter_map(keys::parse_sum).collect();
-        ckpts
+        let keep = usize::try_from(keep.max(1)).unwrap_or(usize::MAX);
+        let floor = ckpts
             .iter()
-            .filter(|c| c.1 > seq && sums.contains(c))
-            .map(|c| c.1)
-            .min()
-            .map_or(err, |oldest| ReadError::Trimmed { oldest })
+            .rev()
+            .filter(|c| sums.contains(c))
+            .nth(keep - 1);
+        match floor {
+            Some(&(_, oldest)) if seq < oldest => ReadError::Trimmed { oldest },
+            _ => err,
+        }
     }
 
     /// A snapshot's read at `seq`: its value, or `Trimmed` when retention deleted it.
     async fn value_at(&self, seq: Seq, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
         match self.value(entry).await {
-            Err(err @ ReadError::Corrupt(_)) if self.trims => {
+            Err(err @ ReadError::Corrupt(_)) if self.retention_keep.is_some() => {
                 let ckpts = self.list_checkpoints().await?;
                 Err(self.trimmed_or(seq, &ckpts, err).await)
             }
@@ -634,6 +643,16 @@ fn cgroup_limit_bytes(memory_max: &str) -> Option<u64> {
 }
 
 impl EngineConfig {
+    /// Rejects settings with no sensible meaning (see `CompactorConfig::validate`).
+    /// `Engine::with_config` checks this once; an engine built from an invalid configuration
+    /// fails every `open` with `OpenError::InvalidConfig`.
+    pub fn validate(&self) -> Result<(), String> {
+        match &self.compactor {
+            Some(c) => c.validate().map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
     /// The configuration of `preset` on `bucket` (cost model section 10). The values come from
     /// [`Preset`]: `owner_config`, `compactor_config` and `compactor_memory_bytes` (of this
     /// host's memory, read from `/proc/meminfo`, else taken as 8 GiB); this wraps them.
@@ -658,6 +677,9 @@ struct Opener {
     pool: Option<CompactionPool>,
     idle_close_after: Option<Duration>,
     cache: Arc<Mutex<ContentCache>>,
+    /// Why the configuration is invalid ([`EngineConfig::validate`], checked once when the
+    /// engine is built); every open then fails `OpenError::InvalidConfig`.
+    invalid: Option<String>,
 }
 
 impl Opener {
@@ -668,7 +690,10 @@ impl Opener {
             cache: self.cache.clone(),
             backoff_initial_us: self.owner.backoff_initial_us,
             backoff_max_us: self.owner.backoff_max_us,
-            trims: self.compactor.is_some_and(|c| c.log_retention.is_some()),
+            retention_keep: self
+                .compactor
+                .and_then(|c| c.log_retention)
+                .map(|r| r.keep_checkpoints),
         }
     }
 
@@ -725,8 +750,11 @@ impl Engine {
         Engine::with_config(storage, EngineConfig::default())
     }
 
-    /// An engine with `config`. Starts the compaction worker threads, if any.
+    /// An engine with `config`. Starts the compaction worker threads, if any. An invalid
+    /// `config` ([`EngineConfig::validate`]) builds an engine whose every `open` fails
+    /// `OpenError::InvalidConfig`.
     pub fn with_config(storage: Arc<dyn Storage>, config: EngineConfig) -> Engine {
+        let invalid = config.validate().err();
         let pool = config.compactor.map(|_| {
             CompactionPool::new(
                 config.compactor_workers,
@@ -742,6 +770,7 @@ impl Engine {
                 pool,
                 idle_close_after: config.idle_close_after,
                 cache: Arc::new(Mutex::new(ContentCache::new(config.cache_bytes))),
+                invalid,
             }),
             registry: Mutex::new(HashMap::new()),
         }
@@ -770,9 +799,8 @@ impl Engine {
     /// `tokio::time::timeout`; dropping the future stops the new owner.
     pub async fn open(&self, name: &str) -> Result<NamespaceHandle, OpenError> {
         let ns = Namespace::new(name).map_err(OpenError::InvalidName)?;
-        if let Some(c) = &self.opener.compactor {
-            c.validate()
-                .map_err(|e| OpenError::InvalidConfig(e.to_string()))?;
+        if let Some(why) = &self.opener.invalid {
+            return Err(OpenError::InvalidConfig(why.clone()));
         }
         let slot = self
             .registry
