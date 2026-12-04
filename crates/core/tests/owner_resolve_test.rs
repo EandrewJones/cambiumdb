@@ -601,3 +601,38 @@ fn our_token_with_other_bytes_closes_corrupt() {
         s.closed
     );
 }
+
+#[test]
+fn wall_clock_before_a_tick_does_not_double_the_wake() {
+    // The driver sends `WallClock` before each `Tick`. The `WallClock` fires the due window and
+    // re-arms for the op deadline; the `Tick` that follows must not arm it a second time, or
+    // every tick would schedule two more and the timer queue would grow without bound.
+    let mut owner = Owner::new_serving(
+        OwnerConfig::default(),
+        ns(),
+        US,
+        cambiumdb_core::index::Index::empty(),
+        Epoch(1),
+        Instant(0),
+    );
+    let outs = step(
+        &mut owner,
+        Input::Submit {
+            op: put_op(1, "q", b"x"),
+            tag: ClientTag(1),
+        },
+        0,
+    );
+    assert_eq!(outs, vec![Output::WakeAt(Instant(WINDOW))]);
+    let mut wakes = Vec::new();
+    for input in [Input::WallClock { unix_ms: 1 }, Input::Tick] {
+        for out in step(&mut owner, input, WINDOW) {
+            if let Output::WakeAt(t) = out {
+                wakes.push(t);
+            }
+        }
+    }
+    let mut unique = wakes.clone();
+    unique.dedup();
+    assert_eq!(wakes, unique, "the same wake emitted twice: {wakes:?}");
+}

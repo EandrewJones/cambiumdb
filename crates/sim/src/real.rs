@@ -17,11 +17,20 @@ pub fn namespace() -> Namespace {
     Namespace::new("sim").expect("valid namespace")
 }
 
+/// The bound on every clock's offset in a standard run (see [`FaultRates::clock_skew_ms`]).
+pub const CLOCK_SKEW_MS: u64 = 2_000;
+
 /// The defaults, including the finite 30 s op deadline, except that a checkpoint is written
-/// every 8 segments so recovery from checkpoints is exercised (runs are tens of segments).
+/// every 8 segments so recovery from checkpoints is exercised (runs are tens of segments), the
+/// batch window is pinned (so a change to the default does not move the seeds), and op ids are
+/// remembered for 20 s, short enough that a run (with its stalls and pauses) expires some.
+/// `max_outcomes` is the workload's op count, so the count term never fires.
 pub fn owner_config() -> OwnerConfig {
     OwnerConfig {
         checkpoint_every_segments: 8,
+        window_us: 10_000,
+        op_retention_ms: 20_000,
+        max_outcomes: 200,
         ..OwnerConfig::default()
     }
 }
@@ -36,6 +45,7 @@ pub fn standard_faults() -> FaultRates {
         transient: 0.02,
         stall: 0.002,
         corrupt_checkpoint: 0.0,
+        clock_skew_ms: CLOCK_SKEW_MS,
     }
 }
 
@@ -163,7 +173,7 @@ impl RealRun {
         h
     }
 
-    /// Checks spec section 5.7's invariants 1-10 on this run.
+    /// Checks spec section 5.7's invariants 1-11 on this run (11 is judged per step, as each ack happens).
     pub fn check(&self) -> Result<(), InvariantViolation> {
         check_parts(
             &self.sim,
@@ -215,7 +225,7 @@ impl RealRun {
     }
 }
 
-/// Checks spec section 5.7's invariants 1-10 on a finished run given by its parts, so a
+/// Checks spec section 5.7's invariants 1-11 on a finished run given by its parts, so a
 /// [`Run`] can check before it has built its [`RealRun`].
 pub(crate) fn check_parts(
     sim: &Sim<Owner>,

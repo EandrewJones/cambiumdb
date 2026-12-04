@@ -242,6 +242,7 @@ impl RunJson {
                 transient: p("transient", f.transient)?,
                 stall: p("stall", f.stall)?,
                 corrupt_checkpoint: p("corrupt_checkpoint", f.corrupt_checkpoint)?,
+                clock_skew_ms: cfg.faults.clock_skew_ms,
             };
         }
         if let Some(v) = self.max_resubmits {

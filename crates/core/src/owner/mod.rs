@@ -78,6 +78,12 @@ pub enum Notice {
 pub trait StateMachine {
     fn handle(&mut self, input: Input, now: Instant);
     fn poll(&mut self) -> Option<Output>;
+    /// The expiry cutoff (Unix ms) of the newest segment this machine has frozen: an op id
+    /// with a smaller time is answered `Outcome::Expired`. 0 for a machine with no cutoff. The
+    /// simulator reads it to check that every `Expired` ack is justified.
+    fn frozen_cutoff_ms(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -404,7 +410,14 @@ impl StateMachine for Owner {
         self.now = self.now.max(now);
         match input {
             Input::Submit { op, tag } => self.on_submit(op, tag),
-            Input::Tick => self.armed = None,
+            // Only the tick that was armed ends the arming. A `WallClock` handled just before it
+            // may already have re-armed for a later time, and clearing that would emit the
+            // same `WakeAt` twice, each tick then arming two more.
+            Input::Tick => {
+                if self.armed.is_some_and(|t| t <= self.now) {
+                    self.armed = None;
+                }
+            }
             Input::WallClock { unix_ms } => {
                 self.wall_ms = Some(self.wall_ms.map_or(unix_ms, |w| w.max(unix_ms)))
             }
@@ -420,5 +433,9 @@ impl StateMachine for Owner {
 
     fn poll(&mut self) -> Option<Output> {
         self.outbox.pop_front()
+    }
+
+    fn frozen_cutoff_ms(&self) -> u64 {
+        self.frozen_cutoff()
     }
 }

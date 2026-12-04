@@ -20,6 +20,10 @@ pub struct FaultRates {
     /// A checkpoint put that creates its object stores it with one byte flipped, and the
     /// response is `Ok(Created)`. Every later Get of that key sees the damaged bytes.
     pub corrupt_checkpoint: f64,
+    /// Each owner's wall clock, and each client's clock (which stamps its op ids), is off true
+    /// time by a fixed amount drawn uniformly from `-clock_skew_ms..=clock_skew_ms`. Not a
+    /// probability: 0 means every clock is exact.
+    pub clock_skew_ms: u64,
 }
 
 /// Bounds of the extra latency of a stalled request.
@@ -34,8 +38,47 @@ impl FaultRates {
             transient: 0.0,
             stall: 0.0,
             corrupt_checkpoint: 0.0,
+            clock_skew_ms: 0,
         }
     }
+}
+
+/// Whose clock [`skew_ms`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clock {
+    /// Client `n` (its index in the workload).
+    Client(u32),
+    /// Owner slot `n`.
+    Owner(usize),
+}
+
+/// Unix milliseconds at simulated time 0: every clock reads this plus the elapsed time plus its
+/// own skew. Late 2023, so op-id times are far from 0 and from `u64::MAX`.
+pub const WALL_BASE_MS: u64 = 1_700_000_000_000;
+
+/// What `clock` reads at simulated time `now_us`, in Unix milliseconds.
+pub fn clock_ms(seed: u64, clock: Clock, bound_ms: u64, now_us: u64) -> u64 {
+    (WALL_BASE_MS + now_us / 1_000).saturating_add_signed(skew_ms(seed, clock, bound_ms))
+}
+
+/// The fixed offset of a clock from true time, in `-bound_ms..=bound_ms`. A pure function of
+/// the seed and the clock, so it draws nothing from the run's random stream.
+pub fn skew_ms(seed: u64, clock: Clock, bound_ms: u64) -> i64 {
+    if bound_ms == 0 {
+        return 0;
+    }
+    let who = match clock {
+        Clock::Client(n) => u64::from(n),
+        Clock::Owner(n) => (1 << 32) | n as u64,
+    };
+    // splitmix64 over the pair.
+    let mut z = seed ^ who.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let span = 2 * bound_ms + 1;
+    (z % span) as i64 - bound_ms as i64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

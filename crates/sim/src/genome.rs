@@ -10,7 +10,7 @@
 //! The workload's op mix (deletes, blob-sized content, duplicates, ...) is fixed in
 //! [`crate::workload`], so it is not a knob here.
 use crate::faults::{unit, FaultRates};
-use crate::real::{sim_config, simulate, FaultProfile, RealRun};
+use crate::real::{sim_config, simulate, FaultProfile, RealRun, CLOCK_SKEW_MS};
 use crate::scheduler::SimConfig;
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::types::OwnerConfig;
@@ -139,7 +139,10 @@ impl Genome {
             seed: 0,
             latency: Latency::S3Standard,
             profile: FaultProfile::Standard,
-            faults: FaultRates::none(),
+            faults: FaultRates {
+                clock_skew_ms: CLOCK_SKEW_MS,
+                ..FaultRates::none()
+            },
             clients: 1,
             ops: 1,
             paths: 1,
@@ -302,6 +305,7 @@ impl Genome {
                 transient: real(11)?,
                 stall: real(12)?,
                 corrupt_checkpoint: real(13)?,
+                clock_skew_ms: CLOCK_SKEW_MS,
             },
         })
     }

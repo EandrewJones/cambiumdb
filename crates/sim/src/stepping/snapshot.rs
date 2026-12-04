@@ -81,9 +81,14 @@ pub struct OwnerView {
     pub last_seq: u64,
     /// Its index's last segment; 0 for a crashed owner.
     pub last_segment: u64,
-    /// Its index's expiry cutoff (Unix ms): op ids older than this are acked `expired`. 0 for
-    /// a crashed owner.
+    /// Its index's expiry cutoff (Unix ms). The owner has forgotten the outcome of every op id
+    /// older than this, so it acks such an id `expired` when it is submitted and its outcome
+    /// is no longer known (an id still pending, or whose outcome is stored, is answered as
+    /// usual). 0 for a crashed owner.
     pub expiry_cutoff_ms: u64,
+    /// How far this owner's wall clock is from true time (ms, signed): the skew the run gave
+    /// it. Its cutoffs follow its own clock, so a fast one expires ids early.
+    pub clock_skew_ms: i64,
     /// The owner started on the finished log for the final recovery.
     pub is_final: bool,
 }
@@ -438,6 +443,7 @@ impl Run {
                     last_seq: machine.map_or(0, |m| m.index().last_seq().0),
                     last_segment: machine.map_or(0, |m| m.index().last_segment().0),
                     expiry_cutoff_ms: machine.map_or(0, |m| m.index().expiry_cutoff_ms()),
+                    clock_skew_ms: self.sim.clock_skew_of(owner),
                     is_final: self.stage != Stage::Main && owner == self.final_owner,
                 }
             })

@@ -5,7 +5,7 @@
 //! it cannot occur there. A sweep of at least [`GATE_MIN_SEEDS`] seeds fails when an expected
 //! item was never reached.
 use crate::real::FaultProfile;
-use cambiumdb_core::coverage::{Coverage, Item, OutcomeKind, SlotCase, Transition};
+use cambiumdb_core::coverage::{Coverage, Item, SlotCase, Transition};
 use std::fmt::Write;
 
 /// The fewest seeds for which `run` applies the gate. Smaller sweeps print the table only.
@@ -36,11 +36,6 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
             Item::SlotCase(SlotCase::OlderAfterFence),
             "an older owner puts slot n+1 only after slot n is durably its own, so our landed \
              fence stops it at the fence slot; only a corrupt store reaches a slot above it",
-        ),
-        (
-            Item::Outcome(OutcomeKind::Expired),
-            "the simulator sends no wall clock and stays under max_outcomes, so no expiry \
-             cutoff is ever raised",
         ),
     ];
     if faults != FaultProfile::CheckpointDamage {

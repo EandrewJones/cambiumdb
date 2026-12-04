@@ -7,7 +7,8 @@
 //! - **Per step**, as the scheduler's [`Monitor`]. Each newly created `log/` object is checked
 //!   at once for invariants 2, 7 and 8, its blob references (3) and the model (3, 4, 6). Each
 //!   `Committed` or `Conflict` ack is checked against what storage holds at that moment (1),
-//!   so an owner that acks before its segment is durable is caught.
+//!   so an owner that acks before its segment is durable is caught. Each `Expired` ack is
+//!   checked against the acking owner's expiry cutoff at that step (11).
 //! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
 //!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
 //!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
@@ -133,6 +134,9 @@ pub struct Model {
     pub last_segment: SegNo,
     pub last_hash: [u8; 32],
     pub max_epoch: Epoch,
+    /// The largest `expiry_cutoff_ms` of any header so far. `outcomes` holds only ids at or
+    /// above it.
+    pub expiry_cutoff_ms: u64,
 }
 
 impl Model {
@@ -144,6 +148,7 @@ impl Model {
             last_segment: SegNo(0),
             last_hash: [0; 32],
             max_epoch: Epoch(0),
+            expiry_cutoff_ms: 0,
         }
     }
 
@@ -170,6 +175,12 @@ impl Model {
         }
         if ck.epoch != self.max_epoch {
             return Some(format!("epoch {} vs {}", ck.epoch.0, self.max_epoch.0));
+        }
+        if ck.expiry_cutoff_ms != self.expiry_cutoff_ms {
+            return Some(format!(
+                "expiry cutoff {} vs {} modelled",
+                ck.expiry_cutoff_ms, self.expiry_cutoff_ms
+            ));
         }
         let paths: BTreeSet<&Path> = ck.entries.keys().chain(self.entries.keys()).collect();
         for p in paths {
@@ -308,6 +319,9 @@ impl LogChecker {
         m.last_segment = SegNo(slot);
         m.last_hash = segment_hash(bytes);
         m.max_epoch = m.max_epoch.max(seg.header.epoch);
+        m.expiry_cutoff_ms = m.expiry_cutoff_ms.max(seg.header.expiry_cutoff_ms);
+        let cutoff = m.expiry_cutoff_ms;
+        m.outcomes.retain(|id, _| id.unix_ms() >= cutoff);
         Ok(())
     }
 
@@ -337,8 +351,30 @@ impl LogChecker {
                 ),
             );
         }
+        // Cutoffs only rise along the log, and an entry's id is not below the cutoff in force
+        // before its segment: such an op was to be acked `Expired`, not logged.
+        let cutoff = self.model.expiry_cutoff_ms;
+        if h.expiry_cutoff_ms < cutoff {
+            return fail(
+                2,
+                format!(
+                    "slot {slot}: expiry cutoff {} after {cutoff}",
+                    h.expiry_cutoff_ms
+                ),
+            );
+        }
         let mut next = h.first_seq.0;
         for e in &seg.entries {
+            if e.op_id.unix_ms() < cutoff {
+                return fail(
+                    2,
+                    format!(
+                        "slot {slot}: op {} (id time {} ms) logged below the cutoff {cutoff}",
+                        hex(&e.op_id.0),
+                        e.op_id.unix_ms()
+                    ),
+                );
+            }
             if let LogStatus::Committed { seq } = e.status {
                 if seq.0 != next {
                     return fail(
@@ -514,7 +550,8 @@ impl LogChecker {
                     format!("op {id} acked Conflict, but the stored log has {other:?}"),
                 ),
             },
-            // `Expired` is never logged; invariant 11 checks it against the cutoff.
+            // `Expired` is never logged; invariant 11 (`on_ack`) checks it against the acking
+            // owner's cutoff.
             Outcome::NotCommitted | Outcome::Unknown | Outcome::Expired => Ok(()),
         }
     }
@@ -587,8 +624,26 @@ impl Monitor for LogChecker {
         }
     }
 
-    fn on_ack(&mut self, op: &Op, outcome: &Outcome) -> Result<(), InvariantViolation> {
-        self.check_ack(&op.op_id, outcome)
+    fn on_ack(
+        &mut self,
+        op: &Op,
+        outcome: &Outcome,
+        frozen_cutoff_ms: u64,
+    ) -> Result<(), InvariantViolation> {
+        self.check_ack(&op.op_id, outcome)?;
+        // 11: an `Expired` ack means the owner's own cutoff is past the op id's time.
+        if *outcome == Outcome::Expired && op.op_id.unix_ms() >= frozen_cutoff_ms {
+            return fail(
+                11,
+                format!(
+                    "op {} (id time {} ms) acked Expired by an owner whose cutoff is {} ms",
+                    hex(&op.op_id.0),
+                    op.op_id.unix_ms(),
+                    frozen_cutoff_ms
+                ),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -673,7 +728,8 @@ fn modelled_entries(
     Ok(out)
 }
 
-/// Checks invariants 1-10 on a finished run. See the module doc for the order.
+/// Checks invariants 1-11 on a finished run (11 was judged per step; see [`LogChecker`]). See
+/// the module doc for the order.
 pub fn check_invariants(
     storage: &StorageModel,
     acks: &[(ClientTag, Outcome, Instant)],
@@ -910,7 +966,7 @@ fn check_acks(
 }
 
 /// 9: every op resolves. Each valid submitted `op_id` got a definitive ack (`Committed` or
-/// `Conflict`, which 1 matched to the log), and a malformed one only `NotCommitted`. For each
+/// `Conflict`, which 1 matched to the log, or `Expired`, which 11 justified), and a malformed one only `NotCommitted`. For each
 /// op acked `Unknown` or lost, the final owner's `outcome()` is the log's truth, and every
 /// surviving owner that acked it `Unknown` reports either nothing or that truth. A run cut
 /// off at its step cap fails 9 before any of this, in [`check_invariants`].
@@ -950,8 +1006,13 @@ fn check_resolution(
                     }
                 }
             }
-            // Neither resolves the op.
-            Outcome::NotCommitted | Outcome::Expired => {}
+            // The namespace no longer remembers the op, and says to inspect state: the client
+            // has its answer. Whether it committed is the log's business (1 and 11 judged the
+            // ack).
+            Outcome::Expired => {
+                resolved.insert(op.op_id);
+            }
+            Outcome::NotCommitted => {}
         }
     }
     for tag in ctx.lost {
@@ -973,6 +1034,10 @@ fn check_resolution(
         return fail(9, "no final owner to resolve outcomes".into());
     };
     for op_id in &doubtful {
+        // A final owner that has pruned the outcome has nothing to say about it.
+        if op_id.unix_ms() < f.index.expiry_cutoff_ms() {
+            continue;
+        }
         let truth = checker.truth(op_id);
         let said = (f.outcome)(op_id);
         if said != truth {

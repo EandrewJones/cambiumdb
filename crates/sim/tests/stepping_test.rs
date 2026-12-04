@@ -371,13 +371,28 @@ fn snapshot_json_shape() {
     assert_eq!(v["invariants"]["end"]["state"], "pending");
     assert!(v["invariants"]["per_step"].is_null());
     assert!(v["overrides"].as_array().unwrap().is_empty());
-    // The sim's workload stamps every op id with time 0 and never sends a wall clock, so
-    // nothing expires.
+    // 30 steps in, no cutoff has been raised yet; each owner's clock is within the skew bound.
     assert_eq!(v["owners"][0]["expiry_cutoff_ms"], 0);
     assert_eq!(v["acks"]["expired"], 0);
-    assert!(v["log"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|l| l["expiry_cutoff_ms"] == 0));
+    let skew = v["owners"][0]["clock_skew_ms"].as_i64().unwrap();
+    assert!(skew.unsigned_abs() <= real::CLOCK_SKEW_MS, "{skew}");
+}
+
+#[test]
+fn a_standard_run_reaches_a_cutoff_and_expired_acks() {
+    // With the sim clock, op ids carry time and the owners' clocks run, so a real run raises a
+    // cutoff and acks `expired`; the snapshot shows both, and the cutoff of a log slot.
+    let mut run = Run::new(scenario(0, false));
+    steps(&mut run);
+    let snap = run.snapshot();
+    assert!(snap.acks.expired > 0, "no expired ack");
+    assert!(
+        snap.owners.iter().any(|o| o.expiry_cutoff_ms > 0),
+        "no owner raised its cutoff"
+    );
+    assert!(
+        snap.log.iter().any(|l| l.expiry_cutoff_ms > 0),
+        "no segment recorded a cutoff"
+    );
+    assert!(snap.owners.iter().any(|o| o.clock_skew_ms != 0));
 }

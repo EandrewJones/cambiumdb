@@ -203,7 +203,7 @@ pub struct Snapshot {
 pub struct OwnerView { pub owner: usize, pub instance: String, pub epoch: u64, pub phase: String,
     pub status: OwnerStatus /* live | paused { until_us } | crashed | closed { reason } */,
     pub inflight: u32, pub open_submissions: u32, pub last_seq: u64, pub last_segment: u64,
-    pub expiry_cutoff_ms: u64, pub is_final: bool }
+    pub expiry_cutoff_ms: u64, pub clock_skew_ms: i64, pub is_final: bool }
 pub struct LogSlot { pub segment: u64, pub epoch: u64, pub writer_owner: Option<usize>,
     pub first_seq: u64, pub last_seq: u64, pub entries: u32, pub fence: bool, pub bytes: u32, pub landed_at_us: u64,
     pub expiry_cutoff_ms: u64 }
@@ -215,7 +215,7 @@ pub struct InvariantStatus { pub per_step: Option<Violation>, pub end: EndCheck 
 pub struct OverrideStatus { pub index: usize, pub state: OverrideState /* pending | applied { sim_step } | inapplicable { sim_step, why } */ }
 ```
 
-Issue #9 (retention) added, without a schema bump since each is additive: the `expired` ack outcome and `AckSummary::expired`; `expiry_cutoff_ms` (Unix ms; op ids older than it are forgotten) on `OwnerView`, read from the owner's index, and on `LogSlot`, read from the segment header. Later #9 work (deletes, summaries, compactors) extends this list.
+Issue #9 (retention) added, without a schema bump since each is additive: the `expired` ack outcome and `AckSummary::expired`; `expiry_cutoff_ms` (Unix ms; the outcomes of op ids older than it are forgotten, so such an id whose outcome is no longer known is acked `expired`) on `OwnerView`, read from the owner's index, and on `LogSlot`, read from the segment header; and `clock_skew_ms` (signed ms) on `OwnerView`, the offset of that owner's wall clock from true time. Op ids are stamped with a client clock that has its own skew, and each owner is fed its own skewed clock before every submit and timer, so a fast owner or a slow client yields a spurious `expired`. Later #9 work (deletes, summaries, compactors) extends this list.
 
 Enums that carry data in a snapshot (`OwnerStatus`, `EndCheck`, `OverrideState`) are tagged with `"state"`; the unit-only `Stage` is a lowercase string. `OverrideStatus` flattens its state, so it reads `{"index":0,"state":"pending"}`, `{"index":1,"state":"applied","sim_step":7}` or `{"index":2,"state":"inapplicable","sim_step":9,"why":"…"}`. `EndCheck` is `pending` (not finished, or events off), `ok` or `violated { id, detail }`.
 

@@ -72,6 +72,50 @@ fn seeds_0_to_200_pass_all_invariants() {
 }
 
 #[test]
+fn memory_stays_bounded_on_the_seeds_that_once_ran_away() {
+    // Seed 0 once ran away because a resumed owner's fresh ops got ids with random times (far
+    // in the future, so `NotCommitted` for ever, retried 1000 times each, with a pause
+    // replacement per round); the others because a pause cascade, which expiry makes more
+    // likely (an `Expired` answer needs no storage, so owners go idle sooner), never ended.
+    // Each took gigabytes. Now every run ends, with a bounded number of owners and steps.
+    for seed in [0, 5, 103, 180, 203] {
+        let run = simulate(standard(seed, false));
+        run.check()
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        assert!(!run.report.hit_step_cap, "seed {seed} hit the step cap");
+        assert!(
+            run.report.steps < 20_000,
+            "seed {seed}: {} steps",
+            run.report.steps
+        );
+        assert!(
+            run.sim.owner_count() < 100,
+            "seed {seed}: {} owners",
+            run.sim.owner_count()
+        );
+    }
+}
+
+#[test]
+fn expired_reached_in_standard_profile() {
+    // The standard run keeps op ids for 20 s and its clocks are skewed by up to 2 s, so a
+    // client retry after a stall or a pause finds its outcome pruned.
+    let mut expired = 0;
+    for seed in 0..200 {
+        let run = simulate(standard(seed, false));
+        run.check()
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        expired += run
+            .report
+            .acks
+            .iter()
+            .filter(|(_, o, _)| *o == Outcome::Expired)
+            .count();
+    }
+    assert!(expired > 0, "no Expired ack in seeds 0..200");
+}
+
+#[test]
 fn two_owner_seeds_0_to_100_pass_invariant_8() {
     let mut fenced = 0;
     let mut logs_with_two_writing_epochs = 0;

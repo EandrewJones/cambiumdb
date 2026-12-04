@@ -182,6 +182,46 @@ fn close_on_bad_checkpoint_is_caught() {
     assert!(c.ids.contains(&2));
 }
 
+/// A clean run acked something `Expired`, so the expiry cutoff was raised and used.
+fn expired_something(run: &real::RealRun) -> bool {
+    run.report
+        .acks
+        .iter()
+        .any(|(_, o, _)| matches!(o, Outcome::Expired))
+}
+
+#[test]
+fn catches_expiry_cutoff_not_monotone() {
+    // Measured: 40/40 seeds that ack something Expired. Invariant 2: a header's cutoff below
+    // the segment before it breaks the log's shape.
+    let c = run_mutated(
+        Mutation::ExpiryCutoffNotMonotone,
+        0..100,
+        false,
+        FaultProfile::Standard,
+        expired_something,
+    );
+    assert!(c.eligible >= 25, "eligible {}", c.eligible);
+    assert_eq!(c.caught, c.eligible);
+    assert_eq!(c.ids, vec![2]);
+}
+
+#[test]
+fn catches_expiry_ignored_on_admit() {
+    // Measured: 40/40. An op below the cutoff in force is logged, which the checker reports as
+    // invariant 2 (the per-step log shape), before the owner's own log check closes it Corrupt.
+    let c = run_mutated(
+        Mutation::ExpiryIgnoredOnAdmit,
+        0..100,
+        false,
+        FaultProfile::Standard,
+        expired_something,
+    );
+    assert!(c.eligible >= 25, "eligible {}", c.eligible);
+    assert_eq!(c.caught, c.eligible);
+    assert_eq!(c.ids, vec![2]);
+}
+
 #[test]
 fn no_mutation_passes() {
     mutation::set(None);

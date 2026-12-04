@@ -54,9 +54,11 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 | unique states | 31,225,910 |
 | total states generated | 87,619,477 |
 | max depth | 38 |
-| wall time | 216 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-03). 157 s in release |
-| peak memory | 0.65 GB |
+| wall time | 230 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04). 157 s in release (2026-12-03) |
+| peak memory | 0.64 GB |
 | result | all five properties hold; all seven reachability checks find an example |
+
+The counts are unchanged by time-embedded op ids, `Input::WallClock` and expiry (checked again 2026-12-04 at the same bounds): the model sends no wall clock, so no owner ever raises a cutoff, its op ids carry time 0, and `window_us` is pinned at 0 in `owner_config`.
 
 Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
 

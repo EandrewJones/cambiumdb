@@ -1,5 +1,5 @@
 //! The discrete-event scheduler that drives a `StateMachine` against a `StorageModel`.
-use crate::faults::{unit, Fault, FaultRates};
+use crate::faults::{clock_ms, skew_ms, unit, Clock, Fault, FaultRates};
 use crate::invariants::InvariantViolation;
 use crate::scenario::{ForcedFault, RequestMatch};
 use crate::stepping::event::hex;
@@ -77,8 +77,14 @@ pub trait Monitor {
         issued: Instant,
         now: Instant,
     ) -> Result<(), InvariantViolation>;
-    /// An owner acked a submission of `op`.
-    fn on_ack(&mut self, op: &Op, outcome: &Outcome) -> Result<(), InvariantViolation>;
+    /// An owner acked a submission of `op`. `frozen_cutoff_ms` is that owner's expiry cutoff
+    /// (`StateMachine::frozen_cutoff_ms`) at the ack.
+    fn on_ack(
+        &mut self,
+        op: &Op,
+        outcome: &Outcome,
+        frozen_cutoff_ms: u64,
+    ) -> Result<(), InvariantViolation>;
 }
 
 /// Everything that can happen at a point in simulated time. Every event names the owner slot
@@ -204,6 +210,9 @@ pub struct Sim<M: StateMachine> {
     crash_rate: f64,
     pause_rate: f64,
     max_resubmits: u32,
+    /// The seed and skew bound that fix every owner's clock; see [`Sim::wall_ms`].
+    seed: u64,
+    clock_skew_ms: u64,
     storage: StorageModel,
     acks: Vec<(ClientTag, Outcome, Instant)>,
     /// The slot that emitted each entry of `acks`.
@@ -240,6 +249,12 @@ const RESUBMIT_SPREAD_US: u64 = 49_000;
 /// A pause lasts uniformly 5-60 s.
 const PAUSE_MIN_US: u64 = 5_000_000;
 const PAUSE_SPREAD_US: u64 = 55_000_000;
+/// Random pauses stop after this many in a run. Each pause starts a replacement and, when the
+/// owner resumes, sends it traffic that gives the other owners more steps in which to be paused,
+/// so the pauses are a branching process close to critical: most runs have under 14 and a rare
+/// one never ends (hundreds of owners, gigabytes). Past the cap a run is left to finish. The
+/// count includes forced pauses (scenarios), which the cap does not stop.
+const MAX_RANDOM_PAUSES: u32 = 32;
 /// A resumed owner is sent this many ops, 1 ms apart.
 const RESUME_TRAFFIC: u64 = 8;
 
@@ -284,6 +299,8 @@ impl<M: StateMachine> Sim<M> {
             crash_rate: cfg.crash_rate,
             pause_rate: cfg.pause_rate,
             max_resubmits: cfg.max_resubmits,
+            seed: cfg.seed,
+            clock_skew_ms: cfg.faults.clock_skew_ms,
             storage: StorageModel::new(cfg.latency, cfg.faults),
             acks: Vec::new(),
             ack_owners: Vec::new(),
@@ -486,6 +503,21 @@ impl<M: StateMachine> Sim<M> {
             paused_until: s.paused_until,
             live_machine: s.machine.is_some(),
         }
+    }
+
+    /// Owner slot `owner`'s clock now, in Unix milliseconds: true time plus its fixed skew.
+    pub(crate) fn wall_ms(&self, owner: usize) -> u64 {
+        clock_ms(
+            self.seed,
+            Clock::Owner(owner),
+            self.clock_skew_ms,
+            self.now.0,
+        )
+    }
+
+    /// How far slot `owner`'s clock is from true time, in milliseconds.
+    pub(crate) fn clock_skew_of(&self, owner: usize) -> i64 {
+        skew_ms(self.seed, Clock::Owner(owner), self.clock_skew_ms)
     }
 
     /// Every storage request still in the queue, in the order the queue will deliver them.
@@ -741,6 +773,9 @@ impl<M: StateMachine> Sim<M> {
     /// Freezes an idle owner (nothing in flight, nothing open) and starts a replacement, as
     /// if the owner had died; it comes back later on its stale state.
     fn pause_and_replace(&mut self) {
+        if self.pauses >= MAX_RANDOM_PAUSES {
+            return;
+        }
         let idle: Vec<usize> = (0..self.machines.len())
             .filter(|&i| {
                 let s = &self.machines[i];
@@ -788,7 +823,11 @@ impl<M: StateMachine> Sim<M> {
             let mut op = self.submissions[&tag].clone();
             if i % 2 == 1 {
                 // A fresh op (new op_id), which the resumed owner can only answer by writing.
-                self.rng.fill_bytes(&mut op.op_id.0);
+                // Only the random part changes: the time stays the original's, so the id is
+                // neither expired nor in the future, and the op can commit.
+                let mut fresh = [0u8; 16];
+                self.rng.fill_bytes(&mut fresh);
+                op.op_id.0[6..].copy_from_slice(&fresh[6..]);
             }
             let new_tag = ClientTag(self.next_tag);
             self.resubmit_tags.insert(new_tag);
@@ -992,9 +1031,18 @@ impl<M: StateMachine> Sim<M> {
             self.schedule(owner, until, EventKind::Deliver(input));
             return;
         }
+        // A submit or a timer is when an owner would read its clock: it learns the wall time
+        // first, from a clock that is off by this owner's skew.
+        let wall =
+            (matches!(input, Input::Submit { .. } | Input::Tick)).then(|| Input::WallClock {
+                unix_ms: self.wall_ms(owner),
+            });
         let Some(machine) = self.machines[owner].machine.as_mut() else {
             return;
         };
+        if let Some(wall) = wall {
+            machine.handle(wall, now);
+        }
         machine.handle(input, now);
         let mut outs = Vec::new();
         while let Some(out) = machine.poll() {
@@ -1056,7 +1104,11 @@ impl<M: StateMachine> Sim<M> {
                 Output::Ack { tag, outcome } => {
                     self.machines[owner].open.remove(&tag);
                     if let Some(m) = self.monitor.as_mut() {
-                        let r = m.on_ack(&self.submissions[&tag], &outcome);
+                        let cutoff = self.machines[owner]
+                            .machine
+                            .as_ref()
+                            .map_or(0, StateMachine::frozen_cutoff_ms);
+                        let r = m.on_ack(&self.submissions[&tag], &outcome, cutoff);
                         self.observe(r);
                     }
                     let retry = matches!(outcome, Outcome::Unknown | Outcome::NotCommitted);
