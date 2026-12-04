@@ -3,7 +3,7 @@
 //! Each `SimSession` method is one line over a plain function below, because building a
 //! `JsError` panics off wasm and the native tests must not reach one.
 use cambiumdb_sim::scenario::Scenario;
-use cambiumdb_sim::stepping::{Run, Stop};
+use cambiumdb_sim::stepping::{Run, Stop, StopReason};
 use wasm_bindgen::prelude::*;
 
 fn session_new(scenario_json: &str) -> Result<Run, String> {
@@ -19,17 +19,17 @@ fn steps_json(run: &mut Run, n: u32) -> String {
     format!("[{}]", steps.join(","))
 }
 
-/// `{"stopped": "condition"|"finished"|"budget", "step": <last step taken or null>}`.
+/// `{"stopped": "condition"|"finished"|"budget", "last": <last step taken or null>}`.
 fn run_until_json(run: &mut Run, stop_json: &str, budget: u32) -> Result<String, String> {
     let stop = Stop::from_json(stop_json)?;
     let (reason, last) = run.run_until(&stop, u64::from(budget));
     let reason = match reason {
-        cambiumdb_sim::stepping::StopReason::Condition => "condition",
-        cambiumdb_sim::stepping::StopReason::Finished => "finished",
-        cambiumdb_sim::stepping::StopReason::Budget => "budget",
+        StopReason::Condition => "condition",
+        StopReason::Finished => "finished",
+        StopReason::Budget => "budget",
     };
-    let step = last.map_or_else(|| "null".to_string(), |s| s.to_json());
-    Ok(format!("{{\"stopped\":\"{reason}\",\"step\":{step}}}"))
+    let last = last.map_or_else(|| "null".to_string(), |s| s.to_json());
+    Ok(format!("{{\"stopped\":\"{reason}\",\"last\":{last}}}"))
 }
 
 /// One steppable simulation, owned by the page.
@@ -112,12 +112,15 @@ mod tests {
         let out = run_until_json(&mut r, r#"{"time_us":18446744073709551615}"#, u32::MAX).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["stopped"], "finished");
+        assert!(v["last"].is_object(), "{v}");
+        assert!(v.get("step").is_none());
     }
 
     #[test]
     fn run_until_json_bad_stop_is_message() {
         let mut r = run(r#"{"schema":1,"run":{"seed":7}}"#);
-        assert!(run_until_json(&mut r, r#"{"event":"nope"}"#, 10).is_err());
+        let e = run_until_json(&mut r, r#"{"event":"nope"}"#, 10).unwrap_err();
+        assert!(!e.is_empty());
     }
 
     #[test]
@@ -148,5 +151,19 @@ mod tests {
         );
         assert_eq!(acks["unknown"], count(|o| matches!(o, O::Unknown)));
         assert_eq!(acks["lost"], report.lost.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod last_tests {
+    use super::*;
+
+    #[test]
+    fn run_until_json_last_is_null_without_steps() {
+        let mut r = session_new(r#"{"schema":1,"run":{"seed":7}}"#).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&run_until_json(&mut r, r#"{"step":5}"#, 0).unwrap()).unwrap();
+        assert_eq!(v["stopped"], "budget");
+        assert!(v["last"].is_null());
     }
 }

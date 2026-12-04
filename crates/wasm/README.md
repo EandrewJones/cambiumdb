@@ -11,7 +11,7 @@ and scenario give the same event stream here as natively.
 | `new SimSession(scenarioJson)` | a session; throws the parse error's message |
 | `step()` | the next step as JSON text, or `undefined` when the run is over |
 | `step_n(n)` | a JSON array of up to `n` steps (empty once the run is over) |
-| `run_until(stopJson, budget)` | `{"stopped": "condition" \| "finished" \| "budget", "step": <last step or null>}` as JSON text; throws on a bad stop |
+| `run_until(stopJson, budget)` | `{"stopped": "condition" \| "finished" \| "budget", "last": <last step or null>}` as JSON text; throws on a bad stop |
 | `snapshot()` | the whole state so far, as JSON text |
 | `schema_version()` | the version of the step and snapshot JSON (a number) |
 
