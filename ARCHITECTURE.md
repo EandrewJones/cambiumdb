@@ -9,7 +9,8 @@ How the log engine in `crates/` works. It is the foundation the project builds o
                    │  one Tokio task per open namespace
                    ▼
                  Owner  (sans-IO state machine)   cambiumdb-core
-                   │  emits StorageRequests, consumes StorageResponses
+                   │  emits StorageRequests, consumes StorageResponses,
+                   │  and a Committed notice per landed segment ──► Compactor (checkpoints)
                    ▼
                 Storage trait                     cambiumdb-storage
          Memory │ LocalFs │ S3 (object_store)
@@ -21,9 +22,9 @@ How the log engine in `crates/` works. It is the foundation the project builds o
 
 | Crate | Responsibility |
 |---|---|
-| `cambiumdb-core` | Data model, segment and checkpoint encoding, the pure `Index` and `replay`, the `Owner` state machine, and the storage conformance properties. No I/O and no clock: it builds for `wasm32`. |
+| `cambiumdb-core` | Data model, segment and checkpoint encoding, the pure `Index` and `replay`, the `Owner` and `Compactor` state machines, and the storage conformance properties. No I/O and no clock: it builds for `wasm32`. |
 | `cambiumdb-storage` | The async `Storage` trait and its backends (memory, local filesystem, S3), plus the conformance suite every backend must pass. |
-| `cambiumdb-engine` | The Tokio driver, the shared content cache and the Rust API (`Engine`, `NamespaceHandle`, `OpBuilder`, `Txn`). |
+| `cambiumdb-engine` | The Tokio driver, the compaction pool, the shared content cache and the Rust API (`Engine`, `NamespaceHandle`, `OpBuilder`, `Txn`). |
 | `cambiumdb-sim` | A seeded, deterministic simulator: fault injection, random workloads, per-step invariants and an independent oracle. |
 | `cambiumdb-wasm` | Browser bindings (`wasm-bindgen`) over the simulator's stepping API: a `SimSession` that takes a scenario and returns JSON steps and snapshots. Released as an npm tarball by a `wasm-v*` tag. |
 | `cambiumdb-check` | Exhaustive bounded model checking (Stateright) of the real `Owner` against create-only storage, with ambiguous and transient faults and crashes. Not part of the wasm build. |
@@ -38,7 +39,7 @@ How the log engine in `crates/` works. It is the foundation the project builds o
 
 ## Storage contract
 
-Backends speak four requests: `PutIfAbsent`, `Get` (optionally a byte range), `List` (complete, unordered) and `Delete`. Every object is written once; there is no overwrite. `Delete` removes a key and succeeds on a missing one; today only checkpoint thinning issues it. Errors are `Transient` (did not take effect), `Ambiguous` (a put that may or may not have landed) or `Permanent`.
+Backends speak four requests: `PutIfAbsent`, `Get` (optionally a byte range), `List` (complete, unordered) and `Delete`. Every object is written once; there is no overwrite. `Delete` removes a key and succeeds on a missing one; today only the compactor issues it, to thin checkpoints and their summaries. Errors are `Transient` (did not take effect), `Ambiguous` (a put that may or may not have landed) or `Permanent`.
 
 Backends are deliberately dumb. They make one attempt per request and never resolve ambiguity themselves, so every retry and ambiguity decision lives in the core, where the simulator can exercise it. Ten conformance properties are written once in core as checks over a request and response trace. They are run against every backend, including S3 on SeaweedFS in CI, and against the simulator's storage model. Examples: exactly one of N racing `PutIfAbsent`s wins, and an ambiguous put either landed completely or not at all. Properties 8 to 10 cover `Delete`: deleting a missing key returns `Ok`; after a delete returns, reads do not see the key until a later create; and a delete changes no other key. An ambiguous delete may or may not have taken effect, and the checker accepts either reading.
 
@@ -49,7 +50,8 @@ Backends are deliberately dumb. They make one attempt per request and never reso
 | `ns/<n>/epoch/<epoch>` | once per owner start | the owner instance that claimed this epoch |
 | `ns/<n>/log/<segment no>` | once per commit | header and the batch's committed and rejected ops |
 | `ns/<n>/blob/<sha256>` | before the segment that references it | content too large to inline (over 16 KiB by default) |
-| `ns/<n>/ckpt/<segment no>` | periodically | the full index and op-id set as of that segment |
+| `ns/<n>/ckpt/<segment no>` | periodically, by the compactor | the full index and op-id set as of that segment |
+| `ns/<n>/sum/<segment no>-<last seq>` | after its checkpoint is verified, by the compactor | a small summary of the checkpoint: its SHA-256 and the segments and blobs it pins |
 
 Each segment header carries the writer's epoch, a writer token, its `Seq` range, the SHA-256 of the previous segment (a hash chain) and a CRC32C of the body. Inline content also carries its own CRC32C, checked on every read (format v2). The log is dense, segment 1, 2, 3 and so on, so the tail can be found without ordered listing.
 
@@ -77,11 +79,25 @@ The `Owner` is a pure state machine. The driver feeds it `Submit`, `Tick` and st
 | a lower epoch, while writing our fence segment | the old owner committed first | replay it as history and fence at `s + 1` |
 | anything else | impossible under honest storage | close as corrupt |
 
-**Checkpoints** bound the recovery tail. One is due when the uncheckpointed tail's bytes reach `ratio` (0.5 by default) times the last checkpoint's size and the tail has at least `min_segments` (100) segments, or when it reaches `max_segments` (10,000) whatever the ratio says. The ratio keeps checkpoint write amplification at most 1/ratio, where a fixed interval makes total checkpoint bytes grow quadratically. After each checkpoint the owner thins: it keeps the newest `keep_checkpoints` (2) and deletes the rest; the newest is never deleted. The simulator's request budget (`crates/sim/budgets/requests.txt`) pins the PUTs per 1,000 ops each preset makes.
+The owner does not write checkpoints and deletes nothing. After each segment lands (the fence, a batch, or a predecessor's segment it absorbs) it emits `Output::Committed { segment, bytes }`, which the engine forwards to that namespace's compactor.
+
+## The compactor
+
+The `Compactor` is a second sans-IO state machine in core, one per open namespace, with its own inputs and outputs. It follows the log through the owner's `Committed` notices and writes the namespace's checkpoints, which bound the recovery tail. Nothing it does affects the owner: if it stalls or closes, commits continue and only recovery gets slower.
+
+- **Trigger.** A checkpoint is due when the uncheckpointed tail's bytes reach `ratio` (0.5 by default) times the last checkpoint's size and the tail has at least `min_segments` (100) segments, or when it reaches `max_segments` (10,000) whatever the ratio says. The ratio keeps checkpoint write amplification at most 1/ratio, where a fixed interval makes total checkpoint bytes grow quadratically. Notices only count segments and bytes, so an idle compactor makes no requests. If no notice arrives for `fallback_poll_us` (5 min), it GETs the next slot to catch up after a lost notice; this affects liveness only.
+- **Transient builds.** By default (`compactor_memory_bytes` 0) the compactor keeps no index. When a checkpoint is due it asks the pool for a grant, loads the newest eligible checkpoint, reads the tail, builds the index, encodes the checkpoint and releases the memory. With a memory budget it can keep the index resident between builds and apply notices to it directly, the bytes coming with each notice.
+- **Writing.** Encode, decode the bytes again to check them, list `ckpt/`, `PutIfAbsent`, read the object back and compare, and only then put the **summary** at `sum/<segment>-<last seq>`. A checkpoint is eligible to be kept by thinning only once its summary exists and matches its SHA-256, so a crash between the two puts leaves a checkpoint that is never counted. Thinning then deletes checkpoints (and their summaries) beyond the newest `keep_checkpoints` (2) eligible ones. The newest checkpoint is never deleted.
+- **Notices.** A segment that fails its CRC, does not decode, breaks the hash chain or is missing makes the compactor drop its index and emit `Notice::CompactorReloaded`; the next build reloads from storage. A `Permanent` storage error, or a checkpoint that does not decode back to the index it was built from, closes the compactor, and the engine logs it. That namespace then writes no checkpoints until it is reopened.
+- **Seeded start.** The engine starts a compactor once its owner serves, seeded with what recovery already learned (the newest checkpoint, the tail length and its bytes), so an open does not recover a second time.
+- **The pool** (`cambiumdb-engine`). `compactor_workers` OS threads (1 by default), each running a current-thread runtime; each compactor lives on one worker, chosen round-robin. At most one grant per worker is outstanding, which caps CPU and transient memory at workers times (twice the largest index plus one checkpoint). Requests for grants queue first in, first out, and a compactor that asks again queues behind the others, so one large namespace cannot starve the rest. After each release the pool evicts the least recently granted resident indexes until the total is within `compactor_memory_bytes`; with the default 0 every release evicts. The workers use their own storage client (an S3 connection pool of their own), so a long checkpoint transfer does not queue behind commit traffic. `idle_close_after` closes a namespace's owner and compactor after no calls for that long; the next call reopens it.
+- **Summaries** let a later slice decide what may be deleted. Each lists the segments and blobs its checkpoint still points at and the first segment of each epoch, so deletion needs no scan of the log.
+
+The simulator and the model checker run the same `Compactor`, so its writes are exercised under the same faults as the owner's. The simulator's request budget (`crates/sim/budgets/requests.txt`) pins the PUTs per 1,000 ops each preset makes.
 
 ## Driver and API
 
-The driver runs one Tokio task per open namespace. It is mechanical: it executes each storage request once, feeds the response back and sleeps until the owner's next wake-up. It makes no retry decisions. Reads go through a bounded in-memory content cache shared by all handles of an `Engine`. `state_at(seq)` loads the nearest checkpoint at or before `seq` and replays to it, which is how you read history.
+The driver runs one Tokio task per open namespace. It is mechanical: it executes each storage request once, feeds the response back and sleeps until the owner's next wake-up. It makes no retry decisions. Reads go through a bounded in-memory content cache shared by all handles of an `Engine`. `state_at(seq)` loads the nearest checkpoint at or before `seq` and replays to it, which is how you read history. Beside each owner task, the engine forwards the owner's `Committed` notices to the namespace's compactor, which runs on the compaction pool (see above).
 
 See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 
@@ -101,10 +117,9 @@ A coverage-guided search (`cambiumdb-sim search`) draws and mutates genomes. A g
 ## Known limitations
 
 1. **One owner per namespace, and no automatic failover yet.** A new owner fences out the old one, but nothing detects a dead owner or hands over a namespace. Two live owners can repeatedly fence each other. Leases come in the failover slice.
-2. **Checkpoints are encoded on the commit path,** causing a latency spike at each one (with the ratio trigger, rarer as the namespace grows). A separate checkpointer comes in the compaction and retention slice ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
-3. **The log only grows.** The op-id set is bounded and checkpoints are thinned, but segments and blobs are never deleted: compaction, a retention floor and garbage collection are the rest of [#9](https://github.com/EandrewJones/cambiumdb/issues/9).
-4. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
-5. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
+2. **The log only grows.** The op-id set is bounded and checkpoints are thinned, but segments and blobs are never deleted: a retention floor and garbage collection are the rest of [#9](https://github.com/EandrewJones/cambiumdb/issues/9).
+3. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
+4. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
 
 ## Testing
 
