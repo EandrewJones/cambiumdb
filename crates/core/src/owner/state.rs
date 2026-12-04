@@ -191,6 +191,19 @@ pub(crate) struct BatchOp {
     pub(crate) verdict: Verdict,
 }
 
+/// What adaptive group commit remembers. Integers only, so the owner stays `Hash` and `Eq`.
+/// Each field is touched only when its knob is set, so with both off it never changes.
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Pacing {
+    /// When the last segment froze; kept only with `max_put_rate`.
+    pub(crate) last_freeze: Option<Instant>,
+    /// The previous `Submit`'s arrival; kept only with `target_ops_per_segment`.
+    pub(crate) last_arrival: Option<Instant>,
+    /// An exponentially weighted estimate (new weight 1/4) of the arrival rate, in
+    /// thousandths of an op per second; 0 until two arrivals have been seen.
+    pub(crate) rate_milli_per_s: u64,
+}
+
 /// The batch accepting ops. Seqs are provisional here; they are assigned when it is frozen.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Batch {

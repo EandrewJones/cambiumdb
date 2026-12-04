@@ -62,6 +62,8 @@ The ratio checkpoint trigger raised the count from 31,225,910 to 33,347,978 uniq
 
 Checkpoint thinning raised the count from 33,347,978 to 43,967,668 unique states (+31.8%) and the depth from 38 to 42. The owner now lists `ckpt/` and deletes older checkpoints after each confirmed one (`keep_checkpoints: 1` in the model's `owner_config`; the model's storage already applied `Delete`), so the in-flight list and deletes interleave with every other response, and a restarted owner can list a checkpoint that a live owner's delete then removes. The model does not fault deletes (no ambiguous or transient answers) and drops a crashed owner's pending deletes instead of landing them late; the simulator covers faulted deletes. The five properties still hold.
 
+Adaptive group commit (`max_put_rate`, `target_ops_per_segment`) left the counts unchanged at 43,967,668 unique and 123,555,225 total states (2026-12-04, 380 s): the owner's new `Pacing` state is written only when its knob is set, and the model sets neither.
+
 Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
 
 ### Bounds tuning

@@ -15,7 +15,10 @@ const MS: u64 = 1_000;
 const WINDOW: u64 = 10 * MS;
 
 fn cfg() -> OwnerConfig {
-    OwnerConfig::default()
+    OwnerConfig {
+        window_us: WINDOW,
+        ..OwnerConfig::default()
+    }
 }
 
 /// For tests that hold requests across long simulated time or count wake-ups: no op deadline,
@@ -608,7 +611,7 @@ fn wall_clock_before_a_tick_does_not_double_the_wake() {
     // re-arms for the op deadline; the `Tick` that follows must not arm it a second time, or
     // every tick would schedule two more and the timer queue would grow without bound.
     let mut owner = Owner::new_serving(
-        OwnerConfig::default(),
+        cfg(),
         ns(),
         US,
         cambiumdb_core::index::Index::empty(),

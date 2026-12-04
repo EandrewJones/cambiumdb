@@ -186,9 +186,20 @@ impl ScriptedStorage {
         }
     }
 
+    /// Moves simulated time to `t`: answers requests (storage is instant) and fires each
+    /// wake-up due by `t` at its own instant, but never one after `t`.
+    pub fn advance_to(&mut self, owner: &mut Owner, t: u64) {
+        self.run_until(owner, Some(t));
+        self.now = self.now.max(Instant(t));
+    }
+
     /// Answers requests (and fires wake-ups) until nothing is outstanding and no wake-up is
     /// pending. Held requests stay held.
     pub fn run(&mut self, owner: &mut Owner) {
+        self.run_until(owner, None);
+    }
+
+    fn run_until(&mut self, owner: &mut Owner, limit: Option<u64>) {
         let mut steps = 0u64;
         loop {
             steps += 1;
@@ -211,6 +222,9 @@ impl ScriptedStorage {
                     }
                 }
                 continue;
+            }
+            if limit.is_some_and(|l| self.wake.is_some_and(|w| w.0 > l)) {
+                return;
             }
             if let Some(t) = self.wake.take() {
                 self.now = self.now.max(t);

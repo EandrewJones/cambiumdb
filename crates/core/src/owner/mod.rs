@@ -19,7 +19,7 @@ use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
 use checkpoint::Checkpointer;
-use state::{Backoff, Phase, Purpose, Timer};
+use state::{Backoff, Pacing, Phase, Purpose, Timer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +131,8 @@ pub struct Owner {
     /// `(received + op_deadline_us, tag)` in arrival order, hence in deadline order.
     deadlines: VecDeque<(Instant, ClientTag)>,
     checkpointer: Checkpointer,
+    /// Adaptive group commit's memory (`max_put_rate`, `target_ops_per_segment`).
+    pacing: Pacing,
     /// Transitions, slot cases and outcomes reached (counted with the `coverage` feature).
     coverage: Coverage,
 }
@@ -208,6 +210,7 @@ impl Owner {
             open: BTreeSet::new(),
             deadlines: VecDeque::new(),
             checkpointer: Checkpointer::default(),
+            pacing: Pacing::default(),
             coverage: Coverage::default(),
         }
     }
@@ -360,6 +363,7 @@ impl Owner {
     }
 
     fn on_submit(&mut self, op: Op, tag: ClientTag) {
+        self.note_arrival();
         match self.phase {
             // Never opened: acked at once.
             Phase::Closed => {

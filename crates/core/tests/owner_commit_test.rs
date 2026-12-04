@@ -19,6 +19,7 @@ const WINDOW: u64 = 10_000;
 /// their wake-ups) are covered by `owner_resolve_test`.
 fn cfg() -> OwnerConfig {
     OwnerConfig {
+        window_us: WINDOW,
         op_deadline_us: u64::MAX,
         ..OwnerConfig::default()
     }
@@ -1413,4 +1414,122 @@ fn max_outcomes_caps_set() {
     let next = s.start(expiry_cfg(), &ns(), InstanceId([0x22; 16]));
     assert_eq!(seg_at(&s, 4).header.expiry_cutoff_ms, 4);
     assert!(next.index().outcomes().len() <= 3);
+}
+
+// ---- adaptive group commit: max_put_rate and target_ops_per_segment ----------------------
+
+/// Segment slots from 2 on, as entry counts.
+fn segment_sizes(s: &ScriptedStorage) -> Vec<usize> {
+    (2..)
+        .take_while(|&slot| s.objects.contains_key(&log_key(slot)))
+        .map(|slot| seg_at(s, slot).entries.len())
+        .collect()
+}
+
+#[test]
+fn max_put_rate_spaces_freezes() {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: 0,
+        max_put_rate: Some(10),
+        ..cfg()
+    });
+    s.advance_to(&mut owner, 1_000);
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.advance_to(&mut owner, 1_000);
+    assert_eq!(segment_puts_issued(&s, 2), 1, "the first freeze is free");
+
+    s.advance_to(&mut owner, 2_000);
+    s.submit(&mut owner, put_op(2, "b", b"2"), ClientTag(2));
+    s.advance_to(&mut owner, 100_999);
+    assert_eq!(
+        segment_puts_issued(&s, 3),
+        0,
+        "spaced 1/rate after the last"
+    );
+    assert_eq!(s.wakes.last(), Some(&Instant(101_000)));
+    s.advance_to(&mut owner, 101_000);
+    assert_eq!(segment_puts_issued(&s, 3), 1);
+    assert_eq!(s.acks.len(), 2);
+}
+
+#[test]
+fn max_put_rate_gates_a_full_batch_too() {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: 0,
+        max_batch_ops: 2,
+        max_put_rate: Some(10),
+        ..cfg()
+    });
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    s.advance_to(&mut owner, 10);
+    for n in 2..=5 {
+        s.submit(&mut owner, put_op(n, "a", b"x"), ClientTag(n as u64));
+    }
+    s.advance_to(&mut owner, 99_999);
+    assert_eq!(segment_puts_issued(&s, 3), 0);
+    s.run(&mut owner);
+    assert_eq!(s.closed, None);
+    assert_eq!(segment_sizes(&s), vec![1, 2, 2]);
+    assert!(s.now.0 >= 200_000, "three segments need two intervals");
+}
+
+#[test]
+fn target_ops_waits_while_ops_arrive() {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: 1_000,
+        target_ops_per_segment: Some(10),
+        ..cfg()
+    });
+    for i in 0..200u64 {
+        s.advance_to(&mut owner, i * 1_000);
+        s.submit(&mut owner, put_op(i as u32, "a", b"x"), ClientTag(i));
+    }
+    s.advance_to(&mut owner, 1_000_000);
+    assert_eq!(s.closed, None);
+    let sizes = segment_sizes(&s);
+    assert_eq!(sizes.iter().sum::<usize>(), 200);
+    let (settled, _) = sizes[1..].split_at(sizes.len() - 2);
+    assert!(
+        settled.iter().all(|&n| (9..=11).contains(&n)),
+        "about 10 ops per segment, got {sizes:?}"
+    );
+}
+
+#[test]
+fn target_ops_bounded_by_window_max() {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: 1_000,
+        window_max_us: 300_000,
+        target_ops_per_segment: Some(10),
+        ..cfg()
+    });
+    for i in 0..3u64 {
+        s.advance_to(&mut owner, i * 10_000_000);
+        s.submit(&mut owner, put_op(i as u32, "a", b"x"), ClientTag(i));
+    }
+    assert_eq!(
+        s.wakes.last(),
+        Some(&Instant(20_000_000 + 300_000)),
+        "1 op per 10 s would want 100 s; the cap wins"
+    );
+    s.advance_to(&mut owner, 20_299_999);
+    assert_eq!(s.acks.len(), 2);
+    s.advance_to(&mut owner, 20_300_000);
+    assert_eq!(s.acks.len(), 3);
+}
+
+#[test]
+fn defaults_unchanged_behaviour_when_none() {
+    let (mut s, mut owner) = serving_with(OwnerConfig {
+        window_us: WINDOW,
+        ..cfg()
+    });
+    s.submit(&mut owner, put_op(1, "a", b"1"), ClientTag(1));
+    assert_eq!(s.wakes.last(), Some(&Instant(WINDOW)));
+    s.advance_to(&mut owner, WINDOW);
+    // Straight after a freeze, the next window is still just `window_us`.
+    s.submit(&mut owner, put_op(2, "a", b"2"), ClientTag(2));
+    assert_eq!(s.wakes.last(), Some(&Instant(2 * WINDOW)));
+    s.advance_to(&mut owner, 2 * WINDOW);
+    assert_eq!(segment_sizes(&s), vec![1, 1]);
 }

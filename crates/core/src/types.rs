@@ -302,7 +302,23 @@ pub struct Checkpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnerConfig {
+    /// Batching window (microseconds): how long the first op of a batch waits for company.
+    /// Trades ack latency for PUT cost: a batch holds about `1 + rate * window` ops, and PUTs
+    /// per second are at most `1 / max(window, put latency)`. Default 50,000; 5,000 to
+    /// 1,000,000, or 0 only together with `max_put_rate`.
     pub window_us: u64,
+    /// The most segments per second this namespace may freeze: a batch freezes no sooner than
+    /// `1 / max_put_rate` after the last one. A hard PUT ceiling whatever the backend's latency
+    /// (with `window_us: 0` it is the only bound). `None` (default) means no cap; 1 to 100.
+    /// Trades latency under load for a PUT cap. Never changes what commits or in what order.
+    pub max_put_rate: Option<u32>,
+    /// Aim for this many ops per segment: while ops are arriving, the window stretches to
+    /// `target / arrival rate`, clamped to `window_us..=window_max_us`. `None` (default) means
+    /// the fixed `window_us`. 1 to 100. Trades latency at low load for fewer PUTs per op.
+    pub target_ops_per_segment: Option<u32>,
+    /// The longest the adaptive window may wait (microseconds), at least `window_us`.
+    /// Default 1,000,000; at most 1 s. Only used with `target_ops_per_segment`.
+    pub window_max_us: u64,
     pub max_batch_bytes: u64,
     pub max_batch_ops: u32,
     pub inline_threshold: u32,
@@ -329,7 +345,10 @@ pub struct OwnerConfig {
 impl Default for OwnerConfig {
     fn default() -> Self {
         OwnerConfig {
-            window_us: 10_000,
+            window_us: 50_000,
+            max_put_rate: None,
+            target_ops_per_segment: None,
+            window_max_us: 1_000_000,
             max_batch_bytes: 8 << 20,
             max_batch_ops: 10_000,
             inline_threshold: 16 << 10,

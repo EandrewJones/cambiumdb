@@ -33,7 +33,7 @@ fn owner_config_defaults_match_spec() {
             c.max_batch_ops,
             c.inline_threshold
         ),
-        (10_000, 8 << 20, 10_000, 16 << 10)
+        (50_000, 8 << 20, 10_000, 16 << 10)
     );
     assert_eq!(c.op_deadline_us, 30_000_000);
     assert_eq!(
