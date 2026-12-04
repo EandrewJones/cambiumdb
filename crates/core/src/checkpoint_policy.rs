@@ -17,7 +17,8 @@ pub struct CheckpointPolicy {
     /// The ratio alone never fires on a shorter tail, so a small namespace does not
     /// checkpoint every other segment.
     pub min_segments: u64,
-    /// How many of the newest checkpoints thinning keeps.
+    /// How many of the newest checkpoints thinning keeps. 0 counts as 1: the newest is never
+    /// deleted. `u32::MAX` turns thinning off (no listing, no deletes).
     pub keep_checkpoints: u32,
 }
 

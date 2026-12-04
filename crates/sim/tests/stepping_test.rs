@@ -287,6 +287,29 @@ fn snapshot_agrees_with_storage() {
     assert!(snap.inflight.is_empty());
 }
 
+/// Thinning deletes checkpoints; the snapshot lists only those still stored.
+#[test]
+fn snapshot_drops_thinned_checkpoints() {
+    let mut thinned = 0;
+    for seed in 0..6 {
+        let mut run = Run::new(scenario(seed, false));
+        steps(&mut run);
+        let snap = run.snapshot();
+        let done = run.finish();
+        let listed: Vec<u64> = snap.checkpoints.iter().map(|c| c.segment).collect();
+        assert_eq!(listed, numbers(&done, "ckpt"), "seed {seed}");
+        let landed = done
+            .sim
+            .storage()
+            .history()
+            .keys()
+            .filter(|k| k.as_str().contains("/ckpt/"))
+            .count();
+        thinned += landed - listed.len();
+    }
+    assert!(thinned > 0, "no seed in 0..6 thinned a checkpoint");
+}
+
 #[test]
 fn inflight_matches_slots() {
     let mut run = Run::new(scenario(2, false));

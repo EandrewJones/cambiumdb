@@ -550,3 +550,155 @@ fn checkpoint_does_not_block_commit_in_flight() {
     assert_eq!(ckpt_puts(&s), 2);
     assert!(s.objects.contains_key(&ckpt_key(5)));
 }
+
+// ---- thinning (spec section 1.3) ----------------------------------------------------------
+
+fn keep(n: u32) -> OwnerConfig {
+    with_policy(CheckpointPolicy {
+        min_segments: 2,
+        max_segments: 2,
+        keep_checkpoints: n,
+        ..CheckpointPolicy::default()
+    })
+}
+
+fn is_ckpt_delete(r: &StorageRequest) -> bool {
+    matches!(r, StorageRequest::Delete { key } if key.as_str().contains("/ckpt/"))
+}
+
+#[test]
+fn thinning_keeps_newest_n() {
+    // Every second segment checkpoints: the fence is slot 1, so checkpoints land at 2, 4, 6.
+    let (mut s, mut owner) = start(keep(2));
+    commit_one(&mut s, &mut owner, 1);
+    assert_eq!(ckpt_slots(&s), vec![2]);
+    commit_one(&mut s, &mut owner, 2);
+    commit_one(&mut s, &mut owner, 3);
+    assert_eq!(ckpt_slots(&s), vec![2, 4]);
+    commit_one(&mut s, &mut owner, 4);
+    commit_one(&mut s, &mut owner, 5);
+    assert_eq!(
+        ckpt_slots(&s),
+        vec![4, 6],
+        "ckpt/…02 is thinned once 6 is confirmed"
+    );
+    assert_eq!(s.count_issued(is_ckpt_delete), 1);
+    assert_eq!(s.closed, None);
+}
+
+#[test]
+fn thinning_never_deletes_newest_even_with_keep_zero() {
+    let (mut s, mut owner) = start(keep(0));
+    for n in 1..=7 {
+        commit_one(&mut s, &mut owner, n);
+    }
+    assert_eq!(ckpt_slots(&s), vec![8], "keep 0 is treated as 1");
+    assert!(
+        s.objects
+            .keys()
+            .all(|k| !k.as_str().contains("/ckpt/") || k == &ckpt_key(8)),
+        "only the newest checkpoint remains"
+    );
+}
+
+#[test]
+fn thinning_deletes_only_checkpoints() {
+    let (mut s, mut owner) = start(keep(1));
+    for n in 1..=7 {
+        commit_one(&mut s, &mut owner, n);
+    }
+    assert!(s.count_issued(is_ckpt_delete) >= 1);
+    assert_eq!(
+        s.count_issued(|r| matches!(r, StorageRequest::Delete { .. })),
+        s.count_issued(is_ckpt_delete)
+    );
+    for slot in 1..=8 {
+        assert!(
+            s.objects.contains_key(&keys::log(&ns(), SegNo(slot))),
+            "log {slot} kept"
+        );
+    }
+    assert!(s.objects.keys().any(|k| k.as_str().contains("/epoch/")));
+}
+
+#[test]
+fn a_failed_listing_gives_up_without_closing() {
+    let (mut s, mut owner) = start(keep(1));
+    s.on_times(
+        |r| matches!(r, StorageRequest::List { prefix } if prefix == &keys::ckpt_prefix(&ns())),
+        StorageResponse::List(Err(StorageError::Transient)),
+        100,
+    );
+    for n in 1..=5 {
+        commit_one(&mut s, &mut owner, n);
+    }
+    assert_eq!(s.closed, None);
+    assert_eq!(s.count_issued(is_ckpt_delete), 0);
+    assert_eq!(ckpt_slots(&s), vec![2, 4, 6]);
+}
+
+#[test]
+fn recovery_after_thinning_replays_log() {
+    let (mut s, mut owner) = start(keep(1));
+    for n in 1..=5 {
+        commit_one(&mut s, &mut owner, n);
+    }
+    assert!(!ckpt_slots(&s).is_empty());
+    let want = owner.index().to_checkpoint(&ns());
+    for slot in ckpt_slots(&s) {
+        s.objects.remove(&ckpt_key(slot));
+    }
+    let b = s.start(keep(1), &ns(), ZOMBIE);
+    assert_eq!(b.phase_name(), "serving");
+    let got = b.index().to_checkpoint(&ns());
+    assert_eq!(
+        got.entries, want.entries,
+        "full replay reaches the same state"
+    );
+}
+
+#[test]
+fn a_failed_delete_is_retried_by_the_next_pass() {
+    let (mut s, mut owner) = start(keep(1));
+    s.on_times(
+        is_ckpt_delete,
+        StorageResponse::Delete(Err(StorageError::Transient)),
+        1,
+    );
+    for n in 1..=3 {
+        commit_one(&mut s, &mut owner, n);
+    }
+    assert_eq!(s.closed, None);
+    assert_eq!(
+        ckpt_slots(&s),
+        vec![2, 4],
+        "the failed delete left ckpt/…02"
+    );
+    commit_one(&mut s, &mut owner, 4);
+    commit_one(&mut s, &mut owner, 5);
+    assert_eq!(
+        ckpt_slots(&s),
+        vec![6],
+        "the next pass deletes both older ones"
+    );
+}
+
+#[test]
+fn keep_max_turns_thinning_off() {
+    let (mut s, mut owner) = start(keep(u32::MAX));
+    for n in 1..=5 {
+        commit_one(&mut s, &mut owner, n);
+    }
+    assert_eq!(ckpt_slots(&s), vec![2, 4, 6]);
+    assert_eq!(
+        s.count_issued(|r| matches!(r, StorageRequest::Delete { .. })),
+        0
+    );
+    assert_eq!(
+        s.count_issued(
+            |r| matches!(r, StorageRequest::List { prefix } if prefix == &keys::ckpt_prefix(&ns()))
+        ),
+        1,
+        "only recovery lists ckpt/"
+    );
+}

@@ -63,6 +63,9 @@ pub(crate) enum Purpose {
     /// The checkpointer's put of `ckpt/<s>`, and the Get that settles it.
     PutCkpt(SegNo),
     VerifyCkpt(SegNo),
+    /// Thinning's listing of `ckpt/`, and its delete of one older checkpoint.
+    ListThin,
+    DeleteCkpt(SegNo),
 }
 
 /// A request to (re)issue once `due` has passed.

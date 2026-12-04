@@ -1,7 +1,9 @@
 //! The state of a run at one step, as the page reads it. Field names are the contract with
 //! the page (see [`super::event`] for the naming rules): snake_case, enums as lowercase
 //! strings, or tagged with `"state"` when a variant carries data.
-use super::event::{hex, AckOutcome, Event, FaultName, KeyClass, ReqOp, SCHEMA_VERSION};
+use super::event::{
+    hex, AckOutcome, Event, FaultName, KeyClass, ReplyResult, ReqOp, SCHEMA_VERSION,
+};
 use super::Run;
 use crate::scheduler::{request_key, request_op};
 use crate::storage_model::classify;
@@ -257,6 +259,14 @@ impl Run {
                 Event::Reply {
                     key, created: true, ..
                 } => self.observe_created(key),
+                // A delete that took effect: the reply cannot say (an ambiguous one may or may
+                // not have), so read storage, which holds what the reply left.
+                Event::Reply {
+                    key,
+                    result: ReplyResult::Deleted | ReplyResult::Ambiguous { .. },
+                    created: false,
+                    ..
+                } => self.observe_removed(key),
                 Event::Acked { outcome, .. } => {
                     let b = &mut self.book;
                     match outcome {
@@ -291,6 +301,23 @@ impl Run {
                 Event::Finished { ok: true, .. } => self.book.end = Some(EndCheck::Ok),
                 _ => {}
             }
+        }
+    }
+
+    /// Drops a checkpoint or log slot the book holds that storage no longer does. Only these
+    /// two are deleted (epochs and blobs are not yet), and a reply that is not a delete's
+    /// finds nothing of the book's missing from storage.
+    fn observe_removed(&mut self, key: &str) {
+        let Ok(k) = Key::new(key.to_owned()) else {
+            return;
+        };
+        if self.sim.storage().contains(&k) {
+            return;
+        }
+        match classify(&k) {
+            (KeyClass::Ckpt, Some(n)) => self.book.checkpoints.retain(|c| c.segment != n),
+            (KeyClass::Log, Some(n)) => self.book.log.retain(|l| l.segment != n),
+            _ => {}
         }
     }
 

@@ -26,53 +26,53 @@ Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standar
 
 The pause rate (0.03 per step, in `real::sim_config`) is set high enough that pauses during recovery and just before a fence reach T6, T21, T22 and T24 without `--zombie`; at 0.005 none of them occurred in 2000 seeds.
 
-Counts for seeds 0..10000, `s3-standard` (2026-12-04, with the ratio checkpoint trigger; 23 s, 30 s and 23 s wall on 2 jobs, release speed):
+Counts for seeds 0..10000, `s3-standard` (2026-12-04, with checkpoint thinning on; 25 s, 31 s and 26 s wall on 2 jobs, release speed):
 
 | Item | standard | --zombie | --faults checkpoint-damage |
 |---|---:|---:|---:|
-| T1 | 520 | 3659 | 513 |
-| T2 | 38800 | 83034 | 38064 |
-| T3 | 38363 | 82200 | 36879 |
-| T4 | 75188 | 200687 | 69123 |
-| T5 | 37297 | 79690 | 36580 |
-| T6 | 51 | 202 | 55 |
-| T7 | 36643 | 76255 | 35935 |
-| T8 | 2819 | 72477 | 2683 |
-| T9 | 40719 | 121135 | 39047 |
-| T10 | 800983 | 1259793 | 803958 |
-| T11 | 14737 | 17172 | 14711 |
-| T12 | 138521 | 243621 | 135894 |
-| T13 | 1042 | 1237 | 1020 |
-| T14 | 14391 | 16872 | 14370 |
-| T15 | 110438 | 137169 | 109495 |
-| T16 | 1187290 | 953991 | 1177781 |
-| T17 | 21341 | 60867 | 20263 |
-| T18 | 7329 | 11401 | 7011 |
-| T19 | 483 | 2670 | 453 |
-| T20 | 2858 | 4389 | 2784 |
-| T21 | 397 | 65998 | 349 |
-| T22 | 397 | 65998 | 349 |
-| T23 | 12660 | 49382 | 11863 |
-| T24 | 8 | 58 | 10 |
-| T25 | 24333 | 68048 | 23410 |
-| T26 | 0 (unreachable) | 0 (unreachable) | 18592 |
-| slot:Ours | 3614 | 5923 | 3550 |
-| slot:Empty | 7329 | 11401 | 7011 |
-| slot:Newer | 12660 | 49382 | 11863 |
-| slot:OlderWhileFencing | 397 | 65998 | 349 |
+| T1 | 527 | 3519 | 485 |
+| T2 | 37784 | 77898 | 37180 |
+| T3 | 37377 | 77031 | 32462 |
+| T4 | 73126 | 189228 | 123249 |
+| T5 | 36307 | 74621 | 35725 |
+| T6 | 40 | 201 | 42 |
+| T7 | 35663 | 71465 | 35093 |
+| T8 | 2785 | 71744 | 2683 |
+| T9 | 38623 | 110912 | 37103 |
+| T10 | 795888 | 1237821 | 804911 |
+| T11 | 14658 | 16951 | 14657 |
+| T12 | 135910 | 230710 | 132829 |
+| T13 | 1025 | 1241 | 1049 |
+| T14 | 14312 | 16627 | 14304 |
+| T15 | 109824 | 134307 | 108385 |
+| T16 | 1186655 | 947973 | 1172711 |
+| T17 | 20272 | 55744 | 19250 |
+| T18 | 7194 | 10907 | 6965 |
+| T19 | 433 | 2611 | 454 |
+| T20 | 2829 | 4259 | 2795 |
+| T21 | 428 | 65570 | 351 |
+| T22 | 428 | 65570 | 351 |
+| T23 | 11685 | 44621 | 10932 |
+| T24 | 8 | 58 | 8 |
+| T25 | 23280 | 62629 | 22298 |
+| T26 | 8 | 60 | 16003 |
+| slot:Ours | 3579 | 5781 | 3532 |
+| slot:Empty | 7194 | 10907 | 6965 |
+| slot:Newer | 11685 | 44621 | 10932 |
+| slot:OlderWhileFencing | 428 | 65570 | 351 |
 | slot:OlderAfterFence | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | slot:SameEpochOtherNonce | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:GetFailed | 483 | 2670 | 453 |
-| outcome:Committed | 626800 | 658313 | 625276 |
-| outcome:Conflict | 1419771 | 1500474 | 1416725 |
-| outcome:NotCommitted | 71187 | 388611 | 67942 |
-| outcome:Unknown | 32657 | 51993 | 31341 |
-| outcome:Expired | 35112 | 156080 | 33420 |
-| distinct pairs | 74 | 75 | 79 |
+| slot:GetFailed | 433 | 2611 | 454 |
+| outcome:Committed | 625622 | 651380 | 624091 |
+| outcome:Conflict | 1417154 | 1483538 | 1414106 |
+| outcome:NotCommitted | 67051 | 362617 | 63946 |
+| outcome:Unknown | 31081 | 52135 | 28721 |
+| outcome:Expired | 31102 | 141956 | 29785 |
+| distinct pairs | 77 | 78 | 79 |
 
-Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`), and T26 without `--faults checkpoint-damage` (nothing else damages a checkpoint). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
+Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`). T26 is reached everywhere: `--faults checkpoint-damage` damages checkpoints, and since thinning a recovery that lists a checkpoint a live owner then deletes finds it missing (8 times in 10000 standard seeds, 60 with `--zombie`). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
 
-T24, the rarest item, is reached 8, 58 and 10 times (the parent commit: 7, 62 and 9); the gate size stands.
+T24, the rarest item, is reached 8, 58 and 8 times (the parent commit: 8, 58 and 10); the gate size stands.
 
 ## Clocks and expiry
 
@@ -127,11 +127,13 @@ Drawn values stay within: 1-8 clients, 1-400 ops and 1-32 paths (twice the stand
 
 A genome's run is capped at 50000 steps (the standard run's cap is 2000000). A run that hits the cap fails invariant 9, reported before any other end-of-run check. The cap also bounds time: a runaway's cost per step grows with its owner count, so one cut at 50000 steps takes about a second, while the one cut at 200000 took 9.4 hours.
 
-The committed corpus is 15 genomes, a greedy minimal set that keeps all 81 pairs reached by a 1800 s search from search seed 1. Over the same 1800 s, unguided random genomes reached the same 81 pairs, taking 4321 runs where the search took 1336. Seeds of the standard configuration reached 75. The 6 pairs they missed all involve T26, which their fault profile cannot reach. Report: [`docs/design/measurements/2026-12-03-guided-search.md`](../../docs/design/measurements/2026-12-03-guided-search.md).
+The committed corpus is 15 genomes, a greedy minimal set that keeps all 81 pairs reached by a 1800 s search from search seed 1. Over the same 1800 s, unguided random genomes reached the same 81 pairs, taking 4321 runs where the search took 1336. Seeds of the standard configuration reached 75. The 6 pairs they missed all involve T26, which the standard fault profile could not reach at the time (since checkpoint thinning it can, rarely). Report: [`docs/design/measurements/2026-12-03-guided-search.md`](../../docs/design/measurements/2026-12-03-guided-search.md).
 
 `tests/corpus_test.rs` replays every committed `corpus/*.genome` in the normal (debug) test run, so core's debug assertions are on, and fails, naming the file, on any invariant violation. A failing genome found by `search` is a bug to fix, not one to commit.
 
 To refresh the committed corpus, never search into `crates/sim/corpus/` (it would append untrimmed genomes to a trimmed set). Search into a scratch directory (the default `target/search-corpus/`, emptied first, or `--out`), then trim: greedily take the genome that adds the most transition pairs not yet covered (ties to the lowest index) until every pair the search reached is covered, and replace `crates/sim/corpus/` with the chosen genomes, in their original order and renumbered from `0000`. The trim has no command; the report above describes the one done for the committed set.
+
+Invariant 13a (id 13): checkpoint thinning never deletes the newest checkpoint. A delete that may have taken effect needs a put of a higher landed checkpoint before it, and the newest checkpoint that ever landed is still stored at the end. The `ThinningDeletesNewest` mutation breaks it. Thinning is on in every profile (the sim's policies keep the default 2), so every run issues `List` and `Delete` requests for `ckpt/`; invariants 2 and 5 read thinned checkpoints from the storage model's `history` and tolerate an owner that finds a listed checkpoint deleted (T26 without damage).
 
 `tests/mutation_test.rs` enables core's `mutation-testing` feature and checks that deliberately introduced bugs are caught.
 

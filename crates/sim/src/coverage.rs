@@ -28,8 +28,10 @@ pub const GATE_MIN_SEEDS: u64 = 10_000;
 pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static str)> {
     // No item depends on `zombie`: pauses give a non-zombie run an older owner racing a newer
     // one, which is everything the second owner adds (T6, T21, T22, T24, OlderWhileFencing).
-    let _ = zombie;
-    let mut out = vec![
+    // None depends on `faults` since thinning: a recovery that lists a checkpoint a live owner
+    // then deletes finds it missing, which reaches T26 without any damage.
+    let _ = (zombie, faults);
+    vec![
         (
             Item::SlotCase(SlotCase::SameEpochOtherNonce),
             "two instances never hold one epoch: the epoch claim is put-if-absent and an \
@@ -40,15 +42,7 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
             "an older owner puts slot n+1 only after slot n is durably its own, so our landed \
              fence stops it at the fence slot; only a corrupt store reaches a slot above it",
         ),
-    ];
-    if faults != FaultProfile::CheckpointDamage {
-        out.push((
-            Item::Transition(Transition::T26),
-            "needs a bad checkpoint: only --faults checkpoint-damage damages them, and the \
-             model never deletes one",
-        ));
-    }
-    out
+    ]
 }
 
 /// The expected items (all but [`unreachable`]) that `cov` never reached.

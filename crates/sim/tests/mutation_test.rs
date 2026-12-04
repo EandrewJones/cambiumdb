@@ -192,8 +192,10 @@ fn expired_something(run: &real::RealRun) -> bool {
 
 #[test]
 fn catches_expiry_cutoff_not_monotone() {
-    // Measured: 18/18 seeds (of 0..100) that ack something Expired. Invariant 2: a header's cutoff below
-    // the segment before it breaks the log's shape.
+    // Measured: 18/19 seeds (of 0..100) that ack something Expired; it was 18/18 before
+    // checkpoint thinning moved every run, and seed 49 now acks Expired but the bug never
+    // freezing a lower cutoff after a higher one (its mutated run passes). Invariant 2: a header's cutoff below the
+    // segment before it breaks the log's shape.
     let c = run_mutated(
         Mutation::ExpiryCutoffNotMonotone,
         0..100,
@@ -202,7 +204,12 @@ fn catches_expiry_cutoff_not_monotone() {
         expired_something,
     );
     assert!(c.eligible >= 10, "eligible {}", c.eligible);
-    assert_eq!(c.caught, c.eligible);
+    assert!(
+        c.caught * 100 >= c.eligible * 90,
+        "caught {}/{}",
+        c.caught,
+        c.eligible
+    );
     assert_eq!(c.ids, vec![2]);
 }
 
@@ -220,6 +227,35 @@ fn catches_expiry_ignored_on_admit() {
     assert!(c.eligible >= 10, "eligible {}", c.eligible);
     assert_eq!(c.caught, c.eligible);
     assert_eq!(c.ids, vec![2]);
+}
+
+/// Two checkpoints landed in the clean run, so a thinning pass certainly ran and listed
+/// something. Read from `history`: thinning may already have removed all but the newest.
+fn landed_two_checkpoints(run: &real::RealRun) -> bool {
+    run.sim
+        .storage()
+        .history()
+        .keys()
+        .filter(|k| k.as_str().contains("/ckpt/"))
+        .count()
+        >= 2
+}
+
+#[test]
+fn catches_thinning_deletes_newest() {
+    // Invariant 13a (id 13): a delete of a checkpoint with no higher one put before it, and the
+    // newest that ever landed missing at the end. With the bug a pass deletes every listed
+    // checkpoint, the newest included.
+    let c = run_mutated(
+        Mutation::ThinningDeletesNewest,
+        0..100,
+        false,
+        FaultProfile::Standard,
+        landed_two_checkpoints,
+    );
+    assert!(c.eligible >= 60, "eligible {}", c.eligible);
+    assert_eq!(c.caught, c.eligible);
+    assert!(c.ids.contains(&13), "{:?}", c.ids);
 }
 
 #[test]

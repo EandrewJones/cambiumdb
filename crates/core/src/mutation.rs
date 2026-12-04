@@ -25,6 +25,8 @@ pub enum Mutation {
     /// Skips admission's expiry check: an op id below the frozen cutoff is evaluated and
     /// logged instead of acked `Expired`.
     ExpiryIgnoredOnAdmit,
+    /// Thinning deletes every listed checkpoint, the newest included.
+    ThinningDeletesNewest,
 }
 
 thread_local! {

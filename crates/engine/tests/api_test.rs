@@ -561,10 +561,24 @@ async fn ckpt_fixture() -> (
     Vec<Seq>,
     Vec<(u64, Seq)>,
 ) {
+    // Thinning off, so every checkpoint is there for the tests to choose among.
+    ckpt_fixture_keeping(u32::MAX).await
+}
+
+async fn ckpt_fixture_keeping(
+    keep_checkpoints: u32,
+) -> (
+    Engine,
+    Arc<TestStorage>,
+    NamespaceHandle,
+    Vec<Seq>,
+    Vec<(u64, Seq)>,
+) {
     let config = OwnerConfig {
         checkpoint: CheckpointPolicy {
             min_segments: 1,
             max_segments: 1,
+            keep_checkpoints,
             ..CheckpointPolicy::default()
         },
         ..OwnerConfig::default()
@@ -606,6 +620,28 @@ async fn state_at_fetches_only_the_chosen_checkpoint() {
         Bytes::from(vec![4u8])
     );
     assert_eq!(storage.gets_containing("/ckpt/"), 1);
+}
+
+/// Thinning leaves two checkpoints; a target below the oldest of them replays from `log/1`.
+#[tokio::test]
+async fn state_at_below_oldest_kept_replays_from_log_1() {
+    let (_engine, storage, ns, seqs, ckpts) = ckpt_fixture_keeping(2).await;
+    assert_eq!(ckpts.len(), 2, "thinning kept the newest two: {ckpts:?}");
+    let target = seqs[1];
+    assert!(
+        ckpts.iter().all(|(_, l)| *l > target),
+        "the target is below every kept checkpoint: {ckpts:?}"
+    );
+
+    storage.clear_gets();
+    let snap = ns.state_at(target).await.unwrap();
+    assert_eq!(
+        snap.read("a").await.unwrap().unwrap().content,
+        Bytes::from(vec![1u8])
+    );
+    assert_eq!(storage.gets_containing("/ckpt/"), 0);
+    let name = Namespace::new("ckpts").unwrap();
+    assert!(storage.gets_containing(keys::log(&name, SegNo(1)).as_str()) >= 1);
 }
 
 #[tokio::test]

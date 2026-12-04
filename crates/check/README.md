@@ -51,14 +51,16 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 
 | | |
 |---|---|
-| unique states | 33,347,978 |
-| total states generated | 92,832,815 |
-| max depth | 38 |
-| wall time | 262 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04). 157 s in release (2026-12-03, before the ratio trigger) |
-| peak memory | 0.61 GB |
+| unique states | 43,967,668 |
+| total states generated | 123,555,225 |
+| max depth | 42 |
+| wall time | 391 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04, with checkpoint thinning). 262 s before thinning, 157 s in release before the ratio trigger (2026-12-03) |
+| peak memory | under the 4 GB cap (the run was wrapped in `prlimit --as=4000000000`); 0.61 GB before thinning |
 | result | all five properties hold; all seven reachability checks find an example |
 
 The ratio checkpoint trigger raised the count from 31,225,910 to 33,347,978 unique states (+6.8%): the owner now remembers C, the size of the last checkpoint written or loaded, as part of its state, and a checkpoint can fire after one segment instead of every second one, so more interleavings with in-flight checkpoint puts exist. Before it, the counts were unchanged by time-embedded op ids, `Input::WallClock` and expiry (checked again 2026-12-04 at the same bounds): the model sends no wall clock, so no owner ever raises a cutoff, its op ids carry time 0, and `window_us` is pinned at 0 in `owner_config`.
+
+Checkpoint thinning raised the count from 33,347,978 to 43,967,668 unique states (+31.8%) and the depth from 38 to 42. The owner now lists `ckpt/` and deletes older checkpoints after each confirmed one (`keep_checkpoints: 1` in the model's `owner_config`; the model's storage already applied `Delete`), so the in-flight list and deletes interleave with every other response, and a restarted owner can list a checkpoint that a live owner's delete then removes. The model does not fault deletes (no ambiguous or transient answers) and drops a crashed owner's pending deletes instead of landing them late; the simulator covers faulted deletes. The five properties still hold.
 
 Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
 
@@ -75,7 +77,8 @@ The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 f
 | 2, 3, 2, 1, 1 | 50,903,908 | 277 s | plus submissions to closed owners and the orphan-landed flag |
 | **2, 3, 2, 1, 1** | **31,225,910** | **157 s** | **CI: the same with a probe window of 1** |
 | 2, 3, 2, 1, 1 | 31,225,910 | 216 s | the same in the `sweep` profile (debug assertions on), before the ratio trigger |
-| **2, 3, 2, 1, 1** | **33,347,978** | **262 s** | **CI as run: with the ratio checkpoint trigger (`sweep` profile)** |
+| 2, 3, 2, 1, 1 | 33,347,978 | 262 s | with the ratio checkpoint trigger (`sweep` profile) |
+| **2, 3, 2, 1, 1** | **43,967,668** | **391 s** | **CI as run: with checkpoint thinning (`sweep` profile)** |
 | 2, 3, 1, 1, 2 | 33,072,132 | 135 s | one op only: no conflicts, and "one op per seq" is vacuous |
 | 2, 2, 2, 1, 2 | over 61,700,000 | did not finish in 290 s | |
 | 2, 3, 2, 1, 2 | | not attempted: each fault multiplies the space by about 20 | |
@@ -90,6 +93,7 @@ Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 
 - **List ordering.** Lists return keys sorted; the owner does not depend on the order (it takes the maximum epoch and sorts checkpoints).
 - **Op deadlines.** Off, so no deadline `Unknown` acks (they only affect acks; the simulator covers them). A closing owner still acks `Unknown`.
 - **Permanent errors, corrupt objects, blobs and checkpoint damage.** Not injected; content is inline (one byte), so no blob puts. The simulator covers these.
+- **Faulted deletes.** Thinning's deletes are answered honestly (never ambiguous or transient), and a crashed owner's pending deletes are dropped. The simulator injects both.
 - **Late landing of ambiguous puts.** A put answered `Ambiguous` either landed before the answer (`LandedAmbiguous`) or never lands (`NotLandedAmbiguous`), as in the simulator. Real S3 can land a timed-out put later, after the owner has read the slot as empty; the model does not explore that (only orphaned puts of crashed, closed or abandoned requests land late).
 - **Duplicate delivery.** Each response is delivered at most once.
 - **Batching window.** Zero; group commit still happens behind the in-flight batch.

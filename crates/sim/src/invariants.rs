@@ -15,7 +15,8 @@
 //!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
 //!   resolves) and 5 (every owner's checkpoint skip is of a damaged checkpoint, the final
 //!   owner skips exactly the damaged ones newest first, and every owner's index and every
-//!   checkpoint equal the model at their segment).
+//!   checkpoint equal the model at their segment, thinned ones read from `history`) and 13a
+//!   (the newest checkpoint that ever landed is still stored; its id is 13).
 use crate::scheduler::Monitor;
 use crate::storage_model::StorageModel;
 use bytes::Bytes;
@@ -24,7 +25,7 @@ use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice};
-use cambiumdb_core::storage::{Key, StorageRequest};
+use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{
     Checkpoint, ClientTag, Content, Entry, Epoch, FailedRequirement, InstanceId, Instant, Location,
     LogStatus, LoggedUpdate, Metadata, Namespace, Op, OpId, Outcome, Path, Requirement, SegNo,
@@ -610,9 +611,15 @@ impl Monitor for LogChecker {
         {
             return Ok(());
         }
+        // The scheduler calls this when the put created the object, so it is stored; a key a
+        // `Delete` already removed has nothing left to check here (the end-of-run replay reads
+        // it from `history`).
+        let Some(stored) = storage.objects().get(key) else {
+            return Ok(());
+        };
         // 3: a segment's blobs are stored before its put is even issued, so a crash between
         // the two can never leave a segment pointing at a missing blob.
-        let seg = decode_segment(&storage.objects()[key]).ok();
+        let seg = decode_segment(stored).ok();
         for e in seg.iter().flat_map(|s| &s.entries) {
             for u in e.updates.values() {
                 if let LoggedUpdate::Put {
@@ -637,8 +644,7 @@ impl Monitor for LogChecker {
         }
         let slot = keys::parse_number(key)
             .ok_or_else(|| violation(2, format!("unparseable log key {}", key.as_str())))?;
-        let bytes = storage.objects()[key].clone();
-        self.push(slot, &bytes, storage)?;
+        self.push(slot, &stored.clone(), storage)?;
         match self.model_violation.take() {
             Some(v) => Err(v),
             None => Ok(()),
@@ -848,14 +854,19 @@ pub fn check_invariants(
     }
     check_resolution(acks, ctx, &checker)?;
     check_skip_notices(storage, trace, ctx)?;
+    check_newest_checkpoint_present(storage, trace, ctx.ns)?;
     match recovery {
         Some(v) => Err(v),
         None => Ok(()),
     }
 }
 
-/// The `ckpt/` segments stored when the final owner started, newest first: every stored
-/// checkpoint except those put at or after `final_start`, which are the final owner's own.
+/// The `ckpt/` segments stored when the final owner started, newest first. Thinning deletes
+/// checkpoints, so the stored set at the end is not the set at the start: that set is every
+/// checkpoint now stored plus those only the final owner's own deletes removed, minus those put
+/// at or after `final_start` (the final owner's own). A checkpoint deleted before `final_start`
+/// is not counted; the run is quiet by then, so any delete from `final_start` on is the final
+/// owner's.
 pub fn checkpoints_at_start(
     storage: &StorageModel,
     trace: &[TraceEvent],
@@ -863,26 +874,106 @@ pub fn checkpoints_at_start(
     final_start: Instant,
 ) -> Vec<SegNo> {
     let prefix = keys::ckpt_prefix(ns);
+    let from_final = |start: Instant| start >= final_start;
     let later: BTreeSet<&Key> = trace
         .iter()
-        .filter(|e| e.start >= final_start)
+        .filter(|e| from_final(e.start))
         .filter_map(|e| match &e.req {
             StorageRequest::PutIfAbsent { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let deleted_later: BTreeSet<&Key> = trace
+        .iter()
+        .filter(|e| from_final(e.start))
+        .filter_map(|e| match &e.req {
+            StorageRequest::Delete { key } => Some(key),
             _ => None,
         })
         .collect();
     let mut found: Vec<SegNo> = storage
         .objects()
         .keys()
+        .chain(
+            deleted_later
+                .iter()
+                .copied()
+                .filter(|k| !storage.contains(k)),
+        )
         .filter(|k| k.as_str().starts_with(prefix.as_str()) && !later.contains(k))
         .filter_map(keys::parse_number)
         .map(SegNo)
         .collect();
     found.sort_unstable_by(|a, b| b.cmp(a));
+    found.dedup();
     found
 }
 
-/// 5: an owner skips only checkpoints the fault model damaged, and the final owner skips
+/// 13a: thinning never deletes the newest checkpoint.
+///
+/// - **At the end:** the newest checkpoint that ever landed (by its slot, read from `history`,
+///   which a `Delete` never shortens) is still stored.
+/// - **At each delete:** a delete of a checkpoint that may have taken effect (answered `Ok` or
+///   `Ambiguous`) follows the start of a put of a higher checkpoint that landed. A delete that
+///   removed the newest checkpoint at the time is caught here even when a newer one lands later
+///   and the end check no longer sees it. A pass lists first, so a legitimate delete always
+///   has such a put behind it.
+fn check_newest_checkpoint_present(
+    storage: &StorageModel,
+    trace: &[TraceEvent],
+    ns: &Namespace,
+) -> Result<(), InvariantViolation> {
+    let prefix = keys::ckpt_prefix(ns);
+    let is_ckpt = |k: &Key| k.as_str().starts_with(prefix.as_str());
+    for e in trace {
+        let StorageRequest::Delete { key } = &e.req else {
+            continue;
+        };
+        let may_have_taken_effect = matches!(
+            &e.resp,
+            StorageResponse::Delete(Ok(()) | Err(StorageError::Ambiguous))
+        );
+        let Some(n) = keys::parse_number(key).filter(|_| is_ckpt(key) && may_have_taken_effect)
+        else {
+            continue;
+        };
+        let newer_landed_before = trace.iter().any(|p| match &p.req {
+            StorageRequest::PutIfAbsent { key: k, .. } => {
+                is_ckpt(k)
+                    && keys::parse_number(k).is_some_and(|m| m > n)
+                    && p.start < e.start
+                    && storage.history().contains_key(k)
+            }
+            _ => false,
+        });
+        if !newer_landed_before {
+            return fail(
+                13,
+                format!(
+                    "{} was deleted at {}us with no higher checkpoint put before it",
+                    key.as_str(),
+                    e.start.0
+                ),
+            );
+        }
+    }
+    let newest = storage
+        .history()
+        .keys()
+        .filter(|k| is_ckpt(k))
+        .filter_map(|k| keys::parse_number(k).map(|n| (n, k)))
+        .max();
+    match newest {
+        Some((n, key)) if !storage.contains(key) => fail(
+            13,
+            format!("the newest checkpoint that ever landed, ckpt/{n}, was deleted"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// 5: an owner skips only checkpoints the fault model damaged (or that thinning deleted under
+/// its recovery), and the final owner skips
 /// exactly the damaged ones it finds newest first, stopping at the first good one.
 fn check_skip_notices(
     storage: &StorageModel,
@@ -890,10 +981,15 @@ fn check_skip_notices(
     ctx: &RunContext,
 ) -> Result<(), InvariantViolation> {
     let damaged = |s: SegNo| storage.corrupted().contains(&keys::ckpt(ctx.ns, s));
+    // An owner that listed `ckpt/` just before a live owner's thinning deleted one finds it
+    // missing and falls back: that skip is legitimate, whatever the key's bytes were. The final
+    // owner starts on a quiet store, so it never sees one (checked below).
+    let thinned = |s: SegNo| storage.ever_deleted().contains(&keys::ckpt(ctx.ns, s));
     let mut final_skips = Vec::new();
     for (slot, notice) in ctx.notices {
         let Notice::CheckpointSkipped { segment, reason } = notice;
-        if !damaged(*segment) {
+        let excused = damaged(*segment) || (*slot != ctx.final_slot && thinned(*segment));
+        if !excused {
             return fail(
                 5,
                 format!("owner slot {slot} skipped a healthy checkpoint: {reason}"),
@@ -936,10 +1032,26 @@ fn recovery_targets(
             .push((format!("owner index #{i}"), idx.to_checkpoint(ns)));
     }
     let ckpt_prefix = keys::ckpt_prefix(ns);
-    for (key, bytes) in storage.objects() {
-        if !key.as_str().starts_with(ckpt_prefix.as_str()) || storage.corrupted().contains(key) {
+    // Every checkpoint that landed: a thinned one is read as the first object that landed
+    // there (its `history`), so deleting it does not hide it from the comparison. One still
+    // stored is read as stored, which also covers a planted overwrite.
+    let landed: BTreeSet<&Key> = storage
+        .objects()
+        .keys()
+        .chain(storage.history().keys())
+        .filter(|k| k.as_str().starts_with(ckpt_prefix.as_str()))
+        .collect();
+    for key in landed {
+        if storage.corrupted().contains(key) {
             continue;
         }
+        let bytes = match storage.objects().get(key) {
+            Some(b) => b,
+            None => match storage.history().get(key).and_then(|v| v.first()) {
+                Some(b) => b,
+                None => continue,
+            },
+        };
         let ck = decode_checkpoint(bytes)
             .map_err(|e| violation(5, format!("{} does not decode: {}", key.as_str(), e.reason)))?;
         if keys::parse_number(key) != Some(ck.segment.0) || ck.namespace != *ns {
@@ -1169,6 +1281,107 @@ mod tests {
         };
         let v = check_skip_notices(&storage, &[], &ctx).expect_err("the skip is caught");
         assert_eq!(v.id, 5, "{}", v.detail);
+    }
+
+    #[test]
+    fn a_skip_of_a_thinned_checkpoint_is_fine_for_a_live_owner_not_the_final_one() {
+        let ns = namespace();
+        let storage = model_after(vec![put_ckpt(4), del_ckpt(4)]);
+        let notice = |slot| {
+            (
+                slot,
+                Notice::CheckpointSkipped {
+                    segment: SegNo(4),
+                    reason: "listed but missing".into(),
+                },
+            )
+        };
+        let check = |slot: usize| {
+            let notices = [notice(slot)];
+            let slot_outcome = |_: usize, _: &OpId| None;
+            let ctx = RunContext {
+                ns: &ns,
+                submissions: &BTreeMap::new(),
+                ack_owners: &[],
+                instances: &[],
+                lost: &[],
+                owner_indexes: Vec::new(),
+                slot_outcome: &slot_outcome,
+                final_owner: None,
+                hit_step_cap: false,
+                per_step: None,
+                notices: &notices,
+                final_slot: 1,
+                final_start: Instant(1_000),
+            };
+            check_skip_notices(&storage, &[], &ctx)
+        };
+        check(0).expect("an earlier owner may find a listed checkpoint thinned away");
+        assert_eq!(check(1).unwrap_err().id, 5);
+    }
+
+    /// A model that has run `calls` in order, one tick apart.
+    fn model_after(calls: Vec<StorageRequest>) -> StorageModel {
+        let mut storage = StorageModel::new(LatencyProfile::s3_standard(), standard_faults());
+        for (i, req) in calls.into_iter().enumerate() {
+            let t = 10 * i as u64;
+            storage.complete(req, crate::faults::Fault::None, Instant(t), Instant(t + 1));
+        }
+        storage
+    }
+
+    fn put_ckpt(n: u64) -> StorageRequest {
+        StorageRequest::PutIfAbsent {
+            key: keys::ckpt(&namespace(), SegNo(n)),
+            bytes: Bytes::from_static(b"c"),
+        }
+    }
+
+    fn del_ckpt(n: u64) -> StorageRequest {
+        StorageRequest::Delete {
+            key: keys::ckpt(&namespace(), SegNo(n)),
+        }
+    }
+
+    #[test]
+    fn thinning_an_older_checkpoint_passes_13a() {
+        let storage = model_after(vec![put_ckpt(2), put_ckpt(4), del_ckpt(2)]);
+        check_newest_checkpoint_present(&storage, storage.trace(), &namespace()).unwrap();
+    }
+
+    #[test]
+    fn deleting_the_newest_checkpoint_is_13a_even_when_a_newer_one_lands_later() {
+        // ckpt/4 is deleted with nothing higher put yet; ckpt/6 lands after, so the end check
+        // alone would pass.
+        let storage = model_after(vec![put_ckpt(2), put_ckpt(4), del_ckpt(4), put_ckpt(6)]);
+        let v = check_newest_checkpoint_present(&storage, storage.trace(), &namespace())
+            .expect_err("the delete is caught");
+        assert_eq!(v.id, 13, "{}", v.detail);
+    }
+
+    #[test]
+    fn a_missing_newest_checkpoint_is_13a_at_the_end() {
+        let storage = model_after(vec![put_ckpt(2), put_ckpt(4), del_ckpt(2), del_ckpt(4)]);
+        let v = check_newest_checkpoint_present(&storage, &[], &namespace())
+            .expect_err("the end check catches it");
+        assert_eq!(v.id, 13, "{}", v.detail);
+    }
+
+    #[test]
+    fn checkpoints_at_start_counts_what_the_final_owner_thinned() {
+        let ns = namespace();
+        // ckpt/2 and 4 stored; at 100 the final owner starts, puts ckpt/6 and deletes ckpt/2.
+        let mut storage = model_after(vec![put_ckpt(2), put_ckpt(4)]);
+        let at = |t| (Instant(t), Instant(t + 1));
+        for (t, req) in [(100, put_ckpt(6)), (120, del_ckpt(2))] {
+            let (s, e) = at(t);
+            storage.complete(req, crate::faults::Fault::None, s, e);
+        }
+        let found = checkpoints_at_start(&storage, storage.trace(), &ns, Instant(100));
+        assert_eq!(found, vec![SegNo(4), SegNo(2)]);
+        // Put and thinned before the final owner started: ckpt/6 counts, ckpt/2 does not.
+        let found = checkpoints_at_start(&storage, storage.trace(), &ns, Instant(130));
+        assert_eq!(found, vec![SegNo(6), SegNo(4)]);
     }
 
     #[test]

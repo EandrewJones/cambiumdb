@@ -175,6 +175,9 @@ pub(crate) fn namespace() -> Namespace {
 /// - 1 us backoff, so a retry is one tick and the backoff state is tiny.
 /// - A checkpoint within one to two segments (`min_segments: 1, max_segments: 2`), so a restarted
 ///   owner can load one within three slots.
+/// - Thinning keeps one checkpoint (`keep_checkpoints: 1`), so the owner's deletes run in every
+///   state where two checkpoints exist and a restarted owner can find its listed checkpoint
+///   gone.
 /// - A probe window of one: one tail Get at a time (out-of-order probe completion is covered
 ///   by core's recovery tests). A window of two put the CI run near 280 s.
 fn owner_config() -> OwnerConfig {
@@ -185,6 +188,7 @@ fn owner_config() -> OwnerConfig {
         checkpoint: CheckpointPolicy {
             min_segments: 1,
             max_segments: 2,
+            keep_checkpoints: 1,
             ..CheckpointPolicy::default()
         },
         probe_window: 1,

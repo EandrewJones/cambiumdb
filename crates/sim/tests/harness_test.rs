@@ -314,8 +314,11 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     // resubmit of it is acked `Expired`). It was "steps 247, trace 30" before the
     // corrupt-checkpoint fault existed; what this test guards is that the fault stays off in
     // the standard profile, not the exact numbers.
-    assert_eq!(run.report.steps, 297);
-    assert_eq!(run.report.trace_len, 66);
+    // Checkpoint thinning then added a List and a Delete after confirmed checkpoints ("steps 295,
+    // trace 70"): the trace grew by those requests, and the run's shape moved a little with the
+    // timing (fewer resubmits).
+    assert_eq!(run.report.steps, 295);
+    assert_eq!(run.report.trace_len, 70);
 }
 
 mod storage_model_delete {

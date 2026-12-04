@@ -386,9 +386,13 @@ impl Owner {
                     self.on_slot_read(s, got);
                 }
             }
-            (Purpose::PutCkpt(_) | Purpose::VerifyCkpt(_), resp) => {
-                self.on_checkpoint_response(purpose, resp)
-            }
+            (
+                Purpose::PutCkpt(_)
+                | Purpose::VerifyCkpt(_)
+                | Purpose::ListThin
+                | Purpose::DeleteCkpt(_),
+                resp,
+            ) => self.on_checkpoint_response(purpose, resp),
             (purpose, resp) if matches!(self.phase, Phase::Serving(_)) => {
                 self.on_serving_response(purpose, request, resp)
             }

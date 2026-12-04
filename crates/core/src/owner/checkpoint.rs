@@ -20,6 +20,13 @@
 //!   only if the bytes are ours. Anything else (`Transient`, `Permanent`, a failed or
 //!   mismatching Get, a response of the wrong kind): give up until the next trigger. A
 //!   checkpoint is an optimisation, so none of these closes the owner and none is logged.
+//! - **Thinning** follows a confirmed checkpoint (spec section 1.3): `List ckpt/`, then `Delete`
+//!   every checkpoint older than the newest `keep_checkpoints` (0 counts as 1, and the newest
+//!   listed is never deleted). One pass at a time; a checkpoint confirmed while a pass is
+//!   running does not start another. Any error gives up until the next checkpoint: a missed
+//!   delete only leaves a checkpoint for the next pass, and recovery tolerates extras. Only
+//!   checkpoints are deleted, never log segments or `epoch/` objects. `keep_checkpoints` of
+//!   `u32::MAX` turns thinning off.
 //! - **Closing** drops the in-flight checkpoint with the rest of the pending requests.
 //! - **Counters** count down by what the checkpoint covered, so segments committed while it
 //!   was in flight still count toward the next one.
@@ -28,7 +35,7 @@ use super::Owner;
 use crate::checkpoint_policy::{checkpoint_due, TriggerState};
 use crate::encoding::encode_checkpoint;
 use crate::keys;
-use crate::storage::{PutOutcome, StorageRequest, StorageResponse};
+use crate::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
 use bytes::Bytes;
 
@@ -44,6 +51,14 @@ pub(crate) struct Checkpointer {
     /// C: the encoded size of the last checkpoint written or loaded (0 for none).
     last_bytes: u64,
     inflight: Option<CkptInFlight>,
+    thinning: Option<Thinning>,
+}
+
+/// One thinning pass: listing, then the deletes still unanswered.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Thinning {
+    Listing,
+    Deleting { outstanding: usize },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -119,21 +134,28 @@ impl Owner {
 
     /// The answer to the checkpoint put or its verifying Get.
     pub(super) fn on_checkpoint_response(&mut self, purpose: Purpose, resp: StorageResponse) {
+        match (purpose, resp) {
+            (Purpose::ListThin, StorageResponse::List(r)) => self.on_thin_listing(r),
+            (Purpose::ListThin, _) => self.checkpointer.thinning = None,
+            (Purpose::DeleteCkpt(_), _) => self.on_thin_delete_answered(),
+            (purpose, resp) => self.on_checkpoint_put_response(purpose, resp),
+        }
+    }
+
+    fn on_checkpoint_put_response(&mut self, purpose: Purpose, resp: StorageResponse) {
         let Some(slot) = self.checkpointer.inflight.as_ref().map(|c| c.slot) else {
             return;
         };
         match (purpose, resp) {
             (Purpose::PutCkpt(s), StorageResponse::Put(r)) if s == slot => match r {
                 Ok(PutOutcome::Created) => self.checkpoint_done(),
-                Ok(PutOutcome::AlreadyExists) | Err(crate::storage::StorageError::Ambiguous) => {
-                    self.send(
-                        Purpose::VerifyCkpt(slot),
-                        StorageRequest::Get {
-                            key: keys::ckpt(&self.ns, slot),
-                            range: None,
-                        },
-                    )
-                }
+                Ok(PutOutcome::AlreadyExists) | Err(StorageError::Ambiguous) => self.send(
+                    Purpose::VerifyCkpt(slot),
+                    StorageRequest::Get {
+                        key: keys::ckpt(&self.ns, slot),
+                        range: None,
+                    },
+                ),
                 Err(_) => self.checkpoint_give_up(),
             },
             (Purpose::VerifyCkpt(s), StorageResponse::Get(Ok(Some(got)))) if s == slot => {
@@ -154,6 +176,62 @@ impl Owner {
             self.checkpointer.segments = self.checkpointer.segments.saturating_sub(c.covers.0);
             self.checkpointer.bytes = self.checkpointer.bytes.saturating_sub(c.covers.1);
         }
+        let thin = self.config.checkpoint.keep_checkpoints != u32::MAX;
+        if thin && self.checkpointer.thinning.is_none() {
+            self.checkpointer.thinning = Some(Thinning::Listing);
+            self.send(
+                Purpose::ListThin,
+                StorageRequest::List {
+                    prefix: keys::ckpt_prefix(&self.ns),
+                },
+            );
+        }
+    }
+
+    fn on_thin_listing(&mut self, listed: Result<Vec<Key>, StorageError>) {
+        let Ok(keys) = listed else {
+            self.checkpointer.thinning = None;
+            return;
+        };
+        let mut found: Vec<SegNo> = keys
+            .iter()
+            .filter_map(keys::parse_number)
+            .map(SegNo)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        let keep = (self.config.checkpoint.keep_checkpoints as usize).max(1);
+        #[allow(unused_mut)]
+        let mut cut = found.len().saturating_sub(keep);
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::ThinningDeletesNewest) {
+            cut = found.len();
+        }
+        if cut == 0 {
+            self.checkpointer.thinning = None;
+            return;
+        }
+        self.checkpointer.thinning = Some(Thinning::Deleting { outstanding: cut });
+        for s in found.into_iter().take(cut) {
+            self.send(
+                Purpose::DeleteCkpt(s),
+                StorageRequest::Delete {
+                    key: keys::ckpt(&self.ns, s),
+                },
+            );
+        }
+    }
+
+    /// A delete's answer, whatever it is: a failed one is left for the next pass.
+    fn on_thin_delete_answered(&mut self) {
+        self.checkpointer.thinning = match self.checkpointer.thinning {
+            Some(Thinning::Deleting { outstanding }) if outstanding > 1 => {
+                Some(Thinning::Deleting {
+                    outstanding: outstanding - 1,
+                })
+            }
+            _ => None,
+        };
     }
 
     /// Forgets the attempt and keeps the counters, so the next commit retriggers.

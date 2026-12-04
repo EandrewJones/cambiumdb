@@ -721,11 +721,11 @@ fn check_monotonic(
     out: &mut Vec<(Key, Violation)>,
 ) {
     for e in trace.iter().filter(|e| e.start >= obs.end) {
-        // A delete that could fall between the observation and this call explains anything.
-        if deletes.between(key, obs.start, e.end) {
-            continue;
-        }
-        let prop = deletes.blame(key, 7, obs.start, e.end);
+        // Whether the call breaks monotonicity is a cheap test and comes first. A delete that
+        // could fall between the observation and this call explains it, and blaming scans every
+        // delete, so both lookups are for the few calls that would be violations.
+        let explained = || deletes.between(key, obs.start, e.end);
+        let prop = || deletes.blame(key, 7, obs.start, e.end);
         match (&e.req, &e.resp) {
             (StorageRequest::Get { key: k, range }, StorageResponse::Get(Ok(got))) if k == key => {
                 let bad = match (got, bytes) {
@@ -733,11 +733,11 @@ fn check_monotonic(
                     (Some(g), Some(b)) => g.as_ref() != slice_range(b, range),
                     (Some(_), None) => false,
                 };
-                if bad {
+                if bad && !explained() {
                     out.push((
                         key.clone(),
                         violation(
-                            prop,
+                            prop(),
                             format!(
                                 "Get of {} after it was already observed returned {:?}",
                                 key.as_str(),
@@ -749,12 +749,14 @@ fn check_monotonic(
                 }
             }
             (StorageRequest::List { prefix }, StorageResponse::List(Ok(keys)))
-                if key.as_str().starts_with(prefix.as_str()) && !keys.contains(key) =>
+                if key.as_str().starts_with(prefix.as_str())
+                    && !keys.contains(key)
+                    && !explained() =>
             {
                 out.push((
                     key.clone(),
                     violation(
-                        prop,
+                        prop(),
                         format!(
                             "List {} omits {} after it was already observed",
                             prefix.as_str(),
