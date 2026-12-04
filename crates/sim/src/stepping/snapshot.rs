@@ -24,6 +24,13 @@ pub enum Stage {
     Finished,
 }
 
+impl Snapshot {
+    /// The snapshot as the page reads it.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a snapshot serialises")
+    }
+}
+
 /// Everything a run's state at one step, ready to draw.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
@@ -189,9 +196,9 @@ pub struct OverrideStatus {
 /// then fixed), except `corrupt_checkpoint`, which is applied only when its put lands and
 /// stores damaged bytes. `inapplicable` means it fired or matched but could not do that (the
 /// owner was not live, the request was of the wrong kind, the checkpoint already existed),
-/// with `why`; a forced crash or pause still pending when the run enters its final stage is
-/// inapplicable then, since actions fire only in the main stage. `pending` means neither yet: never fired or matched, or a matched
-/// `corrupt_checkpoint` put still in flight.
+/// with `why`; a forced crash or pause that never fired before the final stage is
+/// inapplicable then, since actions fire only in the main stage. `pending` means neither yet:
+/// never fired or matched, or a matched `corrupt_checkpoint` put still in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum OverrideState {

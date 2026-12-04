@@ -591,7 +591,7 @@ fn forced_pause_with_inflight_holds_replies() {
     d.real.check().expect("invariants hold");
 }
 
-const FINAL_WHY: &str = "the run is in its final recovery check";
+const FINAL_WHY: &str = "the main stage ended before it fired";
 
 #[test]
 fn action_in_final_stage_is_inapplicable() {

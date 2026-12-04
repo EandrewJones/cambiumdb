@@ -195,7 +195,7 @@ pub enum Event {
     Resumed {
         owner: usize,
     },
-    /// Scenario override `index` became `applied`, right after the events it caused: a forced
+    /// Scenario override `index` became `applied`, after the events it caused: a forced
     /// request fault after its `request_sent` (a `corrupt_checkpoint` after the `reply` of
     /// the put it damaged), a forced crash or pause after the replacement's start.
     OverrideApplied {
@@ -226,6 +226,13 @@ pub struct Step {
     pub sim_step: u64,
     pub now_us: u64,
     pub events: Vec<Event>,
+}
+
+impl Step {
+    /// The step as the page reads it.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a step serialises")
+    }
 }
 
 /// Lowercase hex of `bytes`.

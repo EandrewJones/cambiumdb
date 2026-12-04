@@ -99,11 +99,11 @@ A scenario is a run configuration plus overrides, read from JSON. The same JSON 
 **Action overrides** crash or pause an owner:
 - `when` is `{"step": n}` (after scheduler step `n`) or `{"phase": {"owner": o, "is": "<phase name>"}}` (after the first step that leaves slot `o` in that phase).
 - `crash: {owner}` crashes the slot and starts a replacement, as a random crash does. `pause: {owner, for_us}` freezes the slot for `for_us` and starts a replacement, as a random pause does, except that the owner need not be idle: a forced pause may land with requests in flight, whose replies are held until it resumes, exactly as other inputs to a paused owner are.
-- Actions run after the step's random draws, in list order, so they never change those draws. A target that is not live (crashed, closed or already paused) gives status `inapplicable`.
+- Actions run after the step's random draws, in list order, so they never change those draws. A target that is not live (crashed or closed) gives status `inapplicable`, and so does a pause aimed at an owner that is already paused (a paused owner can still be crashed).
 
-**Status and reporting**: every override ends `applied`, `inapplicable` or `pending` (never matched). Status is in the snapshot, applying one emits `override_applied`, and `RealRun` carries the list. `replay --scenario` prints each status and exits 1 if any override is not `applied`, so a committed scenario cannot silently stop teaching what it was written for.
+**Status and reporting**: every override ends `applied`, `inapplicable` or `pending`. `pending` means a matched request is still in flight (a `corrupt_checkpoint` put that has not landed) or nothing ever matched; an action that never fired ends `inapplicable`. Status is in the snapshot, applying one emits `override_applied`, and `RealRun` carries the list. `replay --scenario` prints each status and exits 1 if any override is not `applied`, so a committed scenario cannot silently stop teaching what it was written for.
 
-Request overrides apply in every stage, including the final owner's. Forced crashes and pauses fire only in the main stage: the final stage checks that one owner recovers the quiescent log, and a replacement started there would outrun it. Any action still pending when the run enters its final stage ends `inapplicable` ("the run is in its final recovery check").
+Request overrides apply in every stage, including the final owner's. Forced crashes and pauses fire only in the main stage: the final stage checks that one owner recovers the quiescent log, and a replacement started there would outrun it. Any action still pending when the run enters its final stage ends `inapplicable` ("the main stage ended before it fired").
 
 ### 7. Finding a seed for a scenario
 

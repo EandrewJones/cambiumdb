@@ -19,6 +19,7 @@ use crate::scheduler::{Sim, SimReport};
 use cambiumdb_core::owner::Owner;
 use cambiumdb_core::types::{InstanceId, Instant};
 use rand_chacha::rand_core::RngCore;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -44,6 +45,85 @@ pub struct Run {
     book: snapshot::Book,
     /// The scenario's forced crashes and pauses, in list order.
     actions: Vec<ActionOverride>,
+}
+
+/// The `kind` tag of every [`Event`] variant, as serialised.
+const EVENT_KINDS: [&str; 19] = [
+    "owner_started",
+    "submitted",
+    "lost",
+    "resubmit_scheduled",
+    "request_sent",
+    "reply",
+    "timer_fired",
+    "held",
+    "phase_changed",
+    "acked",
+    "closed",
+    "checkpoint_skipped",
+    "crashed",
+    "paused",
+    "resumed",
+    "override_applied",
+    "invariant_broken",
+    "quiesced",
+    "finished",
+];
+
+/// Where [`Run::run_until`] stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// After the step numbered `n` (or the first past it).
+    Step(u64),
+    /// After the first step whose time is at least this many microseconds.
+    TimeUs(u64),
+    /// After the first step holding an event of this `kind` tag.
+    Event(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum StopJson {
+    Step(u64),
+    TimeUs(u64),
+    Event(String),
+}
+
+impl Stop {
+    /// Parses `{"step":n}`, `{"time_us":t}` or `{"event":"kind"}`. An unknown event kind is
+    /// an error.
+    pub fn from_json(text: &str) -> Result<Stop, String> {
+        match serde_json::from_str(text).map_err(|e| e.to_string())? {
+            StopJson::Step(n) => Ok(Stop::Step(n)),
+            StopJson::TimeUs(t) => Ok(Stop::TimeUs(t)),
+            StopJson::Event(kind) if EVENT_KINDS.contains(&kind.as_str()) => Ok(Stop::Event(kind)),
+            StopJson::Event(kind) => Err(format!("unknown event kind {kind:?}")),
+        }
+    }
+
+    fn met(&self, step: &Step) -> bool {
+        match self {
+            Stop::Step(n) => step.n >= *n,
+            Stop::TimeUs(t) => step.now_us >= *t,
+            Stop::Event(kind) => step.events.iter().any(|e| {
+                serde_json::to_value(e)
+                    .ok()
+                    .is_some_and(|v| v["kind"] == kind.as_str())
+            }),
+        }
+    }
+}
+
+/// Why [`Run::run_until`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The stop condition held after the last step taken.
+    Condition,
+    /// The run ended first.
+    Finished,
+    /// `budget` steps were taken without the condition holding.
+    Budget,
 }
 
 /// A scenario's forced crash or pause, and where it stands.
@@ -194,6 +274,22 @@ impl Run {
         })
     }
 
+    /// Steps until `stop` holds, the run finishes, or `budget` steps have been taken, and
+    /// returns why, with the last step taken (`None` if none was).
+    pub fn run_until(&mut self, stop: &Stop, budget: u64) -> (StopReason, Option<Step>) {
+        let mut last = None;
+        for _ in 0..budget {
+            let Some(step) = self.step() else {
+                return (StopReason::Finished, last);
+            };
+            if stop.met(&step) {
+                return (StopReason::Condition, Some(step));
+            }
+            last = Some(step);
+        }
+        (StopReason::Budget, last)
+    }
+
     /// Turns events off and steps to the end.
     pub fn finish(mut self) -> RealRun {
         self.recording = false;
@@ -231,7 +327,7 @@ impl Run {
             if a.state == OverrideState::Pending {
                 a.state = OverrideState::Inapplicable {
                     sim_step,
-                    why: "the run is in its final recovery check".to_owned(),
+                    why: "the main stage ended before it fired".to_owned(),
                 };
             }
         }
@@ -314,5 +410,143 @@ impl Run {
             }
         }
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One event of every variant. The exhaustive match makes a new variant a compile error
+    /// here, a reminder to extend [`EVENT_KINDS`] and this list.
+    fn one_of_each() -> Vec<Event> {
+        let cause = StartCause::Initial;
+        let events = vec![
+            Event::OwnerStarted { owner: 0, cause },
+            Event::Submitted {
+                owner: 0,
+                tag: 0,
+                op_id: String::new(),
+                paths: vec![],
+                resubmit: false,
+            },
+            Event::Lost { tag: 0 },
+            Event::ResubmitScheduled {
+                tag: 0,
+                new_tag: 1,
+                at_us: 0,
+            },
+            Event::RequestSent {
+                owner: 0,
+                req: 0,
+                op: ReqOp::Put,
+                class: KeyClass::Log,
+                number: None,
+                key: String::new(),
+                bytes: 0,
+                due_us: 0,
+                planned_fault: FaultName::None,
+                forced: false,
+            },
+            Event::Reply {
+                owner: 0,
+                req: 0,
+                key: String::new(),
+                result: ReplyResult::Created,
+                created: true,
+                delivered: true,
+            },
+            Event::TimerFired {
+                owner: 0,
+                delivered: true,
+            },
+            Event::Held {
+                owner: 0,
+                until_us: 0,
+            },
+            Event::PhaseChanged {
+                owner: 0,
+                from: String::new(),
+                to: String::new(),
+                epoch: 0,
+            },
+            Event::Acked {
+                owner: 0,
+                tag: 0,
+                op_id: String::new(),
+                outcome: AckOutcome::Committed,
+                seq: None,
+            },
+            Event::Closed {
+                owner: 0,
+                reason: String::new(),
+            },
+            Event::CheckpointSkipped {
+                owner: 0,
+                segment: 0,
+                reason: String::new(),
+            },
+            Event::Crashed {
+                owner: 0,
+                forced: false,
+            },
+            Event::Paused {
+                owner: 0,
+                until_us: 0,
+                forced: false,
+            },
+            Event::Resumed { owner: 0 },
+            Event::OverrideApplied { index: 0 },
+            Event::InvariantBroken {
+                id: 1,
+                detail: String::new(),
+                at: CheckPoint::End,
+            },
+            Event::Quiesced {
+                reason: QuiesceReason::Drained,
+            },
+            Event::Finished {
+                ok: true,
+                hit_step_cap: false,
+            },
+        ];
+        for e in &events {
+            match e {
+                Event::OwnerStarted { .. }
+                | Event::Submitted { .. }
+                | Event::Lost { .. }
+                | Event::ResubmitScheduled { .. }
+                | Event::RequestSent { .. }
+                | Event::Reply { .. }
+                | Event::TimerFired { .. }
+                | Event::Held { .. }
+                | Event::PhaseChanged { .. }
+                | Event::Acked { .. }
+                | Event::Closed { .. }
+                | Event::CheckpointSkipped { .. }
+                | Event::Crashed { .. }
+                | Event::Paused { .. }
+                | Event::Resumed { .. }
+                | Event::OverrideApplied { .. }
+                | Event::InvariantBroken { .. }
+                | Event::Quiesced { .. }
+                | Event::Finished { .. } => {}
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn event_kinds_are_the_serde_tags() {
+        let kinds: Vec<String> = one_of_each()
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(kinds, EVENT_KINDS);
     }
 }

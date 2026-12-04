@@ -9,7 +9,7 @@ use cambiumdb_sim::genome::Genome;
 use cambiumdb_sim::real::{self, simulate, FaultProfile};
 use cambiumdb_sim::scenario::Scenario;
 use cambiumdb_sim::scheduler::SimConfig;
-use cambiumdb_sim::stepping::Run;
+use cambiumdb_sim::stepping::{Run, Stop, StopReason};
 use cambiumdb_sim::storage_model::LatencyProfile;
 
 /// The corpus genomes, listed explicitly so the test needs no filesystem on wasip1.
@@ -108,4 +108,101 @@ fn fingerprints_unchanged_with_recording() {
         let got = format!("{label} {:016x}", run.finish().fingerprint());
         assert_eq!(got, line);
     }
+}
+
+fn fnv1a(hash: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *hash ^= u64::from(*b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn seed42() -> Run {
+    Run::new(Scenario::from_json(r#"{"schema":1,"run":{"seed":42}}"#).unwrap())
+}
+
+/// The event stream of seed 42, as step count, a hash of every step's JSON, and the final
+/// snapshot's length. A mismatch means an event or its JSON moved.
+#[test]
+fn event_stream_matches_golden() {
+    let mut run = seed42();
+    let (mut hash, mut steps) = (0xcbf2_9ce4_8422_2325u64, 0u64);
+    while let Some(step) = run.step() {
+        fnv1a(&mut hash, step.to_json().as_bytes());
+        fnv1a(&mut hash, b"\n");
+        steps += 1;
+    }
+    let actual = format!(
+        "steps {steps}\nevents {hash:016x}\nsnapshot_len {}\n",
+        run.snapshot().to_json().len()
+    );
+    if std::env::var("CAMBIUMDB_BLESS").is_ok_and(|v| v == "1") {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/events-seed42.txt"
+        );
+        std::fs::write(path, &actual).unwrap_or_else(|e| panic!("{path}: {e}"));
+        return;
+    }
+    assert_eq!(actual, include_str!("golden/events-seed42.txt"));
+}
+
+#[test]
+fn json_field_names() {
+    let mut run = seed42();
+    let first = run.step().unwrap().to_json();
+    for want in [
+        r#""kind":"owner_started""#,
+        r#""cause":"initial""#,
+        r#""n":1"#,
+        r#""sim_step""#,
+        r#""now_us""#,
+    ] {
+        assert!(first.contains(want), "{want} missing from {first}");
+    }
+    let snap = run.snapshot().to_json();
+    for want in [
+        r#""schema":1"#,
+        r#""owners""#,
+        r#""log""#,
+        r#""inflight""#,
+        r#""acks""#,
+        r#""invariants""#,
+        r#""overrides""#,
+    ] {
+        assert!(snap.contains(want), "{want} missing from {snap}");
+    }
+}
+
+#[test]
+fn run_until_each_stop() {
+    let (why, last) = seed42().run_until(&Stop::Step(50), 1_000_000);
+    assert_eq!((why, last.unwrap().n), (StopReason::Condition, 50));
+
+    // A seed with crashes: stops at a step that holds one.
+    let mut run = Run::new(
+        Scenario::from_json(r#"{"schema":1,"run":{"seed":3,"crash_rate":0.05}}"#).unwrap(),
+    );
+    let (why, last) = run.run_until(&Stop::Event("crashed".to_owned()), 1_000_000);
+    assert_eq!(why, StopReason::Condition);
+    assert!(last.unwrap().to_json().contains(r#""kind":"crashed""#));
+
+    let (why, last) = seed42().run_until(&Stop::TimeUs(u64::MAX), 1_000_000);
+    assert_eq!(why, StopReason::Finished);
+    assert!(last.is_some());
+
+    let (why, last) = seed42().run_until(&Stop::Step(1_000_000), 10);
+    assert_eq!((why, last.unwrap().n), (StopReason::Budget, 10));
+}
+
+#[test]
+fn stop_from_json() {
+    assert_eq!(Stop::from_json(r#"{"step":5}"#), Ok(Stop::Step(5)));
+    assert_eq!(Stop::from_json(r#"{"time_us":9}"#), Ok(Stop::TimeUs(9)));
+    assert_eq!(
+        Stop::from_json(r#"{"event":"crashed"}"#),
+        Ok(Stop::Event("crashed".to_owned()))
+    );
+    assert!(Stop::from_json(r#"{"event":"nope"}"#).is_err());
+    assert!(Stop::from_json(r#"{"bogus":1}"#).is_err());
 }
