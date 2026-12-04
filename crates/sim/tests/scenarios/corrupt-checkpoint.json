@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "run": { "seed": 1, "faults": "checkpoint-damage", "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0 },
+  "overrides": [
+    { "request": { "class": "ckpt", "op": "put", "nth": 0 }, "force": "corrupt_checkpoint", "byte": 0 }
+  ]
+}

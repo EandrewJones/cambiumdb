@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "run": { "seed": 1, "ops": 12, "crash_rate": 0.0, "pause_rate": 0.0 },
+  "overrides": [
+    { "request": { "class": "log", "op": "put", "nth": 0 }, "force": "lands_but_ambiguous" }
+  ]
+}

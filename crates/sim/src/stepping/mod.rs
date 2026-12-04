@@ -61,10 +61,8 @@ impl Run {
             owner,
             overrides,
         } = scenario;
-        // `Override` has no variants yet.
-        if let Some(o) = overrides.into_iter().next() {
-            match o {}
-        }
+        // Parsed but not yet applied: forcing requests, crashes and pauses comes later.
+        let _ = overrides;
         let instances = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::clone(&instances);
         let sim = Sim::build(

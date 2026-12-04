@@ -5,7 +5,7 @@
 //!
 //! Owners are named by slot index (`owner`): the order they started, 0 first. It is stable for
 //! the whole run and, unlike an epoch, unique.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The version of the JSON the page sees. Appears in every snapshot.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -27,7 +27,7 @@ pub enum StartCause {
 }
 
 /// The kind of a storage request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReqOp {
     Put,
@@ -36,7 +36,7 @@ pub enum ReqOp {
 }
 
 /// What a storage key names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyClass {
     Epoch,
