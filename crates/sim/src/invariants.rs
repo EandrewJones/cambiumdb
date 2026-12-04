@@ -635,7 +635,11 @@ impl Monitor for LogChecker {
         // 3: a segment's blobs are stored before its put is even issued, so a crash between
         // the two can never leave a segment pointing at a missing blob.
         let seg = decode_segment(stored).ok();
-        let seg_slot = seg.as_ref().map_or(SegNo(0), |s| s.header.segment);
+        let seg_slot = match &seg {
+            Some(s) => s.header.segment,
+            // An undecodable object has no blob references to check.
+            None => SegNo(0),
+        };
         for e in seg.iter().flat_map(|s| &s.entries) {
             for u in e.updates.values() {
                 if let LoggedUpdate::Put {

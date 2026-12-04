@@ -306,18 +306,33 @@ fn summary_lists_pinned_and_written_blobs() {
             h(12),
         ),
     ];
+    let mut segs = segs;
+    // Segment 3 overwrites c with an inline put: its blob leaves pinned_blobs.
+    segs.push((
+        seg(
+            3,
+            5,
+            5,
+            h(12),
+            vec![committed(5, 5, vec![("c", put(0..3))])],
+        ),
+        h(13),
+    ));
+    let before = replay(None, segs[..2].to_vec()).unwrap();
+    assert_eq!(
+        before.pinned_blobs(),
+        vec![(SegNo(1), h(0xa1)), (SegNo(2), h(0xa3))]
+    );
     let idx = replay(None, segs).unwrap();
-    // Live: a -> (2, a3), c -> (1, a1). b was deleted; a's first blob was overwritten.
+    // Live: a -> (2, a3). c -> (1, a1) was replaced inline; b was deleted; a's first blob was
+    // overwritten. blobs_written still lists everything the segments wrote.
     let written = vec![
         (SegNo(1), h(0xa1)),
         (SegNo(1), h(0xb2)),
         (SegNo(2), h(0xa3)),
     ];
     let s = idx.summary([9; 32], SegNo(0), written.clone());
-    assert_eq!(
-        s.pinned_blobs,
-        vec![(SegNo(1), h(0xa1)), (SegNo(2), h(0xa3))]
-    );
+    assert_eq!(s.pinned_blobs, vec![(SegNo(2), h(0xa3))]);
     assert_eq!(s.blobs_written, written);
 }
 
