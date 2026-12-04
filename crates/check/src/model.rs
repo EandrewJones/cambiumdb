@@ -196,7 +196,7 @@ fn path(s: &str) -> Path {
 /// outcome depends on the order they commit in. The last submission resubmits op 0.
 fn submission(bounds: &Bounds, i: u8) -> Op {
     let n = if i == bounds.ops { 0 } else { i };
-    let mut op_id = [0u8; 16];
+    let mut op_id = [0u8; 10];
     op_id[0] = n + 1;
     let mut requirements = BTreeMap::new();
     if n > 0 {
@@ -207,7 +207,7 @@ fn submission(bounds: &Bounds, i: u8) -> Op {
         metadata: BTreeMap::new(),
     };
     Op {
-        op_id: OpId(op_id),
+        op_id: OpId::new(0, op_id),
         origin: "c".into(),
         requirements,
         updates: BTreeMap::from([(path("a"), update)]),
@@ -278,7 +278,7 @@ impl State {
             match out {
                 Output::Storage { req, request } => s.outstanding.push((req, request)),
                 Output::Ack { tag, outcome } => s.acks.push(Ack {
-                    op_id: OpId(tag_op_id(tag)),
+                    op_id: OpId::new(0, tag_op_id(tag)),
                     outcome,
                     after_fenced: s.fenced,
                 }),
@@ -329,17 +329,17 @@ impl State {
 
 /// The op id an ack is for, read back from its tag (see [`tag_for`]), so acks record op ids
 /// and the properties need nothing but the state.
-fn tag_op_id(tag: ClientTag) -> [u8; 16] {
-    let mut id = [0u8; 16];
+fn tag_op_id(tag: ClientTag) -> [u8; 10] {
+    let mut id = [0u8; 10];
     id[0] = (tag.0 >> 8) as u8;
     id
 }
 
-/// Submission `i`'s tag: its op id's first byte (`n + 1` for op `n`; the rest is zero) in bits
+/// Submission `i`'s tag: its op id's first random byte (`n + 1` for op `n`; the rest is zero) in bits
 /// 8-15, and `i` in bits 0-7, so every submission has its own tag.
 fn tag_for(bounds: &Bounds, i: u8) -> ClientTag {
     let op = submission(bounds, i);
-    ClientTag((u64::from(op.op_id.0[0]) << 8) | u64::from(i))
+    ClientTag((u64::from(op.op_id.0[6]) << 8) | u64::from(i))
 }
 
 impl OwnerModel {

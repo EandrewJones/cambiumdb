@@ -285,6 +285,7 @@ impl Owner {
             batch: self.batch_counter,
         };
         let (ns, epoch) = (self.ns.clone(), self.epoch);
+        let expiry_cutoff_ms = self.index.expiry_cutoff_ms();
         let Some(st) = self.serving_mut() else {
             return;
         };
@@ -359,6 +360,8 @@ impl Owner {
                 first_seq,
                 last_seq: Seq(seq),
                 prev_hash,
+                // The index's current cutoff for now; the freeze-time rule replaces this.
+                expiry_cutoff_ms,
             },
             entries,
         };

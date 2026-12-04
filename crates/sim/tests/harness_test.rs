@@ -175,7 +175,7 @@ fn mock_machine_wakeups_fire_in_time_order() {
 
 fn blank_op() -> Op {
     Op {
-        op_id: OpId([0; 16]),
+        op_id: OpId::new(0, [0; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),
@@ -305,8 +305,10 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
         FaultProfile::Standard,
     );
     let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
-    // Pinned from the parent commit ae24ba0, before the fault existed:
-    // `cargo run -p cambiumdb-sim -- replay --seed 7` printed "steps 247, trace 30".
-    assert_eq!(run.report.steps, 247);
-    assert_eq!(run.report.trace_len, 30);
+    // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 315, trace 72") after
+    // the format-v3 change (time-embedded op ids shift the workload's ids and the encoded sizes).
+    // It was "steps 247, trace 30" before the corrupt-checkpoint fault existed; what this test
+    // guards is that the fault stays off in the standard profile, not the exact numbers.
+    assert_eq!(run.report.steps, 315);
+    assert_eq!(run.report.trace_len, 72);
 }

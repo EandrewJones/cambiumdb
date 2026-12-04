@@ -10,7 +10,30 @@ fn p(s: &str) -> Path {
     Path::new(s).unwrap()
 }
 fn oid(n: u8) -> OpId {
-    OpId([n; 16])
+    OpId::new(0, [n; 10])
+}
+fn at(t: u64, n: u8) -> OpId {
+    OpId::new(t, [n; 10])
+}
+fn committed_at(id: OpId, seq: u64) -> LogEntry {
+    LogEntry {
+        op_id: id,
+        origin: "t".into(),
+        status: LogStatus::Committed { seq: Seq(seq) },
+        updates: BTreeMap::from([(p("a"), put(0..1))]),
+        reads: BTreeMap::new(),
+    }
+}
+/// Segment `no` committing one entry per id (seqs follow `first`), declaring `cutoff`.
+fn seg_cut(no: u64, first: u64, ids: &[OpId], cutoff: u64) -> Segment {
+    let entries: Vec<LogEntry> = ids
+        .iter()
+        .zip(first..)
+        .map(|(id, seq)| committed_at(*id, seq))
+        .collect();
+    let mut s = seg(no, first, first + ids.len() as u64 - 1, [0; 32], entries);
+    s.header.expiry_cutoff_ms = cutoff;
+    s
 }
 fn put(range: std::ops::Range<u32>) -> LoggedUpdate {
     LoggedUpdate::Put {
@@ -44,6 +67,7 @@ fn seg(no: u64, first: u64, last: u64, prev: [u8; 32], entries: Vec<LogEntry>) -
             first_seq: Seq(first),
             last_seq: Seq(last),
             prev_hash: prev,
+            expiry_cutoff_ms: 0,
         },
         entries,
     }
@@ -359,4 +383,70 @@ fn apply_copies_inline_crc_into_location() {
         Location::Inline { crc32c, .. } => assert_eq!(*crc32c, 0xdead_beef),
         other => panic!("expected inline location, got {other:?}"),
     }
+}
+
+#[test]
+fn cutoff_never_decreases() {
+    let mut idx = Index::empty();
+    idx.apply_segment(&seg_cut(1, 1, &[at(20, 1)], 10)).unwrap();
+    assert_eq!(idx.expiry_cutoff_ms(), 10);
+    idx.apply_segment(&seg_cut(2, 2, &[at(20, 2)], 5)).unwrap();
+    assert_eq!(idx.expiry_cutoff_ms(), 10);
+}
+
+#[test]
+fn prunes_outcomes_below_cutoff() {
+    let mut idx = Index::empty();
+    idx.apply_segment(&seg_cut(1, 1, &[at(1, 1), at(5, 2), at(9, 3)], 0))
+        .unwrap();
+    assert_eq!(idx.outcomes().len(), 3);
+    // A raised cutoff with no new entries (a fence) prunes too.
+    let mut fence = seg(2, 4, 3, [0; 32], vec![]);
+    fence.header.expiry_cutoff_ms = 6;
+    idx.apply_segment(&fence).unwrap();
+    assert_eq!(
+        idx.outcomes().keys().copied().collect::<Vec<_>>(),
+        [at(9, 3)]
+    );
+    // The cutoff itself is kept: only strictly older ids go.
+    let mut idx = Index::empty();
+    idx.apply_segment(&seg_cut(1, 1, &[at(5, 1), at(6, 2)], 6))
+        .unwrap();
+    assert_eq!(
+        idx.outcomes().keys().copied().collect::<Vec<_>>(),
+        [at(6, 2)]
+    );
+}
+
+#[test]
+fn rejects_expired_id_in_log() {
+    let mut idx = Index::empty();
+    idx.apply_segment(&seg_cut(1, 1, &[at(9, 1)], 6)).unwrap();
+    let before = idx.clone();
+    let err = idx
+        .apply_segment(&seg_cut(2, 2, &[at(3, 2)], 6))
+        .unwrap_err();
+    assert_eq!(err.reason, "expired op_id in log");
+    assert_eq!(idx, before);
+}
+
+#[test]
+fn same_segment_old_id_allowed() {
+    let mut idx = Index::empty();
+    idx.apply_segment(&seg_cut(1, 1, &[at(3, 1), at(9, 2)], 6))
+        .unwrap();
+    assert_eq!(
+        idx.outcomes().keys().copied().collect::<Vec<_>>(),
+        [at(9, 2)]
+    );
+    assert_eq!(idx.last_seq(), Seq(2));
+}
+
+#[test]
+fn checkpoint_carries_cutoff() {
+    let mut idx = Index::empty();
+    idx.apply_segment(&seg_cut(1, 1, &[at(9, 1)], 6)).unwrap();
+    let back = Index::from_checkpoint(&idx.to_checkpoint(&ns()));
+    assert_eq!(back.expiry_cutoff_ms(), 6);
+    assert_eq!(back, idx);
 }

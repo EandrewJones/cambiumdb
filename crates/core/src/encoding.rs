@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 const SEG_MAGIC: &[u8; 4] = b"CDBL";
 const CKPT_MAGIC: &[u8; 4] = b"CDBC";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// magic + version + crc
 const PREFIX: usize = 9;
 

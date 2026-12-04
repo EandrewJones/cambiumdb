@@ -543,7 +543,7 @@ fn submit_during_recovery_is_acked_not_committed_on_close() {
     let mut owner = s.start(cfg(), &ns(), US);
     assert_eq!(owner.phase_name(), "claim_epoch");
     let op = Op {
-        op_id: OpId([3; 16]),
+        op_id: OpId::new(0, [3; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::from([(path("a"), Update::Delete)]),
@@ -575,7 +575,7 @@ fn submit_after_close_is_acked_not_committed_at_once() {
     let mut owner = s.start(cfg(), &ns(), US);
     assert_eq!(owner.phase_name(), "closed");
     let op = Op {
-        op_id: OpId([4; 16]),
+        op_id: OpId::new(0, [4; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::from([(path("a"), Update::Delete)]),
@@ -922,10 +922,10 @@ fn valid_checkpoint_with_wrong_chain_still_closes_corrupt() {
 }
 
 fn put_op(n: u32) -> Op {
-    let mut id = [0xC0; 16];
+    let mut id = [0xC0; 10];
     id[..4].copy_from_slice(&n.to_le_bytes());
     Op {
-        op_id: OpId(id),
+        op_id: OpId::new(0, id),
         origin: "test".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::from([(

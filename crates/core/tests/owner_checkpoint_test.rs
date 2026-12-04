@@ -25,9 +25,9 @@ fn cfgf(every: u64) -> OwnerConfig {
 }
 
 fn oid(n: u32) -> OpId {
-    let mut id = [0xB0; 16];
+    let mut id = [0xB0; 10];
     id[..4].copy_from_slice(&n.to_le_bytes());
-    OpId(id)
+    OpId::new(0, id)
 }
 
 fn put_op(n: u32, p: &str, content: &[u8]) -> Op {

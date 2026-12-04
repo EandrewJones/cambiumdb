@@ -22,7 +22,7 @@ fn seq() -> impl Strategy<Value = Seq> {
     any::<u64>().prop_map(Seq)
 }
 
-fn op_id() -> impl Strategy<Value = OpId> {
+pub fn op_id() -> impl Strategy<Value = OpId> {
     any::<[u8; 16]>().prop_map(OpId)
 }
 
@@ -137,6 +137,7 @@ pub fn segment() -> impl Strategy<Value = Segment> {
         seq(),
         any::<[u8; 32]>(),
         vec(log_entry(), 0..=5),
+        any::<u64>(),
     )
         .prop_map(
             |(
@@ -148,6 +149,7 @@ pub fn segment() -> impl Strategy<Value = Segment> {
                 last_seq,
                 prev_hash,
                 entries,
+                expiry_cutoff_ms,
             )| {
                 Segment {
                     header: SegmentHeader {
@@ -161,6 +163,7 @@ pub fn segment() -> impl Strategy<Value = Segment> {
                         first_seq,
                         last_seq,
                         prev_hash,
+                        expiry_cutoff_ms,
                     },
                     entries,
                 }
@@ -211,9 +214,19 @@ pub fn checkpoint() -> impl Strategy<Value = Checkpoint> {
         any::<u64>(),
         btree_map(path(), entry(), 0..=6),
         btree_map(op_id(), outcome(), 0..=5),
+        any::<u64>(),
     )
         .prop_map(
-            |(namespace, segment, last_seq, last_hash, epoch, entries, outcomes)| Checkpoint {
+            |(
+                namespace,
+                segment,
+                last_seq,
+                last_hash,
+                epoch,
+                entries,
+                outcomes,
+                expiry_cutoff_ms,
+            )| Checkpoint {
                 namespace,
                 segment: SegNo(segment),
                 last_seq,
@@ -221,6 +234,7 @@ pub fn checkpoint() -> impl Strategy<Value = Checkpoint> {
                 epoch: Epoch(epoch),
                 entries,
                 outcomes,
+                expiry_cutoff_ms,
             },
         )
 }

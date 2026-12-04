@@ -202,10 +202,10 @@ async fn open_submit_read_round_trip() {
     assert!(matches!(err, SubmitError::Invalid(_)), "{err:?}");
 
     // A supplied op_id is used, and outcome() finds it.
-    let id = OpId([9; 16]);
+    let id = OpId::new(0, [9; 10]);
     let out = ns.submit(put("c", b"x").op_id(id)).await.unwrap();
     assert_eq!(ns.outcome(id).await.unwrap(), Some(out));
-    assert_eq!(ns.outcome(OpId([1; 16])).await.unwrap(), None);
+    assert_eq!(ns.outcome(OpId::new(0, [1; 10])).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -244,7 +244,7 @@ async fn txn_records_reads_into_op() {
 async fn conflict_outcome_names_failed_path() {
     let (engine, _) = engine();
     let ns = engine.open("conflict").await.unwrap();
-    let id = OpId([3; 16]);
+    let id = OpId::new(0, [3; 10]);
     let out = ns
         .submit(
             put("x", b"v")
@@ -367,7 +367,7 @@ async fn state_at_returns_past_value_after_overwrite() {
 async fn reopen_after_drop_recovers_state() {
     let (engine, _) = engine();
     let ns = engine.open("durable").await.unwrap();
-    let id = OpId([5; 16]);
+    let id = OpId::new(0, [5; 10]);
     let out = ns.submit(put("k", b"kept").op_id(id)).await.unwrap();
     drop(ns);
 
@@ -413,7 +413,7 @@ async fn closed_namespace_rejects_submit() {
         panic!("expected Closed, got {err:?}");
     };
     assert_eq!(c.reason, ClosedBy::Owner(CloseReason::Fenced));
-    assert!(first.outcome(OpId([1; 16])).await.is_err());
+    assert!(first.outcome(OpId::new(0, [1; 10])).await.is_err());
 
     // The second owner is unaffected.
     assert_eq!(

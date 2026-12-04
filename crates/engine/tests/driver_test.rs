@@ -69,7 +69,7 @@ fn put(n: u8) -> StorageRequest {
 
 fn op(n: u8) -> Op {
     Op {
-        op_id: OpId([n; 16]),
+        op_id: OpId::new(0, [n; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),

@@ -96,13 +96,13 @@ pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
             // Malformed: no updates. Admission must reject it and never log it.
             updates.clear();
         }
-        let mut id = [0u8; 16];
+        let mut id = [0u8; 10];
         rng.fill_bytes(&mut id);
         out.push(Submission {
             at,
             tag,
             op: Op {
-                op_id: OpId(id),
+                op_id: OpId::new(0, id),
                 origin: format!("client-{client}"),
                 requirements,
                 updates,

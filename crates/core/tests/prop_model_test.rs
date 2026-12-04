@@ -32,6 +32,10 @@ struct ModelEntry {
 struct Model {
     paths: BTreeMap<Path, ModelEntry>,
     last_seq: u64,
+    /// The expiry rule, written out naively: the max of every segment's cutoff, and every
+    /// outcome older than it is dropped once its segment is applied.
+    cutoff: u64,
+    outcomes: BTreeMap<OpId, Outcome>,
 }
 
 impl Model {
@@ -127,14 +131,14 @@ struct Built {
     model: Model,
     /// Each segment with its hash and its encoded bytes.
     segments: Vec<(Segment, [u8; 32], Bytes)>,
-    statuses: Vec<(OpId, LogStatus)>,
 }
 
 /// Runs `ops` through the model and packs the resulting log entries into chained segments of
-/// the given sizes (cycled), each encoded so its inline ranges and hash are real.
-fn build(ns: &Namespace, ops: &[Op], sizes: &[usize]) -> Built {
+/// the given sizes (cycled), each encoded so its inline ranges and hash are real. Segment `i`
+/// declares `cutoffs[i % len]` as its expiry cutoff (none: 0). An op older than the cutoff in
+/// force before its segment has its id time raised to it, as the log check requires.
+fn build(ns: &Namespace, ops: &[Op], sizes: &[usize], cutoffs: &[u64]) -> Built {
     let mut model = Model::default();
-    let mut statuses = Vec::new();
     let mut segments = Vec::new();
     let mut prev = [0u8; 32];
     let mut rest = ops;
@@ -148,9 +152,23 @@ fn build(ns: &Namespace, ops: &[Op], sizes: &[usize]) -> Built {
             .iter()
             .map(|op| {
                 let status = model.apply(op);
-                statuses.push((op.op_id, status.clone()));
+                let mut op_id = op.op_id;
+                if op_id.unix_ms() < model.cutoff {
+                    let mut random = [0u8; 10];
+                    random.copy_from_slice(&op_id.0[6..]);
+                    op_id = OpId::new(model.cutoff, random);
+                }
+                model.outcomes.insert(
+                    op_id,
+                    match &status {
+                        LogStatus::Committed { seq } => Outcome::Committed { seq: *seq },
+                        LogStatus::Rejected { record } => Outcome::Conflict {
+                            record: record.clone(),
+                        },
+                    },
+                );
                 LogEntry {
-                    op_id: op.op_id,
+                    op_id,
                     origin: op.origin.clone(),
                     status,
                     // Rejected entries carry their updates too; replay must ignore them.
@@ -163,6 +181,7 @@ fn build(ns: &Namespace, ops: &[Op], sizes: &[usize]) -> Built {
                 }
             })
             .collect();
+        let cutoff = cutoffs.get(i % cutoffs.len().max(1)).copied().unwrap_or(0);
         let seg = Segment {
             header: SegmentHeader {
                 namespace: ns.clone(),
@@ -175,20 +194,20 @@ fn build(ns: &Namespace, ops: &[Op], sizes: &[usize]) -> Built {
                 first_seq: Seq(first_seq),
                 last_seq: Seq(model.last_seq),
                 prev_hash: prev,
+                expiry_cutoff_ms: cutoff,
             },
             entries,
         };
+        model.cutoff = model.cutoff.max(cutoff);
+        let keep = model.outcomes.split_off(&OpId::min_at(model.cutoff));
+        model.outcomes = keep;
         let (bytes, filled) = encode_segment_filled(&seg);
         let hash = segment_hash(&bytes);
         prev = hash;
         segments.push((filled, hash, bytes));
         i += 1;
     }
-    Built {
-        model,
-        segments,
-        statuses,
-    }
+    Built { model, segments }
 }
 
 fn assert_agrees(index: &Index, built: &Built) -> Result<(), TestCaseError> {
@@ -214,15 +233,8 @@ fn assert_agrees(index: &Index, built: &Built) -> Result<(), TestCaseError> {
             prop_assert_eq!(&seg_bytes[r.start as usize..r.end as usize], &e.content[..]);
         }
     }
-    for (id, status) in &built.statuses {
-        let want = match status {
-            LogStatus::Committed { seq } => Outcome::Committed { seq: *seq },
-            LogStatus::Rejected { record } => Outcome::Conflict {
-                record: record.clone(),
-            },
-        };
-        prop_assert_eq!(index.outcomes().get(id), Some(&want));
-    }
+    prop_assert_eq!(index.expiry_cutoff_ms(), model.cutoff);
+    prop_assert_eq!(index.outcomes(), &model.outcomes);
     Ok(())
 }
 
@@ -245,11 +257,11 @@ fn replay_matches_naive_model() {
     runner
         .run(&strategy, |(ops, sizes, cut)| {
             let ns = Namespace::new("n").unwrap();
-            let built = build(&ns, &ops, &sizes);
-            for (_, s) in &built.statuses {
-                match s {
-                    LogStatus::Committed { .. } => committed.fetch_add(1, Ordering::Relaxed),
-                    LogStatus::Rejected { .. } => rejected.fetch_add(1, Ordering::Relaxed),
+            let built = build(&ns, &ops, &sizes, &[]);
+            for o in built.model.outcomes.values() {
+                match o {
+                    Outcome::Committed { .. } => committed.fetch_add(1, Ordering::Relaxed),
+                    _ => rejected.fetch_add(1, Ordering::Relaxed),
                 };
             }
             let chain = || built.segments.iter().map(|(s, h, _)| (s.clone(), *h));
@@ -274,6 +286,55 @@ fn replay_matches_naive_model() {
         c * 5 >= total && r * 5 >= total,
         "outcome mix too lopsided: {c} committed, {r} rejected"
     );
+}
+
+/// Same log, but every segment declares an expiry cutoff (not monotone) and op ids carry small
+/// times, so most cutoffs prune something. Replay, with and without a checkpoint in the middle,
+/// must match the naive model's outcomes and cutoff.
+#[test]
+fn replay_with_cutoffs_agrees_with_model() {
+    let pruned = AtomicUsize::new(0);
+    let kept = AtomicUsize::new(0);
+    let strategy = (
+        proptest::collection::vec(op(), 1..=30),
+        proptest::collection::vec(1usize..=4, 1..=4),
+        proptest::collection::vec(0u64..40, 1..=4),
+        any::<prop::sample::Index>(),
+    );
+    let mut runner = TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(0x5eed_c0f5),
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&strategy, |(mut ops, sizes, cutoffs, cut)| {
+            for op in &mut ops {
+                let mut random = [0u8; 10];
+                random.copy_from_slice(&op.op_id.0[6..]);
+                op.op_id = OpId::new(op.op_id.unix_ms() % 40, random);
+            }
+            let ns = Namespace::new("n").unwrap();
+            let built = build(&ns, &ops, &sizes, &cutoffs);
+            let kept_n = built.model.outcomes.len();
+            kept.fetch_add(kept_n, Ordering::Relaxed);
+            pruned.fetch_add(ops.len().saturating_sub(kept_n), Ordering::Relaxed);
+            let chain = || built.segments.iter().map(|(s, h, _)| (s.clone(), *h));
+            let full = replay(None, chain()).map_err(|e| TestCaseError::fail(e.reason))?;
+            assert_agrees(&full, &built)?;
+
+            let k = cut.index(built.segments.len() + 1);
+            let head = replay(None, chain().take(k)).map_err(|e| TestCaseError::fail(e.reason))?;
+            let ck = decode_checkpoint(&encode_checkpoint(&head.to_checkpoint(&ns)))
+                .map_err(|e| TestCaseError::fail(e.reason))?;
+            let resumed =
+                replay(Some(ck), chain().skip(k)).map_err(|e| TestCaseError::fail(e.reason))?;
+            prop_assert_eq!(&resumed, &full);
+            Ok(())
+        })
+        .unwrap();
+    // The property must exercise both sides: outcomes kept and outcomes dropped.
+    assert!(kept.into_inner() > 0, "no outcome ever survived");
+    assert!(pruned.into_inner() > 0, "no outcome was ever pruned");
 }
 
 proptest! {
@@ -311,6 +372,7 @@ proptest! {
                 epoch: Epoch(0),
                 entries,
                 outcomes: BTreeMap::new(),
+                expiry_cutoff_ms: 0,
             });
             let reqs = [
                 Requirement::Absent,

@@ -135,7 +135,7 @@ fn open_error(reason: ClosedBy) -> OpenError {
 }
 
 fn random_op_id() -> OpId {
-    OpId(rand::random())
+    OpId::new(0, rand::random())
 }
 
 fn check_metadata(metadata: &Metadata) -> Result<(), NameError> {

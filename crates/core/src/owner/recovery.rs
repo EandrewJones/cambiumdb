@@ -429,6 +429,7 @@ impl Owner {
                 first_seq: Seq(self.index.last_seq().0 + 1),
                 last_seq: self.index.last_seq(),
                 prev_hash: self.index.last_hash(),
+                expiry_cutoff_ms: self.index.expiry_cutoff_ms(),
             },
             entries: Vec::new(),
         };

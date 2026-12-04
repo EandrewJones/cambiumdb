@@ -398,10 +398,10 @@ pub fn build_next(
         .iter()
         .map(|(o, p, c)| {
             seq += 1;
-            let mut id = [*o; 16];
+            let mut id = [*o; 10];
             id[..8].copy_from_slice(&op_salt.to_le_bytes());
             LogEntry {
-                op_id: OpId(id),
+                op_id: OpId::new(0, id),
                 origin: "test".into(),
                 status: LogStatus::Committed { seq: Seq(seq) },
                 updates: BTreeMap::from([(
@@ -431,6 +431,7 @@ pub fn build_next(
             first_seq: Seq(last_seq + 1),
             last_seq: Seq(seq),
             prev_hash,
+            expiry_cutoff_ms: 0,
         },
         entries,
     };

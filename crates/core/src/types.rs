@@ -37,6 +37,29 @@ id_newtype! {
     ClientTag(u64);
 }
 
+impl OpId {
+    /// Bytes 0..6 hold `unix_ms` big-endian (48 bits), bytes 6..16 the random part, so
+    /// ids order by time.
+    pub fn new(unix_ms: u64, random: [u8; 10]) -> OpId {
+        debug_assert!(unix_ms < 1 << 48, "unix_ms must fit in 48 bits");
+        let mut b = [0u8; 16];
+        b[..6].copy_from_slice(&unix_ms.to_be_bytes()[2..]);
+        b[6..].copy_from_slice(&random);
+        OpId(b)
+    }
+
+    pub fn unix_ms(&self) -> u64 {
+        let mut t = [0u8; 8];
+        t[2..].copy_from_slice(&self.0[..6]);
+        u64::from_be_bytes(t)
+    }
+
+    /// The smallest id with the given time.
+    pub fn min_at(unix_ms: u64) -> OpId {
+        OpId::new(unix_ms, [0; 10])
+    }
+}
+
 /// `[a-z0-9._-]`, 1..=128 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -248,6 +271,9 @@ pub struct SegmentHeader {
     pub first_seq: Seq,
     pub last_seq: Seq,
     pub prev_hash: [u8; 32],
+    /// Op ids older than this (Unix ms) are no longer remembered. Raised, never lowered, by
+    /// replay.
+    pub expiry_cutoff_ms: u64,
 }
 
 /// A fence segment has no entries.
@@ -266,6 +292,8 @@ pub struct Checkpoint {
     pub epoch: Epoch,
     pub entries: BTreeMap<Path, Entry>,
     pub outcomes: BTreeMap<OpId, Outcome>,
+    /// See `SegmentHeader::expiry_cutoff_ms`.
+    pub expiry_cutoff_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -55,7 +55,7 @@ fn owner_config_defaults_match_spec() {
 #[test]
 fn op_validate_rejects_metadata_over_4kib() {
     let mut op = Op {
-        op_id: OpId([0; 16]),
+        op_id: OpId::new(0, [0; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),
@@ -76,7 +76,7 @@ fn op_validate_rejects_metadata_over_4kib() {
 #[test]
 fn op_validate_rejects_empty_updates() {
     let op = Op {
-        op_id: OpId([0; 16]),
+        op_id: OpId::new(0, [0; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),

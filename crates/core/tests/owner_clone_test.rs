@@ -10,10 +10,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use support::*;
 
 fn put_op(n: u32) -> Op {
-    let mut id = [0xD0; 16];
+    let mut id = [0xD0; 10];
     id[..4].copy_from_slice(&n.to_le_bytes());
     Op {
-        op_id: OpId(id),
+        op_id: OpId::new(0, id),
         origin: "test".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::from([(

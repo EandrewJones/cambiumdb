@@ -16,6 +16,8 @@ pub struct Index {
     last_segment: SegNo,
     last_hash: [u8; 32],
     epoch_seen_max: Epoch,
+    /// Unix ms; outcomes with an older op id are forgotten. Never decreases.
+    expiry_cutoff_ms: u64,
 }
 
 fn corrupt(reason: impl Into<String>) -> CorruptError {
@@ -33,6 +35,7 @@ impl Index {
             last_segment: SegNo(0),
             last_hash: [0; 32],
             epoch_seen_max: Epoch(0),
+            expiry_cutoff_ms: 0,
         }
     }
 
@@ -44,6 +47,7 @@ impl Index {
             last_segment: c.segment,
             last_hash: c.last_hash,
             epoch_seen_max: c.epoch,
+            expiry_cutoff_ms: c.expiry_cutoff_ms,
         }
     }
 
@@ -56,6 +60,7 @@ impl Index {
             epoch: self.epoch_seen_max,
             entries: self.entries.clone(),
             outcomes: self.outcomes.clone(),
+            expiry_cutoff_ms: self.expiry_cutoff_ms,
         }
     }
 
@@ -108,6 +113,9 @@ impl Index {
         let mut next = h.first_seq.0;
         let mut seen = std::collections::BTreeSet::new();
         for e in &seg.entries {
+            if e.op_id.unix_ms() < self.expiry_cutoff_ms {
+                return Err(corrupt("expired op_id in log"));
+            }
             if self.outcomes.contains_key(&e.op_id) || !seen.insert(e.op_id) {
                 return Err(corrupt("duplicate op_id in log"));
             }
@@ -151,6 +159,10 @@ impl Index {
         self.last_seq = h.last_seq;
         self.last_segment = h.segment;
         self.epoch_seen_max = self.epoch_seen_max.max(h.epoch);
+        self.expiry_cutoff_ms = self.expiry_cutoff_ms.max(h.expiry_cutoff_ms);
+        self.outcomes = self
+            .outcomes
+            .split_off(&OpId::min_at(self.expiry_cutoff_ms));
         Ok(())
     }
 
@@ -180,6 +192,9 @@ impl Index {
     }
     pub fn epoch_seen_max(&self) -> Epoch {
         self.epoch_seen_max
+    }
+    pub fn expiry_cutoff_ms(&self) -> u64 {
+        self.expiry_cutoff_ms
     }
     pub fn outcomes(&self) -> &BTreeMap<OpId, Outcome> {
         &self.outcomes
