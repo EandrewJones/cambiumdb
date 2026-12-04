@@ -173,6 +173,7 @@ impl Tail {
 
     /// `seg` was applied to an index: note its blob refs.
     pub(crate) fn applied(&mut self, seg: &Segment) {
+        let mut seen = std::collections::BTreeSet::new();
         for e in &seg.entries {
             for u in e.updates.values() {
                 if let LoggedUpdate::Put {
@@ -180,7 +181,10 @@ impl Tail {
                     ..
                 } = u
                 {
-                    self.blobs.push((seg.header.segment, *hash));
+                    // One batch stores identical content once.
+                    if seen.insert(*hash) {
+                        self.blobs.push((seg.header.segment, *hash));
+                    }
                 }
             }
         }

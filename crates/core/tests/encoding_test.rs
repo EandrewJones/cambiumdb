@@ -215,7 +215,10 @@ fn keys_are_zero_padded_to_20_digits() {
     assert!(k.as_str().starts_with(keys::log_prefix(&ns()).as_str()));
     assert_eq!(keys::epoch_prefix(&ns()).as_str(), "ns/ns1/epoch/");
     assert_eq!(keys::ckpt_prefix(&ns()).as_str(), "ns/ns1/ckpt/");
-    assert_eq!(keys::parse_number(&keys::blob(&ns(), &[0; 32])), None);
+    assert_eq!(
+        keys::parse_number(&keys::blob(&ns(), SegNo(1), &[0; 32])),
+        None
+    );
 }
 
 #[test]
@@ -223,8 +226,12 @@ fn blob_key_is_lowercase_hex() {
     let mut h = [0u8; 32];
     h[0] = 0xAB;
     h[31] = 0x0F;
-    let k = keys::blob(&ns(), &h);
-    assert_eq!(k.as_str(), format!("ns/ns1/blob/ab{}0f", "00".repeat(30)));
+    let k = keys::blob(&ns(), SegNo(7), &h);
+    assert_eq!(
+        k.as_str(),
+        format!("ns/ns1/blob/00000000000000000007/ab{}0f", "00".repeat(30))
+    );
+    assert_eq!(keys::parse_blob(&k), Some((SegNo(7), h)));
 }
 
 #[test]

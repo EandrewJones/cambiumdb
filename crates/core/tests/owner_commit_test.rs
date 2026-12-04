@@ -574,7 +574,7 @@ fn large_update_writes_blob_before_segment() {
     let big = vec![0xB1; threshold + 1];
     let edge = vec![0xE6; threshold];
     let hash = sha(&big);
-    let blob_key = keys::blob(&ns(), &hash);
+    let blob_key = keys::blob(&ns(), SegNo(2), &hash);
     let bk = blob_key.clone();
     s.on(move |r| is_put_to(r, &bk), Action::Hold);
 
@@ -628,7 +628,10 @@ fn large_update_writes_blob_before_segment() {
     let idx = owner.index();
     assert_eq!(
         idx.get(&path("big")).unwrap().location,
-        Location::Blob { hash }
+        Location::Blob {
+            segment: SegNo(2),
+            hash
+        }
     );
     assert_eq!(idx.get(&path("big")).unwrap().size, big.len() as u64);
     assert_eq!(read_entry(&s, &owner, "big"), Bytes::from(big.clone()));
@@ -637,10 +640,58 @@ fn large_update_writes_blob_before_segment() {
 }
 
 #[test]
+fn owner_puts_blob_under_inflight_slot() {
+    let (mut s, mut owner) = serving();
+    let big = vec![0x5A; cfg().inline_threshold as usize + 1];
+    commit(&mut s, &mut owner, put_op(1, "big", &big), 1);
+    assert_eq!(s.closed, None);
+    let blob_key = keys::blob(&ns(), SegNo(2), &sha(&big));
+    assert!(
+        blob_key
+            .as_str()
+            .starts_with("ns/ws/blob/00000000000000000002/"),
+        "{}",
+        blob_key.as_str()
+    );
+    assert_eq!(s.objects[&blob_key], Bytes::from(big));
+}
+
+#[test]
+fn same_content_two_batches_two_blobs() {
+    let (mut s, mut owner) = serving();
+    let big = vec![0x77; cfg().inline_threshold as usize + 1];
+    commit(&mut s, &mut owner, put_op(1, "a", &big), 1);
+    commit(&mut s, &mut owner, put_op(2, "b", &big), 2);
+    assert_eq!(s.closed, None);
+    let (k2, k3) = (
+        keys::blob(&ns(), SegNo(2), &sha(&big)),
+        keys::blob(&ns(), SegNo(3), &sha(&big)),
+    );
+    assert!(s.objects.contains_key(&k2) && s.objects.contains_key(&k3));
+    assert_eq!(s.count_issued(|r| is_put_to(r, &k2)), 1);
+    assert_eq!(s.count_issued(|r| is_put_to(r, &k3)), 1);
+    let idx = owner.index();
+    assert_eq!(
+        idx.get(&path("a")).unwrap().location,
+        Location::Blob {
+            segment: SegNo(2),
+            hash: sha(&big)
+        }
+    );
+    assert_eq!(
+        idx.get(&path("b")).unwrap().location,
+        Location::Blob {
+            segment: SegNo(3),
+            hash: sha(&big)
+        }
+    );
+}
+
+#[test]
 fn transient_blob_put_is_retried_after_backoff() {
     let (mut s, mut owner) = serving();
     let big = vec![1u8; cfg().inline_threshold as usize + 1];
-    let blob_key = keys::blob(&ns(), &sha(&big));
+    let blob_key = keys::blob(&ns(), SegNo(2), &sha(&big));
     let bk = blob_key.clone();
     s.on(
         move |r| is_put_to(r, &bk),
@@ -744,7 +795,7 @@ fn orphan_blob_then_resubmit_commits() {
     let mut s = ScriptedStorage::new();
     let mut first = s.start(cfg(), &ns(), US);
     let big = vec![0x0B; cfg().inline_threshold as usize + 100];
-    let blob_key = keys::blob(&ns(), &sha(&big));
+    let blob_key = keys::blob(&ns(), SegNo(2), &sha(&big));
     let big_op = put_op(1, "big", &big);
 
     // The blob lands, then the owner dies before its segment does.
@@ -782,14 +833,18 @@ fn orphan_blob_then_resubmit_commits() {
 
     assert_eq!(s.closed, None);
     assert_eq!(s.acks, vec![(ClientTag(2), committed(1))]);
+    // The blob is keyed by the slot it is written for, so the resubmit stores a fresh blob at
+    // slot 3 and leaves the orphan at slot 2 for the sweep.
+    let new_blob_key = keys::blob(&ns(), SegNo(3), &sha(&big));
+    assert!(s.objects.contains_key(&blob_key), "orphan stays");
     let blob_answers: Vec<_> = s.answered[answered_before..]
         .iter()
-        .filter(|(r, _)| is_put_to(r, &blob_key))
+        .filter(|(r, _)| is_put_to(r, &new_blob_key))
         .map(|(_, resp)| resp.clone())
         .collect();
     assert_eq!(
         blob_answers,
-        vec![StorageResponse::Put(Ok(PutOutcome::AlreadyExists))]
+        vec![StorageResponse::Put(Ok(PutOutcome::Created))]
     );
     assert_eq!(seg_at(&s, 3).header.epoch, Epoch(2));
     assert_eq!(read_entry(&s, &second, "big"), Bytes::from(big));
@@ -882,7 +937,7 @@ fn malformed_resubmit_of_known_op_id_gets_original_outcome() {
 fn close_during_blob_stage_acks_everything_not_committed_in_order() {
     let (mut s, mut owner) = serving();
     let big = vec![9u8; cfg().inline_threshold as usize + 1];
-    let blob_key = keys::blob(&ns(), &sha(&big));
+    let blob_key = keys::blob(&ns(), SegNo(2), &sha(&big));
     let bk = blob_key.clone();
     s.on(move |r| is_put_to(r, &bk), Action::Hold);
     s.submit(&mut owner, put_op(1, "big", &big), ClientTag(1));

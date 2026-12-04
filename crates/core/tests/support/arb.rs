@@ -180,7 +180,10 @@ fn location() -> impl Strategy<Value = Location> {
                 crc32c,
             }
         }),
-        any::<[u8; 32]>().prop_map(|hash| Location::Blob { hash }),
+        (any::<u64>(), any::<[u8; 32]>()).prop_map(|(s, hash)| Location::Blob {
+            segment: SegNo(s),
+            hash
+        }),
         Just(Location::Tombstone),
     ]
 }

@@ -236,13 +236,89 @@ fn fetch_for_inline_gives_segment_key_and_range() {
 fn fetch_for_blob_gives_blob_key() {
     let e = Entry {
         version: Seq(1),
-        location: Location::Blob { hash: [0xab; 32] },
+        location: Location::Blob {
+            segment: SegNo(3),
+            hash: [0xab; 32],
+        },
         metadata: Metadata::new(),
         size: 9,
     };
     let (k, r) = fetch_for(&ns(), &e).unwrap();
-    assert_eq!(k.as_str(), format!("ns/n/blob/{}", "ab".repeat(32)));
+    assert_eq!(
+        k.as_str(),
+        format!("ns/n/blob/00000000000000000003/{}", "ab".repeat(32))
+    );
     assert_eq!(r, None);
+}
+
+#[test]
+fn fetch_for_blob_uses_segment() {
+    let at = |n: u64| Entry {
+        version: Seq(1),
+        location: Location::Blob {
+            segment: SegNo(n),
+            hash: [0xcd; 32],
+        },
+        metadata: Metadata::new(),
+        size: 1,
+    };
+    let (k5, _) = fetch_for(&ns(), &at(5)).unwrap();
+    let (k6, _) = fetch_for(&ns(), &at(6)).unwrap();
+    assert_ne!(k5, k6);
+    assert!(k5.as_str().contains("/blob/00000000000000000005/"));
+    assert!(k6.as_str().contains("/blob/00000000000000000006/"));
+}
+
+#[test]
+fn summary_lists_pinned_and_written_blobs() {
+    let blob = |hash: u8, size: u64| LoggedUpdate::Put {
+        content: Content::Blob {
+            hash: h(hash),
+            size,
+        },
+        metadata: Metadata::new(),
+    };
+    let segs = vec![
+        (
+            seg(
+                1,
+                1,
+                2,
+                [0; 32],
+                vec![
+                    committed(1, 1, vec![("a", blob(0xa1, 9)), ("c", blob(0xa1, 9))]),
+                    committed(2, 2, vec![("b", blob(0xb2, 9))]),
+                ],
+            ),
+            h(11),
+        ),
+        (
+            seg(
+                2,
+                3,
+                4,
+                h(11),
+                vec![
+                    committed(3, 3, vec![("a", blob(0xa3, 9))]),
+                    committed(4, 4, vec![("b", LoggedUpdate::Delete)]),
+                ],
+            ),
+            h(12),
+        ),
+    ];
+    let idx = replay(None, segs).unwrap();
+    // Live: a -> (2, a3), c -> (1, a1). b was deleted; a's first blob was overwritten.
+    let written = vec![
+        (SegNo(1), h(0xa1)),
+        (SegNo(1), h(0xb2)),
+        (SegNo(2), h(0xa3)),
+    ];
+    let s = idx.summary([9; 32], SegNo(0), written.clone());
+    assert_eq!(
+        s.pinned_blobs,
+        vec![(SegNo(1), h(0xa1)), (SegNo(2), h(0xa3))]
+    );
+    assert_eq!(s.blobs_written, written);
 }
 
 #[test]

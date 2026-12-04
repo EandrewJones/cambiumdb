@@ -55,14 +55,40 @@ pub fn parse_sum(key: &Key) -> Option<(SegNo, Seq)> {
     Some((SegNo(a.parse().ok()?), Seq(b.parse().ok()?)))
 }
 
-/// `ns/<n>/blob/<lowercase hex sha256>`.
-pub fn blob(ns: &Namespace, hash: &[u8; 32]) -> Key {
+/// `ns/<n>/blob/<20-digit slot>/<lowercase hex sha256>`: a blob is keyed by the log slot of
+/// the segment that references it, so garbage collection can reason about it by slot.
+pub fn blob(ns: &Namespace, slot: SegNo, hash: &[u8; 32]) -> Key {
     let mut hex = String::with_capacity(64);
     for b in hash {
         hex.push(char::from_digit((b >> 4) as u32, 16).expect("nibble"));
         hex.push(char::from_digit((b & 15) as u32, 16).expect("nibble"));
     }
-    key(format!("ns/{}/blob/{hex}", ns.as_str()))
+    key(format!("ns/{}/blob/{:020}/{hex}", ns.as_str(), slot.0))
+}
+
+/// The `(slot, hash)` of a `blob/` key; `None` for anything else.
+pub fn parse_blob(key: &Key) -> Option<(SegNo, [u8; 32])> {
+    let mut parts = key.as_str().rsplit('/');
+    let hex = parts.next()?;
+    let slot = parts.next()?;
+    if parts.next()? != "blob" {
+        return None;
+    }
+    if slot.len() != 20 || !slot.bytes().all(|b| b.is_ascii_digit()) || hex.len() != 64 {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (i, o) in hash.iter_mut().enumerate() {
+        let pair = hex.get(2 * i..2 * i + 2)?;
+        if !pair
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        *o = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some((SegNo(slot.parse().ok()?), hash))
 }
 
 /// The trailing 20-digit number of an epoch, log or ckpt key; `None` for anything else.

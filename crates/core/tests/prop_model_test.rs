@@ -373,7 +373,10 @@ proptest! {
             let mut entries = BTreeMap::new();
             if !matches!(state, State::Never) {
                 let location = if live {
-                    Location::Blob { hash: [1; 32] }
+                    Location::Blob {
+                        segment: SegNo(1),
+                        hash: [1; 32],
+                    }
                 } else {
                     Location::Tombstone
                 };

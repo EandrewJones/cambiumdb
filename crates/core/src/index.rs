@@ -80,7 +80,7 @@ impl Index {
     }
 
     /// The summary for a checkpoint of this index (spec section 2.3). `blobs_written` is
-    /// supplied by the caller; `pinned_blobs` stays empty until blobs are slot-keyed.
+    /// supplied by the caller; `pinned_blobs` lists the live blob entries.
     pub fn summary(
         &self,
         checkpoint_sha256: [u8; 32],
@@ -92,7 +92,7 @@ impl Index {
             last_seq: self.last_seq,
             checkpoint_sha256,
             pinned_segments: self.pinned_segments().collect(),
-            pinned_blobs: Vec::new(),
+            pinned_blobs: self.pinned_blobs(),
             epoch_starts: self.epoch_starts.clone(),
             blobs_written,
             covers_from,
@@ -102,6 +102,19 @@ impl Index {
     /// Segments holding at least one live inline entry, ascending.
     pub fn pinned_segments(&self) -> impl Iterator<Item = SegNo> + '_ {
         self.inline_refs.keys().copied()
+    }
+
+    /// Slot and hash of every live blob entry, ascending and deduplicated.
+    pub fn pinned_blobs(&self) -> Vec<(SegNo, [u8; 32])> {
+        let set: std::collections::BTreeSet<_> = self
+            .entries
+            .values()
+            .filter_map(|e| match e.location {
+                Location::Blob { segment, hash } => Some((segment, hash)),
+                _ => None,
+            })
+            .collect();
+        set.into_iter().collect()
     }
 
     /// The first segment of each epoch seen, ascending.
@@ -310,7 +323,10 @@ fn entry_for(segment: SegNo, seq: Seq, u: &LoggedUpdate) -> Entry {
             },
             Content::Blob { hash, size } => Entry {
                 version: seq,
-                location: Location::Blob { hash: *hash },
+                location: Location::Blob {
+                    segment,
+                    hash: *hash,
+                },
                 metadata: metadata.clone(),
                 size: *size,
             },
@@ -347,7 +363,7 @@ pub fn fetch_for(ns: &Namespace, entry: &Entry) -> Option<(Key, Option<Range<u64
             crate::keys::log(ns, *segment),
             Some(u64::from(range.start)..u64::from(range.end)),
         ),
-        Location::Blob { hash } => (crate::keys::blob(ns, hash), None),
+        Location::Blob { segment, hash } => (crate::keys::blob(ns, *segment, hash), None),
         Location::Tombstone => return None,
     };
     Some((key, range))

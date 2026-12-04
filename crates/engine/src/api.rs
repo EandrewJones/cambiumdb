@@ -301,7 +301,7 @@ impl Fetcher {
             )));
         }
         match &entry.location {
-            Location::Blob { hash } => {
+            Location::Blob { hash, .. } => {
                 if segment_hash(&bytes) != *hash {
                     return Err(ReadError::Corrupt(format!(
                         "{} does not match its hash",

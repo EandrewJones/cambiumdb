@@ -635,6 +635,7 @@ impl Monitor for LogChecker {
         // 3: a segment's blobs are stored before its put is even issued, so a crash between
         // the two can never leave a segment pointing at a missing blob.
         let seg = decode_segment(stored).ok();
+        let seg_slot = seg.as_ref().map_or(SegNo(0), |s| s.header.segment);
         for e in seg.iter().flat_map(|s| &s.entries) {
             for u in e.updates.values() {
                 if let LoggedUpdate::Put {
@@ -642,7 +643,7 @@ impl Monitor for LogChecker {
                     ..
                 } = u
                 {
-                    let blob = keys::blob(&self.ns, hash);
+                    let blob = keys::blob(&self.ns, seg_slot, hash);
                     if self.blob_landed.get(&blob).is_none_or(|t| *t > issued) {
                         return fail(
                             3,
@@ -747,13 +748,18 @@ fn modelled_entries(
                         if *hash != segment_hash(content) || *size != content.len() as u64 {
                             return bad("blob reference does not match the content".into());
                         }
-                        if storage.objects().get(&keys::blob(ns, hash)) != Some(content) {
+                        if storage.objects().get(&keys::blob(ns, SegNo(slot), hash))
+                            != Some(content)
+                        {
                             return bad(format!(
                                 "blob of {} is not stored (yet) with its content",
                                 p.as_str()
                             ));
                         }
-                        Location::Blob { hash: *hash }
+                        Location::Blob {
+                            segment: SegNo(slot),
+                            hash: *hash,
+                        }
                     }
                 };
                 Entry {
@@ -1506,10 +1512,10 @@ fn valid(op: &Op) -> bool {
         })
 }
 
-/// `ns/<n>/blob/`, from core's blob key minus its 64-digit hash.
+/// `ns/<n>/blob/`, from core's blob key minus its slot and 64-digit hash.
 fn blob_prefix(ns: &Namespace) -> String {
-    let k = keys::blob(ns, &[0; 32]);
-    k.as_str()[..k.as_str().len() - 64].to_string()
+    let k = keys::blob(ns, SegNo(0), &[0; 32]);
+    k.as_str()[..k.as_str().len() - 20 - 1 - 64].to_string()
 }
 
 fn hex(b: &[u8]) -> String {

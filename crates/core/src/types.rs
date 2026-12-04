@@ -209,6 +209,8 @@ pub enum Location {
         crc32c: u32,
     },
     Blob {
+        /// The log slot the blob was written for: the segment that first referenced it.
+        segment: SegNo,
         hash: [u8; 32],
     },
     Tombstone,
@@ -313,7 +315,7 @@ pub struct CheckpointSummary {
     pub checkpoint_sha256: [u8; 32],
     /// Segments with at least one live inline entry, ascending.
     pub pinned_segments: Vec<SegNo>,
-    /// Live `Location::Blob` entries. Empty until blobs are slot-keyed.
+    /// Live `Location::Blob` entries, ascending.
     pub pinned_blobs: Vec<(SegNo, [u8; 32])>,
     pub epoch_starts: Vec<SegNo>,
     /// Blob refs in segments `(covers_from, segment]`. Filled by the caller.

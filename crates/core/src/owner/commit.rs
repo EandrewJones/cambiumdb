@@ -30,7 +30,7 @@
 //!   one segment put is in flight at a time. A closed batch waits for the in-flight one, and
 //!   ops that do not fit wait, in arrival order, in `queued_submits`.
 //! - **Freezing** assigns the final seqs (contiguous, committed entries only), a fresh writer
-//!   token, and moves large content to `blob/<sha256>`. Blobs are put first; the segment put at
+//!   token, and moves large content to `blob/<slot>/<sha256>`. Blobs are put first; the segment put at
 //!   `last + 1` follows once all of them are stored.
 //! - **`Created`** applies the segment to the index and acks every op of the batch. Any other
 //!   answer goes to the slot rule (resolve.rs).
@@ -528,7 +528,7 @@ impl Owner {
             self.put_segment();
         }
         for (hash, bytes) in blobs {
-            let key = keys::blob(&self.ns, &hash);
+            let key = keys::blob(&self.ns, slot, &hash);
             self.send(
                 Purpose::PutBlob(hash),
                 StorageRequest::PutIfAbsent { key, bytes },

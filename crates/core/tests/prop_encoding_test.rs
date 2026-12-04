@@ -2,7 +2,7 @@
 mod support;
 
 use cambiumdb_core::encoding::*;
-use cambiumdb_core::types::OpId;
+use cambiumdb_core::types::{OpId, SegNo};
 use proptest::prelude::*;
 use support::arb;
 
@@ -37,6 +37,13 @@ proptest! {
     fn segment_round_trips(s in arb::segment()) {
         let (_, filled) = encode_segment_filled(&s);
         prop_assert_eq!(decode_segment(&encode_segment(&s)), Ok(filled));
+    }
+
+    #[test]
+    fn blob_key_round_trips(slot in any::<u64>(), hash in any::<[u8; 32]>()) {
+        let ns = cambiumdb_core::types::Namespace::new("ns1").unwrap();
+        let k = cambiumdb_core::keys::blob(&ns, SegNo(slot), &hash);
+        prop_assert_eq!(cambiumdb_core::keys::parse_blob(&k), Some((SegNo(slot), hash)));
     }
 
     #[test]
