@@ -2,6 +2,7 @@
 mod support;
 
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, segment_hash};
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
@@ -957,7 +958,11 @@ fn checkpoints_after_one_commit(ckpt3_corrupt: bool) -> bool {
     );
     let config = OwnerConfig {
         op_deadline_us: u64::MAX,
-        checkpoint_every_segments: 5,
+        checkpoint: CheckpointPolicy {
+            min_segments: 5,
+            max_segments: 5,
+            ..CheckpointPolicy::default()
+        },
         ..OwnerConfig::default()
     };
     let mut owner = s.start(config, &ns(), US);

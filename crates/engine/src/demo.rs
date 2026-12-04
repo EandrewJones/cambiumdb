@@ -27,6 +27,7 @@
 //! Each run uses a fresh namespace, so a backend can be reused between runs.
 use crate::api::{Engine, OpBuilder};
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::keys;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
@@ -423,8 +424,11 @@ async fn commit(ns: &crate::api::NamespaceHandle, op: OpBuilder) -> Res<()> {
 
 fn no_checkpoints() -> OwnerConfig {
     OwnerConfig {
-        checkpoint_every_segments: u64::MAX,
-        checkpoint_every_bytes: u64::MAX,
+        checkpoint: CheckpointPolicy {
+            min_segments: u64::MAX,
+            max_segments: u64::MAX,
+            ..CheckpointPolicy::default()
+        },
         ..OwnerConfig::default()
     }
 }
@@ -479,7 +483,11 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     // 2. A new owner whose tail spans every seed segment checkpoints after one commit.
     let t = Instant::now();
     let config = OwnerConfig {
-        checkpoint_every_segments: 1,
+        checkpoint: CheckpointPolicy {
+            min_segments: 1,
+            max_segments: 1,
+            ..CheckpointPolicy::default()
+        },
         ..OwnerConfig::default()
     };
     let engine = Engine::new(storage.clone(), config);

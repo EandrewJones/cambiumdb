@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+pub mod checkpoint_policy;
 pub mod conformance;
 pub mod coverage;
 pub mod encoding;

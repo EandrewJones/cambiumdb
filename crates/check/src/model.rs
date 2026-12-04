@@ -8,6 +8,7 @@
 //! owner's puts stay on the wire and may still land later (`Land`); its reads are dropped.
 use crate::properties::properties;
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Input, Output, Owner, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -172,7 +173,8 @@ pub(crate) fn namespace() -> Namespace {
 /// - No op deadline: deadline `Unknown` acks only touch acks, and each one is a tick to a far
 ///   future time; with them the space grew thirtyfold. The simulator covers them.
 /// - 1 us backoff, so a retry is one tick and the backoff state is tiny.
-/// - A checkpoint every two segments, so a restarted owner can load one within three slots.
+/// - A checkpoint within one to two segments (`min_segments: 1, max_segments: 2`), so a restarted
+///   owner can load one within three slots.
 /// - A probe window of one: one tail Get at a time (out-of-order probe completion is covered
 ///   by core's recovery tests). A window of two put the CI run near 280 s.
 fn owner_config() -> OwnerConfig {
@@ -180,7 +182,11 @@ fn owner_config() -> OwnerConfig {
         window_us: 0,
         max_batch_ops: 2,
         op_deadline_us: u64::MAX,
-        checkpoint_every_segments: 2,
+        checkpoint: CheckpointPolicy {
+            min_segments: 1,
+            max_segments: 2,
+            ..CheckpointPolicy::default()
+        },
         probe_window: 1,
         backoff_initial_us: 1,
         backoff_max_us: 1,

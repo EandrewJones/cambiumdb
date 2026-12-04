@@ -39,7 +39,7 @@ The log is read by decoding every `log/` object with `encoding::decode_segment`.
 
 ### Owner configuration
 
-Small so the state stays bounded: no batching window (`window_us: 0`; a batch freezes as soon as nothing is in flight, and ops arriving while one is in flight share the next batch, up to `max_batch_ops: 2`), no op deadline, 1 us backoff, a checkpoint every 2 segments (so a restarted owner can load one within 3 slots) and a probe window of 1 (one tail Get at a time; core's recovery tests cover out-of-order probe completion).
+Small so the state stays bounded: no batching window (`window_us: 0`; a batch freezes as soon as nothing is in flight, and ops arriving while one is in flight share the next batch, up to `max_batch_ops: 2`), no op deadline, 1 us backoff, a checkpoint trigger of `min_segments: 1, max_segments: 2` (so a restarted owner can load one within 3 slots; the ratio can fire on a single segment, the cap forces one at two) and a probe window of 1 (one tail Get at a time; core's recovery tests cover out-of-order probe completion).
 
 ### Why the search is finite
 
@@ -51,14 +51,14 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 
 | | |
 |---|---|
-| unique states | 31,225,910 |
-| total states generated | 87,619,477 |
+| unique states | 33,347,978 |
+| total states generated | 92,832,815 |
 | max depth | 38 |
-| wall time | 230 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04). 157 s in release (2026-12-03) |
-| peak memory | 0.64 GB |
+| wall time | 262 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04). 157 s in release (2026-12-03, before the ratio trigger) |
+| peak memory | 0.61 GB |
 | result | all five properties hold; all seven reachability checks find an example |
 
-The counts are unchanged by time-embedded op ids, `Input::WallClock` and expiry (checked again 2026-12-04 at the same bounds): the model sends no wall clock, so no owner ever raises a cutoff, its op ids carry time 0, and `window_us` is pinned at 0 in `owner_config`.
+The ratio checkpoint trigger raised the count from 31,225,910 to 33,347,978 unique states (+6.8%): the owner now remembers C, the size of the last checkpoint written or loaded, as part of its state, and a checkpoint can fire after one segment instead of every second one, so more interleavings with in-flight checkpoint puts exist. Before it, the counts were unchanged by time-embedded op ids, `Input::WallClock` and expiry (checked again 2026-12-04 at the same bounds): the model sends no wall clock, so no owner ever raises a cutoff, its op ids carry time 0, and `window_us` is pinned at 0 in `owner_config`.
 
 Depth-first search: breadth-first keeps the whole frontier of full owner states and ran out of memory (over 20 GB) at 2 owners, 3 slots, 1 crash, 1 fault. Depth-first keeps fingerprints and the current paths and visits the same states.
 
@@ -74,7 +74,8 @@ The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 f
 | 2, 3, 2, 1, 1 | 41,595,954 | 200 s | first CI version |
 | 2, 3, 2, 1, 1 | 50,903,908 | 277 s | plus submissions to closed owners and the orphan-landed flag |
 | **2, 3, 2, 1, 1** | **31,225,910** | **157 s** | **CI: the same with a probe window of 1** |
-| **2, 3, 2, 1, 1** | **31,225,910** | **216 s** | **CI as run: the same in the `sweep` profile (debug assertions on)** |
+| 2, 3, 2, 1, 1 | 31,225,910 | 216 s | the same in the `sweep` profile (debug assertions on), before the ratio trigger |
+| **2, 3, 2, 1, 1** | **33,347,978** | **262 s** | **CI as run: with the ratio checkpoint trigger (`sweep` profile)** |
 | 2, 3, 1, 1, 2 | 33,072,132 | 135 s | one op only: no conflicts, and "one op per seq" is vacuous |
 | 2, 2, 2, 1, 2 | over 61,700,000 | did not finish in 290 s | |
 | 2, 3, 2, 1, 2 | | not attempted: each fault multiplies the space by about 20 | |

@@ -309,8 +309,7 @@ pub struct OwnerConfig {
     /// A submission still unresolved this long after arrival is acked `Unknown`. `u64::MAX`
     /// means no deadline.
     pub op_deadline_us: u64,
-    pub checkpoint_every_segments: u64,
-    pub checkpoint_every_bytes: u64,
+    pub checkpoint: crate::checkpoint_policy::CheckpointPolicy,
     pub probe_window: u32,
     pub probe_bytes: u64,
     pub backoff_initial_us: u64,
@@ -335,8 +334,7 @@ impl Default for OwnerConfig {
             max_batch_ops: 10_000,
             inline_threshold: 16 << 10,
             op_deadline_us: 30_000_000,
-            checkpoint_every_segments: 1_000,
-            checkpoint_every_bytes: 256 << 20,
+            checkpoint: crate::checkpoint_policy::CheckpointPolicy::default(),
             probe_window: 32,
             probe_bytes: 64 << 20,
             backoff_initial_us: 10_000,

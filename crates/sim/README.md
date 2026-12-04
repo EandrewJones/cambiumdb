@@ -26,53 +26,53 @@ Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standar
 
 The pause rate (0.03 per step, in `real::sim_config`) is set high enough that pauses during recovery and just before a fence reach T6, T21, T22 and T24 without `--zombie`; at 0.005 none of them occurred in 2000 seeds.
 
-Counts for seeds 0..10000, `s3-standard` (2026-12-04; 22 s, 30 s and 22 s wall on 2 jobs, release speed):
+Counts for seeds 0..10000, `s3-standard` (2026-12-04, with the ratio checkpoint trigger; 23 s, 30 s and 23 s wall on 2 jobs, release speed):
 
 | Item | standard | --zombie | --faults checkpoint-damage |
 |---|---:|---:|---:|
-| T1 | 560 | 3776 | 497 |
-| T2 | 38977 | 84561 | 38472 |
-| T3 | 38587 | 83733 | 37205 |
-| T4 | 107848 | 289632 | 72412 |
-| T5 | 37399 | 80807 | 36955 |
-| T6 | 45 | 215 | 57 |
-| T7 | 36761 | 77276 | 36314 |
-| T8 | 2914 | 74037 | 2763 |
-| T9 | 41010 | 122961 | 39749 |
-| T10 | 796390 | 1256374 | 804045 |
-| T11 | 14717 | 17216 | 14731 |
-| T12 | 139548 | 246077 | 137069 |
-| T13 | 1043 | 1302 | 1044 |
-| T14 | 14377 | 16902 | 14396 |
-| T15 | 111181 | 137831 | 110003 |
-| T16 | 1191733 | 961712 | 1180425 |
-| T17 | 21333 | 61940 | 20610 |
-| T18 | 7214 | 11496 | 7058 |
-| T19 | 478 | 2678 | 468 |
-| T20 | 2815 | 4477 | 2789 |
-| T21 | 491 | 67289 | 381 |
-| T22 | 491 | 67289 | 381 |
-| T23 | 12807 | 50477 | 12215 |
-| T24 | 7 | 62 | 9 |
-| T25 | 24543 | 68863 | 23770 |
-| T26 | 0 (unreachable) | 0 (unreachable) | 18768 |
-| slot:Ours | 3582 | 6052 | 3557 |
-| slot:Empty | 7214 | 11496 | 7058 |
-| slot:Newer | 12807 | 50477 | 12215 |
-| slot:OlderWhileFencing | 491 | 67289 | 381 |
+| T1 | 520 | 3659 | 513 |
+| T2 | 38800 | 83034 | 38064 |
+| T3 | 38363 | 82200 | 36879 |
+| T4 | 75188 | 200687 | 69123 |
+| T5 | 37297 | 79690 | 36580 |
+| T6 | 51 | 202 | 55 |
+| T7 | 36643 | 76255 | 35935 |
+| T8 | 2819 | 72477 | 2683 |
+| T9 | 40719 | 121135 | 39047 |
+| T10 | 800983 | 1259793 | 803958 |
+| T11 | 14737 | 17172 | 14711 |
+| T12 | 138521 | 243621 | 135894 |
+| T13 | 1042 | 1237 | 1020 |
+| T14 | 14391 | 16872 | 14370 |
+| T15 | 110438 | 137169 | 109495 |
+| T16 | 1187290 | 953991 | 1177781 |
+| T17 | 21341 | 60867 | 20263 |
+| T18 | 7329 | 11401 | 7011 |
+| T19 | 483 | 2670 | 453 |
+| T20 | 2858 | 4389 | 2784 |
+| T21 | 397 | 65998 | 349 |
+| T22 | 397 | 65998 | 349 |
+| T23 | 12660 | 49382 | 11863 |
+| T24 | 8 | 58 | 10 |
+| T25 | 24333 | 68048 | 23410 |
+| T26 | 0 (unreachable) | 0 (unreachable) | 18592 |
+| slot:Ours | 3614 | 5923 | 3550 |
+| slot:Empty | 7329 | 11401 | 7011 |
+| slot:Newer | 12660 | 49382 | 11863 |
+| slot:OlderWhileFencing | 397 | 65998 | 349 |
 | slot:OlderAfterFence | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | slot:SameEpochOtherNonce | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:GetFailed | 478 | 2678 | 468 |
-| outcome:Committed | 626372 | 658413 | 626048 |
-| outcome:Conflict | 1419666 | 1501967 | 1418438 |
-| outcome:NotCommitted | 71907 | 395003 | 69270 |
-| outcome:Unknown | 33570 | 56450 | 30053 |
-| outcome:Expired | 36811 | 163185 | 33709 |
+| slot:GetFailed | 483 | 2670 | 453 |
+| outcome:Committed | 626800 | 658313 | 625276 |
+| outcome:Conflict | 1419771 | 1500474 | 1416725 |
+| outcome:NotCommitted | 71187 | 388611 | 67942 |
+| outcome:Unknown | 32657 | 51993 | 31341 |
+| outcome:Expired | 35112 | 156080 | 33420 |
 | distinct pairs | 74 | 75 | 79 |
 
 Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`), and T26 without `--faults checkpoint-damage` (nothing else damages a checkpoint). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
 
-T24, the rarest item, is reached 7, 62 and 9 times (the parent commit: 9, 74 and 9); the gate size stands.
+T24, the rarest item, is reached 8, 58 and 10 times (the parent commit: 7, 62 and 9); the gate size stands.
 
 ## Clocks and expiry
 

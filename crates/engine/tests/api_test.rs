@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, encode_checkpoint};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::CloseReason;
@@ -293,7 +294,11 @@ async fn retry_after_conflict_needs_a_fresh_op_id() {
 #[tokio::test]
 async fn state_at_returns_past_value_after_overwrite() {
     let config = OwnerConfig {
-        checkpoint_every_segments: 2,
+        checkpoint: CheckpointPolicy {
+            min_segments: 2,
+            max_segments: 2,
+            ..CheckpointPolicy::default()
+        },
         ..OwnerConfig::default()
     };
     let (engine, storage) = engine_with(config);
@@ -557,7 +562,11 @@ async fn ckpt_fixture() -> (
     Vec<(u64, Seq)>,
 ) {
     let config = OwnerConfig {
-        checkpoint_every_segments: 1,
+        checkpoint: CheckpointPolicy {
+            min_segments: 1,
+            max_segments: 1,
+            ..CheckpointPolicy::default()
+        },
         ..OwnerConfig::default()
     };
     let (engine, storage) = engine_with(config);
@@ -776,7 +785,11 @@ async fn recovery_timings_cover_each_recovery_phase() {
 #[tokio::test]
 async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
     let config = OwnerConfig {
-        checkpoint_every_segments: 1,
+        checkpoint: CheckpointPolicy {
+            min_segments: 1,
+            max_segments: 1,
+            ..CheckpointPolicy::default()
+        },
         ..OwnerConfig::default()
     };
     let (engine, storage) = engine_with(config.clone());

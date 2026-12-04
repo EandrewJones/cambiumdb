@@ -2,6 +2,7 @@
 mod support;
 
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::encoding::{decode_checkpoint, encode_checkpoint};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Owner};
@@ -10,12 +11,38 @@ use cambiumdb_core::types::*;
 use std::collections::BTreeMap;
 use support::*;
 
+/// A trigger that fires on the segment count alone: `min_segments` and `max_segments` are both
+/// `every`, so the ratio never fires sooner.
 fn cfg(every: u64) -> OwnerConfig {
+    with_policy(CheckpointPolicy {
+        min_segments: every,
+        max_segments: every,
+        ..CheckpointPolicy::default()
+    })
+}
+
+fn with_policy(checkpoint: CheckpointPolicy) -> OwnerConfig {
     OwnerConfig {
         op_deadline_us: u64::MAX,
-        checkpoint_every_segments: every,
+        checkpoint,
         ..OwnerConfig::default()
     }
+}
+
+fn log_len(s: &ScriptedStorage, slot: u64) -> u64 {
+    s.objects[&keys::log(&ns(), SegNo(slot))].len() as u64
+}
+
+/// Every checkpoint slot written so far, ascending.
+fn ckpt_slots(s: &ScriptedStorage) -> Vec<u64> {
+    let mut v: Vec<u64> = s
+        .objects
+        .keys()
+        .filter(|k| k.as_str().contains("/ckpt/"))
+        .filter_map(keys::parse_number)
+        .collect();
+    v.sort_unstable();
+    v
 }
 
 /// A fresh owner's own fence segment counts toward the interval, so `cfgf(n)` checkpoints after
@@ -85,8 +112,9 @@ fn put_resp(r: Result<PutOutcome, StorageError>) -> StorageResponse {
 
 #[test]
 fn checkpoint_written_after_1000_segments() {
-    // The default is 1,000 segments; the override of 3 keeps the test small.
-    assert_eq!(OwnerConfig::default().checkpoint_every_segments, 1_000);
+    // The default is up to 10,000 segments, at least 100; the override of 3 keeps the test small.
+    assert_eq!(OwnerConfig::default().checkpoint.max_segments, 10_000);
+    assert_eq!(OwnerConfig::default().checkpoint.min_segments, 100);
     let (mut s, mut owner) = start(cfgf(3));
     // Slot 1 is the fence (it counts); batches are slots 2, 3, 4.
     commit_one(&mut s, &mut owner, 1);
@@ -118,16 +146,132 @@ fn checkpoint_written_after_1000_segments() {
     assert!(s.objects.contains_key(&ckpt_key(8)));
 }
 
+/// Ratio 1.0, no segment bounds: after the first checkpoint (C = 0, so due at once) the next
+/// one is written on exactly the commit that brings the tail's bytes to C.
 #[test]
-fn checkpoint_every_bytes_triggers() {
-    let config = OwnerConfig {
-        checkpoint_every_bytes: 1,
-        ..cfg(1_000)
-    };
-    let (mut s, mut owner) = start(config);
+fn ratio_binds() {
+    let (mut s, mut owner) = start(with_policy(CheckpointPolicy {
+        ratio_permille: 1_000,
+        min_segments: 1,
+        max_segments: u64::MAX,
+        ..CheckpointPolicy::default()
+    }));
     commit_one(&mut s, &mut owner, 1);
-    assert_eq!(ckpt_puts(&s), 1);
-    assert!(s.objects.contains_key(&ckpt_key(2)));
+    assert_eq!(
+        ckpt_slots(&s),
+        vec![2],
+        "C = 0: due once min_segments is met"
+    );
+    let c = s.objects[&ckpt_key(2)].len() as u64;
+    let mut tail = 0;
+    for n in 2..40 {
+        commit_one(&mut s, &mut owner, n);
+        let slot = 1 + n as u64;
+        tail += log_len(&s, slot);
+        if tail >= c {
+            assert_eq!(ckpt_slots(&s), vec![2, slot], "due at tail {tail} >= C {c}");
+            return;
+        }
+        assert_eq!(ckpt_slots(&s), vec![2], "tail {tail} is below C {c}");
+    }
+    panic!("the ratio never fired");
+}
+
+/// The ratio is out of reach once C > 0, so only `max_segments` can fire.
+#[test]
+fn max_segments_binds() {
+    let (mut s, mut owner) = start(with_policy(CheckpointPolicy {
+        ratio_permille: u32::MAX,
+        min_segments: 1,
+        max_segments: 5,
+        ..CheckpointPolicy::default()
+    }));
+    commit_one(&mut s, &mut owner, 1);
+    assert_eq!(ckpt_slots(&s), vec![2], "C = 0 fires at min_segments");
+    for n in 2..=5 {
+        commit_one(&mut s, &mut owner, n);
+        assert_eq!(
+            ckpt_slots(&s),
+            vec![2],
+            "tail of {} is below the cap",
+            n - 1
+        );
+    }
+    commit_one(&mut s, &mut owner, 6);
+    assert_eq!(
+        ckpt_slots(&s),
+        vec![2, 7],
+        "the fifth segment after it hits the cap"
+    );
+}
+
+/// One-op segments under the default policy: the ratio is met long before 100 segments, but a
+/// checkpoint comes every 100 segments exactly, never sooner.
+#[test]
+fn small_namespace_respects_min_segments() {
+    let (mut s, mut owner) = start(with_policy(CheckpointPolicy::default()));
+    // The fence is slot 1; batch n is slot n + 1. The tail reaches 100 at slot 100.
+    for n in 1..=98 {
+        commit_one(&mut s, &mut owner, n);
+        assert_eq!(
+            ckpt_slots(&s),
+            Vec::<u64>::new(),
+            "tail of {} segments",
+            n + 1
+        );
+    }
+    commit_one(&mut s, &mut owner, 99);
+    assert_eq!(ckpt_slots(&s), vec![100]);
+    let c = s.objects[&ckpt_key(100)].len() as u64;
+    for n in 100..=198 {
+        commit_one(&mut s, &mut owner, n);
+        let slot = n as u64 + 1;
+        if slot == 110 {
+            // The minimum is what holds the next one back: the ratio is met by now.
+            let tail: u64 = (101..=110).map(|slot| log_len(&s, slot)).sum();
+            assert!(
+                tail * 2 >= c,
+                "ratio 0.5 is met by ten segments ({tail} vs C {c})"
+            );
+        }
+        assert_eq!(ckpt_slots(&s), vec![100], "tail of {} segments", slot - 100);
+    }
+    commit_one(&mut s, &mut owner, 199);
+    assert_eq!(ckpt_slots(&s), vec![100, 200]);
+}
+
+/// A new owner starts with C = the loaded checkpoint's size: with a ratio of 4 it does not
+/// checkpoint on its first commit (C = 0 would make that due), only once its tail is 4 C.
+#[test]
+fn recovery_seeds_last_checkpoint_bytes() {
+    let (mut s, mut a) = start(cfg(4));
+    for n in 1..=3 {
+        commit_one(&mut s, &mut a, n);
+    }
+    assert_eq!(ckpt_slots(&s), vec![4]);
+    let c = s.objects[&ckpt_key(4)].len() as u64;
+
+    let mut b = s.start(
+        with_policy(CheckpointPolicy {
+            ratio_permille: 4_000,
+            min_segments: 1,
+            max_segments: u64::MAX,
+            ..CheckpointPolicy::default()
+        }),
+        &ns(),
+        ZOMBIE,
+    );
+    let mut tail = log_len(&s, 5); // B's fence
+    for n in 10..60 {
+        commit_one(&mut s, &mut b, n);
+        tail += log_len(&s, 5 + (n as u64 - 9));
+        if tail >= 4 * c {
+            assert_eq!(ckpt_slots(&s).len(), 2, "due at tail {tail} >= 4 * C {c}");
+            return;
+        }
+        assert_eq!(ckpt_slots(&s), vec![4], "tail {tail} is below 4 * C {c}");
+    }
+    panic!("the ratio never fired");
 }
 
 #[test]
@@ -404,37 +548,5 @@ fn checkpoint_does_not_block_commit_in_flight() {
     assert!(s.objects.contains_key(&ckpt_key(2)));
     commit_one(&mut s, &mut owner, 4);
     assert_eq!(ckpt_puts(&s), 2);
-    assert!(s.objects.contains_key(&ckpt_key(5)));
-}
-
-/// The byte trigger counts the whole uncheckpointed tail: the segments a new owner replayed, its
-/// fence and its commits, and fires once the total reaches `checkpoint_every_bytes` exactly.
-#[test]
-fn byte_trigger_counts_the_replayed_tail_and_fires_at_the_exact_total() {
-    // Two owners: the first writes its fence and two batches (slots 1-3), the second replays
-    // them, writes its fence (slot 4) and commits one batch (slot 5).
-    let scenario = |every_bytes: u64| {
-        let config = OwnerConfig {
-            checkpoint_every_bytes: every_bytes,
-            ..cfg(1_000)
-        };
-        let (mut s, mut owner) = start(config.clone());
-        commit_one(&mut s, &mut owner, 1);
-        commit_one(&mut s, &mut owner, 2);
-        let mut owner2 = s.start(config, &ns(), ZOMBIE);
-        commit_one(&mut s, &mut owner2, 3);
-        assert_eq!(s.closed, None);
-        s
-    };
-    let s = scenario(u64::MAX);
-    assert_eq!(ckpt_puts(&s), 0);
-    let tail: u64 = (1..=5)
-        .map(|slot| s.objects[&keys::log(&ns(), SegNo(slot))].len() as u64)
-        .sum();
-
-    let s = scenario(tail + 1);
-    assert_eq!(ckpt_puts(&s), 0, "one byte short of the trigger");
-    let s = scenario(tail);
-    assert_eq!(ckpt_puts(&s), 1);
     assert!(s.objects.contains_key(&ckpt_key(5)));
 }

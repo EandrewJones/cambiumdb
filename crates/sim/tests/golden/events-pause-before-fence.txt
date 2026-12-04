@@ -1,4 +1,4 @@
-fingerprint 29c4891f0062b7c2
-steps 153
-events 0ee34dfb6ed9253e
-snapshot_len 4087
+fingerprint 70399ced956a6f4b
+steps 123
+events 1555173537d2874a
+snapshot_len 4116

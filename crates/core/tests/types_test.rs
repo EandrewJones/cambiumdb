@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::*;
 use std::collections::BTreeMap;
@@ -34,13 +35,15 @@ fn owner_config_defaults_match_spec() {
         ),
         (10_000, 8 << 20, 10_000, 16 << 10)
     );
+    assert_eq!(c.op_deadline_us, 30_000_000);
     assert_eq!(
-        (
-            c.op_deadline_us,
-            c.checkpoint_every_segments,
-            c.checkpoint_every_bytes
-        ),
-        (30_000_000, 1_000, 256 << 20)
+        c.checkpoint,
+        CheckpointPolicy {
+            ratio_permille: 500,
+            max_segments: 10_000,
+            min_segments: 100,
+            keep_checkpoints: 2,
+        }
     );
     assert_eq!(
         (

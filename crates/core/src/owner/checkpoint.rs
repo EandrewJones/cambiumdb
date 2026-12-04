@@ -1,11 +1,15 @@
 //! The checkpointer, a side machine of the serving phase (spec section 5.4, "Checkpoints").
 //!
 //! A checkpoint is `Index::to_checkpoint`, encoded, put with `PutIfAbsent` at
-//! `ckpt/<last_segment>`. It is written once `checkpoint_every_segments` segments or
-//! `checkpoint_every_bytes` bytes have accumulated since the last checkpoint. The count is the
-//! whole uncheckpointed tail: recovery seeds it with the replayed segments and our fence, so an
-//! owner that lives for fewer than the interval still checkpoints once the tail reaches it, and
-//! cold start stays O(interval). The trigger is evaluated after each commit.
+//! `ckpt/<last_segment>`. It is written when `checkpoint_due` says so (spec section 1.2): the
+//! tail's bytes reach a ratio of C, the size of the last checkpoint written or loaded, with at
+//! least `min_segments` segments, or the tail reaches `max_segments`. The tail is the whole
+//! uncheckpointed log: recovery seeds it with the replayed segments and our fence, so an owner
+//! that lives for fewer segments than the trigger still checkpoints once the tail reaches it,
+//! and cold start stays bounded. The trigger is evaluated after each commit.
+//!
+//! C only moves when a checkpoint is confirmed written or when recovery loads one. It does not
+//! affect safety, only when the next checkpoint is written.
 //!
 //! - **Off the commit path.** A checkpoint is its own request, with its own `ReqId`, and is
 //!   never the awaited segment put: it neither delays nor is delayed by one. It also never
@@ -21,6 +25,7 @@
 //!   was in flight still count toward the next one.
 use super::state::{Phase, Purpose};
 use super::Owner;
+use crate::checkpoint_policy::{checkpoint_due, TriggerState};
 use crate::encoding::encode_checkpoint;
 use crate::keys;
 use crate::storage::{PutOutcome, StorageRequest, StorageResponse};
@@ -36,6 +41,8 @@ pub(crate) struct Checkpointer {
     /// the bytes of the tail segments replayed since.
     tail_base: u64,
     tail_bytes: u64,
+    /// C: the encoded size of the last checkpoint written or loaded (0 for none).
+    last_bytes: u64,
     inflight: Option<CkptInFlight>,
 }
 
@@ -49,9 +56,11 @@ struct CkptInFlight {
 }
 
 impl Checkpointer {
-    /// Recovery loaded a checkpoint covering segments up to `base` (0 when there is none).
-    pub(super) fn start_tail(&mut self, base: u64) {
+    /// Recovery loaded a checkpoint of `ckpt_len` bytes covering segments up to `base` (both 0
+    /// when there is none).
+    pub(super) fn start_tail(&mut self, base: u64, ckpt_len: u64) {
         self.tail_base = base;
+        self.last_bytes = ckpt_len;
         self.tail_bytes = 0;
     }
 
@@ -74,10 +83,14 @@ impl Owner {
         let c = &mut self.checkpointer;
         c.segments += 1;
         c.bytes = c.bytes.saturating_add(len as u64);
+        let state = TriggerState {
+            tail_segments: c.segments,
+            tail_bytes: c.bytes,
+            last_checkpoint_bytes: c.last_bytes,
+        };
         if c.inflight.is_some()
             || !matches!(self.phase, Phase::Serving(_))
-            || (c.segments < self.config.checkpoint_every_segments
-                && c.bytes < self.config.checkpoint_every_bytes)
+            || !checkpoint_due(&state, &self.config.checkpoint)
         {
             return;
         }
@@ -137,6 +150,7 @@ impl Owner {
 
     fn checkpoint_done(&mut self) {
         if let Some(c) = self.checkpointer.inflight.take() {
+            self.checkpointer.last_bytes = c.bytes.len() as u64;
             self.checkpointer.segments = self.checkpointer.segments.saturating_sub(c.covers.0);
             self.checkpointer.bytes = self.checkpointer.bytes.saturating_sub(c.covers.1);
         }

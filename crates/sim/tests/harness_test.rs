@@ -307,14 +307,15 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
         FaultProfile::Standard,
     );
     let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
-    // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 315, trace 72") after
-    // the format-v3 change (time-embedded op ids shift the workload's ids and the encoded
+    // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 297, trace 66") after
+    // the ratio checkpoint trigger (sim policy: 4 to 8 segments; it was "steps 315, trace 72"
+    // with a checkpoint every 8) and the format-v3 change (time-embedded op ids shift the workload's ids and the encoded
     // sizes). The wall clock, skew and 20 s retention leave this seed's run as it was (no
     // resubmit of it is acked `Expired`). It was "steps 247, trace 30" before the
     // corrupt-checkpoint fault existed; what this test guards is that the fault stays off in
     // the standard profile, not the exact numbers.
-    assert_eq!(run.report.steps, 315);
-    assert_eq!(run.report.trace_len, 72);
+    assert_eq!(run.report.steps, 297);
+    assert_eq!(run.report.trace_len, 66);
 }
 
 mod storage_model_delete {

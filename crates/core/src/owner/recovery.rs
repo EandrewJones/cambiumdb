@@ -91,9 +91,9 @@ impl Owner {
             (Purpose::GetCheckpoint(s), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     match self.load_checkpoint(s, got) {
-                        Ok(index) => {
+                        Ok((index, ckpt_len)) => {
                             self.coverage.record(Transition::T3);
-                            self.start_probe(index)
+                            self.start_probe(index, ckpt_len)
                         }
                         #[cfg(feature = "mutation-testing")]
                         Err(CkptError::Bad(reason))
@@ -202,7 +202,7 @@ impl Owner {
             return;
         };
         match l.remaining.pop() {
-            None => self.start_probe(Index::empty()),
+            None => self.start_probe(Index::empty(), 0),
             Some(s) => self.send(
                 Purpose::GetCheckpoint(s),
                 StorageRequest::Get {
@@ -216,7 +216,7 @@ impl Owner {
     /// A checkpoint that is missing, does not decode, or does not match its key is `Bad`:
     /// recovery skips it. One that decodes and matches but whose epoch cannot be in history
     /// closes the owner, since that is a newer owner or a bug, not damage.
-    fn load_checkpoint(&self, s: SegNo, got: Option<Bytes>) -> Result<Index, CkptError> {
+    fn load_checkpoint(&self, s: SegNo, got: Option<Bytes>) -> Result<(Index, u64), CkptError> {
         let key = keys::ckpt(&self.ns, s);
         let bad = |detail: String| CkptError::Bad(format!("{}: {detail}", key.as_str()));
         let bytes = got.ok_or_else(|| bad("listed but missing".into()))?;
@@ -229,7 +229,7 @@ impl Owner {
             )));
         }
         self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
-        Ok(Index::from_checkpoint(&ck))
+        Ok((Index::from_checkpoint(&ck), bytes.len() as u64))
     }
 
     /// A history epoch above ours means a newer owner exists. Ours cannot appear in history:
@@ -246,10 +246,11 @@ impl Owner {
 
     // ---- S3: probe the tail ---------------------------------------------------------------
 
-    fn start_probe(&mut self, index: Index) {
+    fn start_probe(&mut self, index: Index, ckpt_len: u64) {
         let first = index.last_segment().0 + 1;
         // The loaded checkpoint covers everything up to `first - 1`; what follows is the tail.
-        self.checkpointer.start_tail(index.last_segment().0);
+        self.checkpointer
+            .start_tail(index.last_segment().0, ckpt_len);
         self.index = index;
         self.enter(Phase::ProbeTail(ProbeState::new(first)));
         self.pump_probe();
