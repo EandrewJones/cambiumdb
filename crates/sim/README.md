@@ -94,6 +94,8 @@ Drawn values stay within: 1-8 clients, 1-400 ops and 1-32 paths (twice the stand
 
 A genome's run is capped at 50000 steps (the standard run's cap is 2000000). A run that hits the cap fails invariant 9, reported before any other end-of-run check. The cap also bounds time: a runaway's cost per step grows with its owner count, so one cut at 50000 steps takes about a second, while the one cut at 200000 took 9.4 hours.
 
+The committed corpus is 15 genomes, a greedy minimal set that keeps all 81 pairs reached by a 1800 s search from search seed 1. Over the same 1800 s, unguided random genomes reached the same 81 pairs, taking 4321 runs where the search took 1336. Seeds of the standard configuration reached 75. The 6 pairs they missed all involve T26, which their fault profile cannot reach. Report: [`docs/design/measurements/2026-12-03-guided-search.md`](../../docs/design/measurements/2026-12-03-guided-search.md).
+
 `tests/corpus_test.rs` replays every committed `corpus/*.genome` in the normal test run and fails, naming the file, on any invariant violation. A failing genome found by `search` is a bug to fix, not one to commit.
 
 `tests/mutation_test.rs` enables core's `mutation-testing` feature and checks that deliberately introduced bugs are caught.

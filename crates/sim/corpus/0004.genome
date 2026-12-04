@@ -1,0 +1,14 @@
+seed = 4375702884845107538
+latency = seaweedfs-local
+profile = checkpoint-damage
+clients = 8
+ops = 178
+paths = 12
+zombie = true
+crash_rate = 0.0026608709328830764
+pause_rate = 0.015759046369991793
+put_lands_but_ambiguous = 0.07939705552365961
+put_ambiguous_not_landed = 0.036223440378684184
+transient = 0.004200797335760798
+stall = 0.013035522484959339
+corrupt_checkpoint = 0.09374759567863694

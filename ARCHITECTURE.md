@@ -95,6 +95,8 @@ See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 
 Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them. With core's `coverage` feature on, `run` also counts every owner transition (T1-T26), slot-rule case and ack outcome over the sweep, and fails a sweep of 10000 or more seeds that never reaches an item its configuration can reach.
 
+A coverage-guided search (`cambiumdb-sim search`) draws and mutates genomes. A genome is every knob of one run: seed, latency and fault profiles, fault, crash and pause rates, workload size and the zombie. The search keeps each genome that reaches a new pair of consecutive owner transitions. Its bounds are chosen so every run ends. The genomes it kept are committed in `crates/sim/corpus/`, and a test replays each one against the invariants. In its first 30-minute run, the guidance found its pairs about 3 times faster than unguided random genomes but no more of them ([measurements](docs/design/measurements/2026-12-03-guided-search.md)).
+
 ## Known limitations
 
 1. **One owner per namespace, and no automatic failover yet.** A new owner fences out the old one, but nothing detects a dead owner or hands over a namespace. Two live owners can repeatedly fence each other. Leases come in the failover slice.
@@ -109,4 +111,5 @@ Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`
 - Model checking: `cargo test -p cambiumdb-check --release` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)).
 - The storage conformance suite against memory, the local filesystem and S3 (SeaweedFS via testcontainers).
 - Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on.
+- The search corpus replay and the genome-bound corners: `cargo test -p cambiumdb-sim --release --test corpus_test --test genome_test -- --include-ignored`.
 - CI runs fmt, clippy on the whole workspace, all tests and a Docker build on every PR.

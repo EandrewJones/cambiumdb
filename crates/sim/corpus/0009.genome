@@ -1,0 +1,14 @@
+seed = 4517116774207376172
+latency = seaweedfs-local
+profile = standard
+clients = 7
+ops = 112
+paths = 12
+zombie = true
+crash_rate = 0.0032678827897951825
+pause_rate = 0.01178977675996232
+put_lands_but_ambiguous = 0.08901085909498062
+put_ambiguous_not_landed = 0.02164539470904464
+transient = 0.07593300526019102
+stall = 0.09834965169711941
+corrupt_checkpoint = 0.0940451697931171
