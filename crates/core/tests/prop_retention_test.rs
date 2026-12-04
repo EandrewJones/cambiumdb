@@ -121,8 +121,9 @@ fn plans(w: &World) -> [GcPlan; 2] {
     ]
 }
 
-/// Every key in `p` that must not be deleted, with the reason: at or above the floor (log and
-/// blob slots above it; checkpoints and summaries at or above it), a kept fence, pinned, an
+/// Every key in `p` that must not be deleted, with the reason: at or above the floor (log
+/// slots at or above it, blob slots above it; checkpoints and summaries at or above it), a
+/// kept fence, pinned, an
 /// `epoch/` object, another namespace's, the newest checkpoint, unrecognised, a duplicate, or
 /// a summary deleted before its checkpoint.
 fn needed_violations(w: &World, p: &GcPlan) -> Vec<String> {
@@ -143,6 +144,8 @@ fn needed_violations(w: &World, p: &GcPlan) -> Vec<String> {
             let n = SegNo(keys::parse_number(k).expect("a log key"));
             if n > f.segment {
                 Some("log above the floor")
+            } else if n == f.segment {
+                Some("the floor's own slot")
             } else if f.epoch_starts.contains(&n) {
                 Some("kept fence")
             } else if f.pinned_segments.contains(&n) {
@@ -201,14 +204,14 @@ proptest! {
         check_needed(&w)?;
     }
 
-    /// The sweep deletes every listed log slot and blob at or below the floor that is neither
-    /// pinned nor a fence; the range plan does the same for the slots above `prev_floor`, by
-    /// number, and for blobs the summaries say were written there.
+    /// The sweep deletes every listed log slot below the floor and blob at or below it that is
+    /// neither pinned nor a fence; the range plan does the same for the slots from
+    /// `prev_floor` on, by number, and for blobs the summaries say were written above it.
     #[test]
     fn plans_delete_everything_unneeded(w in world()) {
         let f = &w.floor;
         let keep_log = |n: u64| {
-            n <= f.segment.0
+            n < f.segment.0
                 && !f.epoch_starts.contains(&SegNo(n))
                 && !f.pinned_segments.contains(&SegNo(n))
         };
@@ -232,7 +235,7 @@ proptest! {
         let ranged: BTreeSet<&Key> = range.delete.iter().collect();
         let in_range = |n: SegNo| n > w.prev_floor;
         let mut want: BTreeSet<Key> = (1..=f.segment.0)
-            .filter(|&n| keep_log(n) && in_range(SegNo(n)))
+            .filter(|&n| keep_log(n) && SegNo(n) >= w.prev_floor)
             .map(|n| keys::log(&ns(), SegNo(n)))
             .collect();
         for s in &w.written {

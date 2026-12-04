@@ -1505,23 +1505,37 @@ fn checkpoint_with_our_epoch_but_another_hash_still_closes_corrupt_after_restart
     assert_eq!(owner.phase_name(), "closed");
 }
 
-/// Non-vacuity: with the witness skipped, the stale view is served.
+/// Non-vacuity: GC deleted log/2 and log/3 below the summarised (later damaged) ckpt/3. The
+/// unmutated owner never serves on its junk fence at slot 2 (it closes `HistoryTrimmed`); with
+/// the witness skipped, it serves that stale view.
 #[cfg(feature = "mutation-testing")]
 #[test]
 fn skip_fence_witness_serves_the_junk_fence() {
     use cambiumdb_core::mutation::{self, Mutation};
-    let CkptFixture { ck3, mut s, .. } = ckpt_fixture();
-    s.objects.remove(&keys::log(&ns(), SegNo(2)));
-    s.objects.remove(&keys::log(&ns(), SegNo(3)));
-    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
-    mutation::set(Some(Mutation::SkipFenceWitness));
-    let owner = s.start(cfg(), &ns(), US);
-    mutation::set(None);
+    let start = |m: Option<Mutation>| {
+        let CkptFixture { ck3, mut s, .. } = ckpt_fixture();
+        s.objects.remove(&keys::log(&ns(), SegNo(2)));
+        s.objects.remove(&keys::log(&ns(), SegNo(3)));
+        s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
+        s.insert(sum_of(&ckpt_key(3)), Bytes::from_static(b"a summary"));
+        mutation::set(m);
+        let owner = s.start(cfg(), &ns(), US);
+        mutation::set(None);
+        (owner, s)
+    };
+
+    let (owner, s) = start(None);
+    assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
+    assert_eq!(owner.phase_name(), "closed");
+    assert!(s.committed.is_empty());
+
+    let (owner, s) = start(Some(Mutation::SkipFenceWitness));
     assert_serving(&owner, &s);
     assert_eq!(
         owner.index().last_segment(),
         SegNo(2),
         "served on the junk fence"
     );
-    assert_eq!(ckpt_lists(&s), 1, "no witness");
+    assert_eq!(committed_slots(&s), vec![SegNo(2)]);
+    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (1, 0), "no witness");
 }

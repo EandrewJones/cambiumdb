@@ -42,7 +42,7 @@
 //! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), `HistoryTrimmed`, or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
-//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint is at or above our fence slot; restart |
+//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint at or above our fence slot, confirmed by a listed summary at or above it; restart |
 //!
 //! # Compactor transitions
 //!
@@ -217,7 +217,10 @@ impl Transition {
                 "a listed checkpoint is bad (missing, CRC, decode); fall back to an older one \
                  or an empty index (Notice::CheckpointSkipped)"
             }
-            T27 => "a listed checkpoint is at or above our fence slot; restart",
+            T27 => {
+                "a listed checkpoint at or above our fence slot, confirmed by a listed summary \
+                 at or above it; restart"
+            }
         }
     }
 }

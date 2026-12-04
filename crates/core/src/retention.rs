@@ -3,9 +3,15 @@
 //! issues the deletes in the order given.
 //!
 //! The floor F is the segment of the oldest of the newest `keep_checkpoints` eligible
-//! checkpoints. Below and at it, GC deletes a log slot unless the floor's summary pins it
-//! (live inline entries) or it starts an epoch (a kept fence), and a blob unless the floor's
-//! summary pins it. Strictly below the floor's checkpoint it deletes checkpoints and
+//! checkpoints. Strictly below it, GC deletes a log slot unless the floor's summary pins it
+//! (live inline entries) or it starts an epoch (a kept fence); the floor's own slot `log/F` is
+//! always kept. At or below it, GC deletes a blob unless the floor's summary pins it.
+//!
+//! Why `log/F` stays: were it deleted, a stale recovering owner could fence a junk segment
+//! into it, and another owner replaying from an older checkpoint would read that junk as
+//! history and fence at F + 1, where no checkpoint at or above its fence witnesses the hole.
+//! With `log/F` kept, a hole is always strictly below a checkpoint, so any fence in one, and
+//! any fence built on a replay through one, is witnessed. Strictly below the floor's checkpoint it deletes checkpoints and
 //! summaries, each checkpoint before its summary. Nothing outside the namespace's `log/`,
 //! `blob/`, `ckpt/` and `sum/` is ever planned, so `epoch/` objects are never deleted.
 use crate::keys;
@@ -97,7 +103,7 @@ impl Keep {
     }
 
     fn may_delete_slot(&self, s: SegNo) -> bool {
-        s.0 >= 1 && s <= self.floor && !self.segments.contains(&s)
+        s.0 >= 1 && s < self.floor && !self.segments.contains(&s)
     }
 
     fn may_delete_blob(&self, b: &(SegNo, [u8; 32])) -> bool {
@@ -113,8 +119,10 @@ impl Keep {
     }
 }
 
-/// Steady state: slots in (prev_floor, floor] by number, blobs from summaries' `blobs_written`
-/// in that range, then checkpoints and summaries below the floor (checkpoint before its summary).
+/// Steady state: slots in `[prev_floor, floor)` by number (the previous floor's own slot was
+/// kept while it was the floor; this floor's is kept now), blobs from summaries'
+/// `blobs_written` in `(prev_floor, floor]`, then checkpoints and summaries below the floor
+/// (checkpoint before its summary).
 ///
 /// `written` are the summaries whose `blobs_written` cover the range (the floor's own is read
 /// too). Blobs orphaned by owners that lost their slot are in no summary; the sweep finds them.
@@ -129,7 +137,7 @@ pub fn plan_range(
 ) -> GcPlan {
     let keep = Keep::new(floor);
     let in_range = |s: SegNo| s > prev_floor;
-    let mut delete: Vec<Key> = (prev_floor.0.saturating_add(1)..=floor.segment.0)
+    let mut delete: Vec<Key> = (prev_floor.0.max(1)..floor.segment.0)
         .map(SegNo)
         .filter(|&s| keep.may_delete_slot(s))
         .map(|s| keys::log(ns, s))
@@ -174,7 +182,8 @@ pub fn plan_range(
     keep.plan(delete, floor)
 }
 
-/// Sweep: everything listed at or below the floor that is neither pinned nor an epoch start.
+/// Sweep: every log slot listed below the floor, and every blob listed at or below it, that is
+/// neither pinned nor an epoch start.
 ///
 /// `listed_log` and `listed_blobs` are what Lists of [`prefixes_at_or_below`] on `log/` and
 /// `blob/` returned. Log slots come first, then blobs, each ascending. Listed keys that are
@@ -206,7 +215,8 @@ pub fn plan_sweep(
     keep.plan(delete, floor)
 }
 
-/// Digit prefixes of 20-digit slot keys that cover exactly 1..=floor, for Lists below the floor.
+/// Digit prefixes of 20-digit slot keys that cover exactly 1..=floor, for Lists below the floor
+/// (the sweep keeps `log/<floor>` itself; blobs keyed to the floor slot may go).
 ///
 /// Each is `base` followed by the leading digits of a block of `10^k` slots that lies wholly
 /// in `1..=floor`; the blocks are disjoint and there are at most about `9 * 2 * 20` of them.

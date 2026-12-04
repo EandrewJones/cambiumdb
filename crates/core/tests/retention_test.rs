@@ -139,13 +139,20 @@ fn unsummarised_checkpoint_not_eligible() {
 #[test]
 fn range_keeps_fences_and_pins() {
     let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[]);
-    // 1..=10 minus the pins {3, 7} and the fences {1, 5}, by number.
-    assert_eq!(logs(&p), vec![2, 4, 6, 8, 9, 10]);
+    // 1..10 minus the pins {3, 7} and the fences {1, 5}, by number; the floor's own slot 10
+    // stays.
+    assert_eq!(logs(&p), vec![2, 4, 6, 8, 9]);
     assert_eq!(p.pinned_segments, 2);
 
-    // Only the slots above the previous floor.
+    // Only the previous floor's slot and those above it (5 is a fence anyway).
     let p = plan_range(&ns(), SegNo(5), &floor(), &[older()], &[], &[]);
-    assert_eq!(logs(&p), vec![6, 8, 9, 10]);
+    assert_eq!(logs(&p), vec![6, 8, 9]);
+    let p = plan_range(&ns(), SegNo(4), &floor(), &[older()], &[], &[]);
+    assert_eq!(
+        logs(&p),
+        vec![4, 6, 8, 9],
+        "the old floor's slot 4 goes now"
+    );
 
     // Nothing new below the floor: nothing to delete.
     let p = plan_range(&ns(), SegNo(10), &floor(), &[older()], &[], &[]);
@@ -201,9 +208,13 @@ fn sweep_deletes_strays() {
         keys::blob(&other, s(2), &h(4)),
     ];
     let p = plan_sweep(&ns(), &floor(), &listed_log, &listed_blobs);
-    assert_eq!(logs(&p), vec![2, 4, 6, 8, 9, 10]);
+    assert_eq!(
+        logs(&p),
+        vec![2, 4, 6, 8, 9],
+        "the floor's own slot 10 stays"
+    );
     assert_eq!(blobs(&p), vec![(2, 4), (4, 9)]);
-    assert_eq!(p.delete.len(), 8, "{:?}", p.delete);
+    assert_eq!(p.delete.len(), 7, "{:?}", p.delete);
     assert_eq!(p.pinned_segments, 2);
     let deleted: BTreeSet<&Key> = p.delete.iter().collect();
     assert!(!deleted.contains(&keys::epoch(&ns(), Epoch(1))));
@@ -241,8 +252,8 @@ mod mutations {
                 plan_sweep(&ns(), &floor(), &listed, &[]),
             )
         });
-        assert_eq!(logs(&range), vec![1, 2, 4, 5, 6, 8, 9, 10]);
-        assert_eq!(logs(&sweep), vec![1, 2, 4, 5, 6, 8, 9, 10]);
+        assert_eq!(logs(&range), vec![1, 2, 4, 5, 6, 8, 9]);
+        assert_eq!(logs(&sweep), vec![1, 2, 4, 5, 6, 8, 9]);
     }
 
     #[test]
@@ -256,9 +267,9 @@ mod mutations {
                 plan_sweep(&ns(), &floor(), &listed, &[blob(4, 1), blob(9, 2)]),
             )
         });
-        assert_eq!(logs(&range), vec![2, 3, 4, 6, 7, 8, 9, 10]);
+        assert_eq!(logs(&range), vec![2, 3, 4, 6, 7, 8, 9]);
         assert_eq!(blobs(&range), vec![(2, 4), (4, 1), (6, 5), (8, 3), (9, 2)]);
-        assert_eq!(logs(&sweep), vec![2, 3, 4, 6, 7, 8, 9, 10]);
+        assert_eq!(logs(&sweep), vec![2, 3, 4, 6, 7, 8, 9]);
         assert_eq!(blobs(&sweep), vec![(4, 1), (9, 2)]);
     }
 }

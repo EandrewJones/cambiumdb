@@ -254,21 +254,23 @@ pub enum CompactorOutput {
 
 - **Only the compactor deletes.**
 - **What may be deleted:**
-  - a log segment `s ≤ F` that is neither pinned nor a kept fence (an element of `epoch_starts`);
+  - a log segment `s < F` that is neither pinned nor a kept fence (an element of `epoch_starts`). The floor's own slot `log/F` is kept: were it deleted, a stale owner could fence junk into it, and another owner replaying from an older checkpoint would take that junk as history and fence at F + 1, above every checkpoint, so no witness would see the hole;
   - a blob keyed to a slot `≤ F` that the floor's summary does not pin;
   - checkpoints and summaries older than the floor's.
-- **Never deleted:** the newest checkpoint and `epoch/` objects.
+- **Never deleted:** the newest checkpoint, `epoch/` objects, and the floor's own log slot `log/F`.
 - **Rule 1 (stale serving owners).** The slot after a serving owner's last own segment is always the fence of a higher epoch. Kept fences are never deleted, so the stale owner's next put gets `AlreadyExists` and the slot rule closes it `Fenced`. This costs nothing on the commit path.
-- **Rule 2 (stale recovering owners).** After the owner's fence put lands `Created` at slot P, the owner lists `ckpt/`:
-  - If a checkpoint at segment `≥ P` is listed, slot P was written and later deleted: the owner abandons the fence and restarts recovery (**T27**).
+- **Rule 2 (stale recovering owners).** After the owner's fence put lands (`Created`, or the slot rule finds it) at slot P, the owner lists `ckpt/`:
+  - If a checkpoint at segment `≥ P` is listed, confirmed by a listed summary (`sum/`) at segment `≥ P`, slot P may have been written and later deleted: the owner abandons the fence and restarts recovery (**T27**). A checkpoint alone is not enough, because a compactor may checkpoint the owner's own fence before the witness List runs; when that checkpoint's put was damaged it is never summarised and never loadable, and restarting on it would close a namespace that lost nothing. A checkpoint without a summary cannot have been a floor, and P now holds a kept fence, so no later floor deletes it.
+  - After a restart the owner tries only checkpoints at or above the abandoned fence's slot, and accepts one of its own epoch only when it ends at that fence (by segment and hash): that is history ending at its own fence, which was not junk.
   - After `max_recovery_restarts` (default 3) consecutive restarts it closes with **`CloseReason::HistoryTrimmed`** (engine: `OpenError::HistoryTrimmed`), meaning "no readable checkpoint covers the trimmed history".
-  - **Why the witness is always visible:** a log slot is deleted only while a checkpoint at or above it exists, and a checkpoint only while a newer one exists. The newest is never deleted, so the witness is visible to any List that starts after the deletion.
+  - **Why the witness is always visible:** a log slot is deleted only below an eligible floor, a checkpoint with its summary, strictly above the slot. The floor's checkpoint and summary are deleted only once a newer eligible one exists, and the newest eligible one never is, so an eligible checkpoint above any deleted slot is visible to any List that starts after the deletion.
+  - **Residual risk:** recovery accepts a checkpoint of its own epoch that matches the abandoned fence. A lagging compactor that checkpointed the owner's junk fence would produce one, but only if every newer eligible checkpoint fails too, i.e. only under bit rot of eligible checkpoints, which the simulator does not model.
   - This costs one List per recovery.
-- **Stray sweep.** Rule 2 can leave an empty junk fence in a deleted hole. Every `gc_sweep_every` passes (default 100), and on the first pass after the compactor starts, GC lists `log/` and `blob/` **below the floor only**. The listing is narrowed by digit prefixes of the 20-digit slot (Express has no `start-after` and no order), and it deletes everything that is neither pinned nor a kept fence.
+- **Stray sweep.** Rule 2 can leave an empty junk fence in a deleted hole. Every `gc_sweep_every` passes (default 100), and on the first pass after the compactor starts, GC lists `log/` and `blob/` **below the floor only**. The listing is narrowed by digit prefixes of the 20-digit slot (Express has no `start-after` and no order), and it deletes everything that is neither pinned, a kept fence, nor the floor's own slot.
   - Junk is therefore swept, never a permanent leak.
   - It never becomes wrong data: an empty junk fence breaks the next real segment's hash link.
 - **Steady-state passes** need no `log/` LIST.
-  - Delete log slots in `(F_prev, F]` minus pins and fences, by number, in windows of `probe_window`.
+  - Delete log slots in `[F_prev, F)` minus pins and fences, by number, in windows of `probe_window` (the previous floor's own slot goes once it is below the floor; the current floor's stays).
   - Delete blobs from the summaries' `blobs_written` for that range, minus the floor's `pinned_blobs`. Blobs orphaned by losing owners are left for the sweep.
   - Delete checkpoints and summaries below the floor, checkpoint first.
   - `F_prev` is held in memory, so the first pass after a restart is a sweep.
@@ -306,7 +308,7 @@ Each pass reports `Notice::GcPass { floor, deleted, pinned_segments, pinned_byte
 |---|---|---|
 | `state_at` / `Snapshot` | history below the floor (with log retention on); a snapshot the floor overtakes gets `Trimmed` | never wrong data; everything at or above the floor |
 | resubmit / `outcome` | ids below the op-id cutoff (PR 1; independent of the floor) | exactly-once above the cutoff |
-| Owner recovery | fallback below the floor; the full replay from `log/1` once trimmed | fallback among retained checkpoints; a stale view restarts (T27) and never serves; `HistoryTrimmed` after the cap |
+| Owner recovery | fallback below the floor; the full replay from `log/1` once trimmed | fallback among retained checkpoints; a stale view restarts (T27, a checkpoint and a summary at or above its fence) and never serves; `HistoryTrimmed` after the cap |
 | Stale serving owner | nothing new | it hits a kept fence and is `Fenced` |
 | Compactor | none | a lagging compactor reloads instead of checkpointing behind the floor |
 
