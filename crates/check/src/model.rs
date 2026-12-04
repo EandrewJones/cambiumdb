@@ -197,6 +197,9 @@ pub struct State {
     pub newest_ckpt: u64,
     /// Thinning deleted a checkpoint (evidence for a reachability check).
     pub thinned: bool,
+    /// An owner's recovery started from a stored checkpoint (evidence for a reachability
+    /// check).
+    pub ckpt_loaded: bool,
 }
 
 /// The namespace every owner serves.
@@ -463,7 +466,23 @@ impl OwnerModel {
         if kind != RespondKind::Normal {
             state.faults += 1;
         }
+        // A checkpoint Get answered with bytes: did recovery start from it?
+        let ckpt = match (&request, &resp) {
+            (StorageRequest::Get { key, .. }, StorageResponse::Get(Ok(Some(_)))) => {
+                let prefix = keys::ckpt_prefix(&namespace());
+                key.as_str()
+                    .starts_with(prefix.as_str())
+                    .then(|| keys::parse_number(key))
+                    .flatten()
+            }
+            _ => None,
+        };
         state.deliver(slot, Input::Storage { req, resp });
+        // `start_probe` from the checkpoint: past loading, its index ends at `ckpt/<n>`.
+        let loaded = ckpt.zip(state.live(slot)).is_some_and(|(n, owner)| {
+            owner.phase_name() != "load_checkpoint" && owner.index().last_segment().0 == n
+        });
+        state.ckpt_loaded |= loaded;
         Some(())
     }
 }
@@ -493,6 +512,7 @@ impl Model for OwnerModel {
             checkpoints: 0,
             newest_ckpt: 0,
             thinned: false,
+            ckpt_loaded: false,
         };
         for slot in 0..state.slots.len() {
             Self::start(&mut state, slot, 0);

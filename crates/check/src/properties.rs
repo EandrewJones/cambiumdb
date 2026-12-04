@@ -1,7 +1,8 @@
-//! The seven safety properties, evaluated on every state, and reachability checks showing that
-//! the situations they speak about occur. They read the state (acks and storage) and, for one
-//! check, the model's bounds, so any model over [`State`] can use them; the log is decoded with
-//! `encoding::decode_segment` (memoised per thread by its bytes, see [`crate::memo`]).
+//! The five safety properties and two model self-checks, evaluated on every state, and
+//! reachability checks showing that the situations they speak about occur. They read the state
+//! (acks and storage) and, for some checks, the model's bounds, so any model over [`State`] can
+//! use them; the log is decoded with `encoding::decode_segment` (memoised per thread by its
+//! bytes, see [`crate::memo`]).
 use crate::memo;
 use crate::model::{namespace, Ack, HasBounds, State};
 use cambiumdb_core::encoding::decode_summary;
@@ -15,15 +16,20 @@ pub const COMMITTED_ACKS_IN_LOG: &str = "committed acks are in the log once, at 
 pub const ONE_OP_PER_SEQ: &str = "no two owners ack different ops at one seq";
 pub const EPOCHS_MONOTONIC: &str = "epochs never decrease along the log";
 pub const FENCED_NEVER_COMMITS: &str = "fenced owners never ack Committed afterwards";
+/// Model self-check, not a property of the owner: the model's own atomic compactor writes
+/// checkpoints from the same replay, so this fails only if the model or its memos are wrong.
 pub const CHECKPOINTS_MATCH_LOG: &str =
-    "checkpoints equal the replay of the log, summaries match their checkpoint";
-pub const NEWEST_CHECKPOINT_KEPT: &str = "thinning never deletes the newest checkpoint";
+    "model self-check: checkpoints equal the replay of the log, summaries match their key";
+/// Model self-check, not a property of the owner: the model's `Thin` keeps the newest by
+/// construction.
+pub const NEWEST_CHECKPOINT_KEPT: &str =
+    "model self-check: thinning never deletes the newest checkpoint";
 pub const EXACTLY_ONCE: &str = "one op_id commits at most once and its acks agree";
 
-/// The safety properties (`always`) and the reachability checks (`sometimes`), for any model
-/// over [`State`] (the tests wrap [`crate::model::OwnerModel`]). `assert_properties` fails if
-/// a reachability check never finds an example, so a bound change that makes a safety property
-/// vacuous is noticed.
+/// The safety properties and model self-checks (`always`) and the reachability checks
+/// (`sometimes`), for any model over [`State`] (the tests wrap [`crate::model::OwnerModel`]).
+/// `assert_properties` fails if a reachability check never finds an example, so a bound change
+/// that makes a safety property vacuous is noticed.
 pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
     vec![
         Property::always(COMMITTED_ACKS_IN_LOG, |_, s| committed_acks_in_log(s)),
@@ -71,6 +77,11 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
         ),
         Property::sometimes("reach: a checkpoint is thinned", |m: &M, s: &State| {
             m.bounds().checkpoints < 2 || s.thinned
+        }),
+        // What the checkpoint bounds are for: a restarted owner recovers from the compactor's
+        // checkpoint. Needs a checkpoint and a crash (owners start before any checkpoint).
+        Property::sometimes("reach: an owner loads a checkpoint", |m: &M, s: &State| {
+            m.bounds().checkpoints == 0 || m.bounds().crashes == 0 || s.ckpt_loaded
         }),
         Property::sometimes("reach: the top log slot is written", |m: &M, s: &State| {
             s.storage
@@ -174,8 +185,9 @@ fn checkpoint_keys(state: &State) -> impl Iterator<Item = (u64, &bytes::Bytes)> 
 }
 
 /// Each checkpoint equals the replay of `log/1..=n` (the model never truncates the log), and
-/// each summary names an existing checkpoint, its sha256 and its last seq. Thinning deletes a
-/// checkpoint's summaries with it in one step, so no summary outlives its checkpoint.
+/// each summary decodes to the segment and last seq its key names and, while its checkpoint is
+/// stored, that checkpoint's sha256. A summary may outlive its checkpoint: the real compactor
+/// deletes the checkpoint first, so a crash between the two deletes leaves it behind.
 fn checkpoints_match_log(state: &State) -> bool {
     let ns = namespace();
     let ckpts_ok = checkpoint_keys(state).all(|(n, bytes)| {
@@ -191,15 +203,17 @@ fn checkpoints_match_log(state: &State) -> bool {
             let Some((seg, seq)) = keys::parse_sum(k) else {
                 return false;
             };
-            let Some(ck) = state
-                .storage
-                .get(&keys::ckpt(&ns, seg))
-                .and_then(memo::checkpoint_facts)
-            else {
-                return false;
+            let sha = match state.storage.get(&keys::ckpt(&ns, seg)) {
+                None => None,
+                Some(ck) => match memo::checkpoint_facts(ck) {
+                    Some(f) => Some(f.sha256),
+                    None => return false,
+                },
             };
             decode_summary(b).is_ok_and(|s| {
-                s.segment == seg && s.last_seq == seq && s.checkpoint_sha256 == ck.sha256
+                s.segment == seg
+                    && s.last_seq == seq
+                    && sha.is_none_or(|sha| s.checkpoint_sha256 == sha)
             })
         });
     ckpts_ok && sums_ok

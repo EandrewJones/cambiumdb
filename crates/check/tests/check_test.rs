@@ -117,8 +117,9 @@ fn catches_planted_bug() {
     );
 }
 
-/// Thinning needs two checkpoints, which the other bounds (one at most) never reach, so a smaller search
-/// with two shows the compactor's thin, and the properties about it, are not vacuous.
+/// Thinning needs two checkpoints, which the other bounds (one at most) never reach, so a
+/// smaller search with two shows the compactor's thin, and the checks about it, are not
+/// vacuous.
 #[test]
 fn thinning_at_two_checkpoints() {
     let bounds = Bounds {
