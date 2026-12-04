@@ -5,7 +5,7 @@ use crate::invariants::{
     check_invariants, checkpoints_at_start, FinalOwner, InvariantViolation, RunContext,
 };
 use crate::scenario::Scenario;
-use crate::scheduler::{CompactorSetup, Sim, SimConfig, SimReport};
+use crate::scheduler::{Actor, CompactorSetup, Sim, SimConfig, SimReport};
 use crate::stepping::{OverrideStatus, ReqOp, Run};
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
@@ -13,6 +13,7 @@ use cambiumdb_core::compactor::CompactorConfig;
 use cambiumdb_core::cost::{BucketKind, Preset};
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::owner::{Notice, Owner};
+use cambiumdb_core::retention::LogRetention;
 use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, OwnerConfig};
 use std::collections::BTreeMap;
 
@@ -66,6 +67,14 @@ pub fn checkpoint_damage_faults() -> FaultRates {
     }
 }
 
+/// The fault mix of a trim run: [`standard_faults`], whose ambiguous and transient rates apply
+/// to deletes as to puts (a delete that took effect but answered `Ambiguous`, one that did not,
+/// and one that failed `Transient`), with the owners' notices to compactors lost at
+/// [`NOTICE_LOSS`].
+pub fn trim_faults() -> FaultRates {
+    standard_faults()
+}
+
 /// A named fault mix and the owner config that goes with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultProfile {
@@ -73,15 +82,29 @@ pub enum FaultProfile {
     Standard,
     /// [`checkpoint_damage_faults`], with a checkpoint every 2 segments so many are written.
     CheckpointDamage,
+    /// [`trim_faults`], with log retention on: a checkpoint every 1 to 2 segments, compactors
+    /// that delete history below a floor (keeping 1 eligible checkpoint, sweeping every 3rd
+    /// pass), and a second compactor keeping 2 that starts at a random time.
+    Trim,
 }
 
 impl FaultProfile {
-    /// `"standard"` or `"checkpoint-damage"`.
+    /// `"standard"`, `"checkpoint-damage"` or `"trim"`.
     pub fn parse(s: &str) -> Option<FaultProfile> {
         match s {
             "standard" => Some(FaultProfile::Standard),
             "checkpoint-damage" => Some(FaultProfile::CheckpointDamage),
+            "trim" => Some(FaultProfile::Trim),
             _ => None,
+        }
+    }
+
+    /// The name `parse` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            FaultProfile::Standard => "standard",
+            FaultProfile::CheckpointDamage => "checkpoint-damage",
+            FaultProfile::Trim => "trim",
         }
     }
 
@@ -89,6 +112,7 @@ impl FaultProfile {
         match self {
             FaultProfile::Standard => standard_faults(),
             FaultProfile::CheckpointDamage => checkpoint_damage_faults(),
+            FaultProfile::Trim => trim_faults(),
         }
     }
 
@@ -97,12 +121,13 @@ impl FaultProfile {
     }
 
     /// When the compactors write checkpoints: within 4 to 8 segments, so recovery from
-    /// checkpoints is exercised (runs are tens of segments); with checkpoint damage every 1 to
-    /// 2 segments, so many are written. Thinning keeps the default 2.
+    /// checkpoints is exercised (runs are tens of segments); with checkpoint damage or trim
+    /// every 1 to 2 segments, so many are written (and, with trim, many floors rise). Thinning
+    /// keeps the default 2.
     pub fn checkpoint_policy(self) -> CheckpointPolicy {
         let (min_segments, max_segments) = match self {
             FaultProfile::Standard => (4, 8),
-            FaultProfile::CheckpointDamage => (1, 2),
+            FaultProfile::CheckpointDamage | FaultProfile::Trim => (1, 2),
         };
         CheckpointPolicy {
             min_segments,
@@ -122,13 +147,43 @@ pub const SIM_FALLBACK_POLL_US: u64 = 2_000_000;
 /// of build, and `Evict`, occur in most runs.
 pub const SIM_COMPACTOR_MEMORY_BYTES: u64 = 16 << 10;
 
+/// A trim run's compactors sweep (List `log/` and `blob/` below the floor) every this many GC
+/// passes, so sweeps and steady-state passes both occur in every run.
+pub const TRIM_GC_SWEEP_EVERY: u32 = 3;
+
 /// The compactor config of a run under `profile`: the profile's checkpoint policy, a 2 s
-/// fallback poll, and the defaults otherwise.
+/// fallback poll, and the defaults otherwise; under [`FaultProfile::Trim`], log retention
+/// keeping 1 eligible checkpoint and a sweep every [`TRIM_GC_SWEEP_EVERY`] passes.
 pub fn compactor_config(profile: FaultProfile) -> CompactorConfig {
-    CompactorConfig {
+    let config = CompactorConfig {
         checkpoint: profile.checkpoint_policy(),
         fallback_poll_us: SIM_FALLBACK_POLL_US,
         ..CompactorConfig::default()
+    };
+    match profile {
+        FaultProfile::Trim => trim_compactor_config(config, 1),
+        FaultProfile::Standard | FaultProfile::CheckpointDamage => config,
+    }
+}
+
+/// `config` with log retention keeping `keep` eligible checkpoints and a sweep every
+/// [`TRIM_GC_SWEEP_EVERY`] passes.
+fn trim_compactor_config(config: CompactorConfig, keep: u32) -> CompactorConfig {
+    CompactorConfig {
+        log_retention: Some(LogRetention {
+            keep_checkpoints: keep,
+        }),
+        gc_sweep_every: TRIM_GC_SWEEP_EVERY,
+        ..config
+    }
+}
+
+/// The late compactor of a run under `profile`: under [`FaultProfile::Trim`], one keeping 2
+/// eligible checkpoints, so two floors race; none otherwise.
+pub fn late_compactor_config(profile: FaultProfile) -> Option<CompactorConfig> {
+    match profile {
+        FaultProfile::Trim => Some(trim_compactor_config(compactor_config(profile), 2)),
+        FaultProfile::Standard | FaultProfile::CheckpointDamage => None,
     }
 }
 
@@ -167,6 +222,7 @@ pub fn sim_config(
             count: if zombie { 2 } else { 1 },
             config: compactor_config(profile),
             memory_bytes: SIM_COMPACTOR_MEMORY_BYTES,
+            late: late_compactor_config(profile),
         },
         idle_tail_us: 0,
     }
@@ -321,6 +377,19 @@ pub(crate) fn check_parts(
         compactor_notices: &report.compactor_notices,
         compactor_closed: &report.compactor_closed,
         trace_actors: sim.trace_actors(),
+        gc_floors_cut_short: sim
+            .dead_compactors()
+            .iter()
+            .chain((0..sim.compactor_count()).filter_map(|c| sim.compactor(c)))
+            .filter_map(|m| m.gc_floor())
+            .collect(),
+        compactor_keep: (0..sim.compactor_count())
+            .map(|c| {
+                sim.compactor_config(c)
+                    .log_retention
+                    .map_or(0, |r| r.keep_checkpoints)
+            })
+            .collect(),
         final_owner: final_machine.map(|m| FinalOwner {
             phase: m.phase_name(),
             index: m.index(),
@@ -374,6 +443,80 @@ pub struct RequestCounts {
     /// GETs of `log/` started during the run's final [`BUDGET_IDLE_US`] of idle, with every
     /// compactor caught up.
     pub idle_log_gets: u64,
+    /// What the compactor's garbage collection passes listed (all zero without log retention).
+    pub gc: GcLists,
+}
+
+/// The LISTs of a run's GC passes, told apart in its one compactor's requests: a pass starts
+/// with `List sum/` answered and then `List ckpt/` (thinning lists them the other way round)
+/// and ends at the next write (its `List ckpt/` or checkpoint put). A sweep is a pass that
+/// also lists `log/` or `blob/`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcLists {
+    /// Passes that were not sweeps, and the most LISTs any one of them issued.
+    pub passes: u64,
+    pub max_lists_per_pass: u64,
+    /// Sweeps, and the LISTs they issued in all.
+    pub sweeps: u64,
+    pub sweep_lists: u64,
+}
+
+impl GcLists {
+    /// Measures the passes of the compactor requests `events`, in start order.
+    fn measure(events: &[&cambiumdb_core::conformance::TraceEvent], ns: &Namespace) -> GcLists {
+        use cambiumdb_core::keys;
+        use cambiumdb_core::storage::StorageRequest;
+        let list_of = |e: &cambiumdb_core::conformance::TraceEvent| match &e.req {
+            StorageRequest::List { prefix } => Some(prefix.clone()),
+            _ => None,
+        };
+        let (sum, ckpt) = (keys::sum_prefix(ns), keys::ckpt_prefix(ns));
+        // Requests other than Gets, which a pass interleaves with the resident index's reads.
+        let steps: Vec<_> = events
+            .iter()
+            .filter(|e| !matches!(e.req, StorageRequest::Get { .. }))
+            .collect();
+        let mut out = GcLists::default();
+        // The pass in progress: its LISTs so far and whether it swept.
+        let mut pass: Option<(u64, bool)> = None;
+        let close = |pass: &mut Option<(u64, bool)>, out: &mut GcLists| match pass.take() {
+            Some((n, true)) => {
+                out.sweeps += 1;
+                out.sweep_lists += n;
+            }
+            Some((n, false)) => {
+                out.passes += 1;
+                out.max_lists_per_pass = out.max_lists_per_pass.max(n);
+            }
+            None => {}
+        };
+        for (i, e) in steps.iter().enumerate() {
+            let prefix = list_of(e);
+            let next = steps.get(i + 1).and_then(|n| list_of(n));
+            if prefix.as_ref() == Some(&sum) && next.as_ref() == Some(&ckpt) {
+                close(&mut pass, &mut out);
+                pass = Some((1, false));
+                continue;
+            }
+            let after_start = i > 0 && list_of(steps[i - 1]).as_ref() == Some(&sum);
+            let Some((n, sweep)) = pass.as_mut() else {
+                continue;
+            };
+            match (&e.req, prefix) {
+                (StorageRequest::List { .. }, Some(p)) if p == ckpt && !after_start => {
+                    close(&mut pass, &mut out)
+                }
+                (StorageRequest::List { .. }, Some(p)) => {
+                    *n += 1;
+                    *sweep |= p != ckpt;
+                }
+                (StorageRequest::PutIfAbsent { .. }, _) => close(&mut pass, &mut out),
+                _ => {}
+            }
+        }
+        close(&mut pass, &mut out);
+        out
+    }
 }
 
 impl RequestCounts {
@@ -394,6 +537,38 @@ impl RequestCounts {
 /// budget (on an 8 GiB host). The run ends with [`BUDGET_IDLE_US`] of idle. Returns what the
 /// storage model counted.
 pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
+    measure_budget_run(
+        preset,
+        seed,
+        CompactorConfig {
+            checkpoint: preset.checkpoint_policy(),
+            fallback_poll_us: preset.fallback_poll_us(),
+            ..CompactorConfig::default()
+        },
+    )
+}
+
+/// [`budget_run`] at [`Preset::Balanced`], with log retention on: the compactor keeps 2
+/// eligible checkpoints, checkpoints every 1 to 2 segments (as the trim profile does, so a run
+/// has many GC passes; the preset's policy writes one checkpoint per run) and sweeps every
+/// [`TRIM_GC_SWEEP_EVERY`] passes, so sweeps and steady-state passes are both counted.
+pub fn trim_budget_run(seed: u64) -> RequestCounts {
+    let preset = Preset::Balanced;
+    measure_budget_run(
+        preset,
+        seed,
+        trim_compactor_config(
+            CompactorConfig {
+                checkpoint: FaultProfile::Trim.checkpoint_policy(),
+                fallback_poll_us: preset.fallback_poll_us(),
+                ..CompactorConfig::default()
+            },
+            2,
+        ),
+    )
+}
+
+fn measure_budget_run(preset: Preset, seed: u64, compactor: CompactorConfig) -> RequestCounts {
     let cfg = SimConfig {
         seed,
         latency: LatencyProfile::s3_standard(),
@@ -409,12 +584,9 @@ pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
         compactors: CompactorSetup {
             namespace: namespace(),
             count: 1,
-            config: CompactorConfig {
-                checkpoint: preset.checkpoint_policy(),
-                fallback_poll_us: preset.fallback_poll_us(),
-                ..CompactorConfig::default()
-            },
+            config: compactor,
             memory_bytes: preset.compactor_memory_bytes(8 << 30),
+            late: None,
         },
         idle_tail_us: BUDGET_IDLE_US,
     };
@@ -450,12 +622,25 @@ pub fn budget_run(preset: Preset, seed: u64) -> RequestCounts {
                 if key.as_str().starts_with(&log_prefix))
         })
         .count() as u64;
+    let compactor_events: Vec<_> = {
+        let mut v: Vec<_> = run
+            .sim
+            .trace()
+            .iter()
+            .zip(run.sim.trace_actors())
+            .filter(|(e, a)| matches!(a, Actor::Compactor(_)) && e.start < run.final_start)
+            .map(|(e, _)| e)
+            .collect();
+        v.sort_by_key(|e| e.start);
+        v
+    };
     RequestCounts {
         counts: run.sim.storage().request_counts_before(run.final_start),
         ops: BUDGET_OPS,
         mean_segment_bytes: logs.iter().sum::<u64>() / logs.len().max(1) as u64,
         last_checkpoint_bytes: newest_ckpt,
         idle_log_gets,
+        gc: GcLists::measure(&compactor_events, &ns),
     }
 }
 

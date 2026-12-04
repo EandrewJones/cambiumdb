@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, VecDeque};
 /// - **Notices.** Each owner's `Output::Committed` goes, with its bytes, to every live
 ///   compactor after a short delay, or is lost at the run's `notice_loss` rate.
 /// - **Crashes.** At the run's `crash_rate` per step, a live compactor crashes (its requests
-///   in flight still take effect) and a replacement starts.
+///   in flight still take effect) and a replacement with the same config starts.
+/// - **A late one.** With `late`, one more compactor with that config starts at a time drawn
+///   uniformly from the first half of the workload, as a zombie run's second owner does.
 #[derive(Debug, Clone)]
 pub struct CompactorSetup {
     /// The namespace they serve: the run's one namespace.
@@ -30,6 +32,8 @@ pub struct CompactorSetup {
     pub config: CompactorConfig,
     /// The pool's budget for resident indexes (the engine's `compactor_memory_bytes`).
     pub memory_bytes: u64,
+    /// The config of one more compactor that starts at a random time, if any.
+    pub late: Option<CompactorConfig>,
 }
 
 impl CompactorSetup {
@@ -40,6 +44,7 @@ impl CompactorSetup {
             count: 0,
             config: CompactorConfig::default(),
             memory_bytes: 0,
+            late: None,
         }
     }
 }
@@ -48,6 +53,8 @@ impl CompactorSetup {
 /// replacement gets a new slot.
 pub(super) struct CompactorSlot {
     pub(super) machine: Option<Compactor>,
+    /// Its config, which a replacement after a crash keeps.
+    config: CompactorConfig,
     pub(super) closed: bool,
     /// Storage requests issued and not yet completed, stale ones included.
     pub(super) inflight: u32,
@@ -170,6 +177,11 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         &self.dead_compactors
     }
 
+    /// Compactor slot `c`'s config. Panics on a slot that was never started.
+    pub fn compactor_config(&self, c: usize) -> &CompactorConfig {
+        &self.compactors[c].config
+    }
+
     /// How compactor slot `c` stands. Panics on a slot that was never started.
     pub(crate) fn compactor_view(&self, c: usize) -> CompactorSlotView {
         let s = &self.compactors[c];
@@ -182,15 +194,13 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         }
     }
 
-    /// Starts a compactor in a fresh slot.
-    pub(super) fn start_compactor(&mut self, cause: StartCause) -> usize {
-        let (machine, initial) = Compactor::new(
-            self.compactor_setup.config,
-            self.compactor_setup.namespace.clone(),
-            self.now,
-        );
+    /// Starts a compactor with `config` in a fresh slot.
+    pub(super) fn start_compactor(&mut self, cause: StartCause, config: CompactorConfig) -> usize {
+        let (machine, initial) =
+            Compactor::new(config, self.compactor_setup.namespace.clone(), self.now);
         let compactor = self.compactors.len();
         self.compactors.push(CompactorSlot {
+            config,
             machine: Some(machine),
             closed: false,
             inflight: 0,
@@ -219,7 +229,8 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         self.compactor_crashes += 1;
         self.emit(|| Event::CompactorCrashed { compactor: victim });
         self.pool.forget(victim);
-        self.start_compactor(StartCause::Restart);
+        let config = self.compactors[victim].config;
+        self.start_compactor(StartCause::Restart, config);
         self.grant_next();
     }
 
@@ -361,8 +372,8 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                                 reason: reason.clone(),
                             })
                         }
-                        // No profile turns log retention on yet, so no pass happens; the
-                        // notice is kept with the others below.
+                        // The page has no GC event yet; the notice is kept with the others
+                        // below, and the invariants read its floor.
                         Notice::GcPass { .. } => {}
                     }
                     self.compactor_notices.push((c, n));

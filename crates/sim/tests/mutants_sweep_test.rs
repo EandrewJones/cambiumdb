@@ -5,13 +5,15 @@ use cambiumdb_sim::LatencyProfile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// 125 seeds in each of the four configurations (both fault profiles, with and without a
-/// zombie): 500 in all.
-const CASES: [(u64, bool, FaultProfile); 4] = [
+/// 125 seeds in each of the six configurations (the three fault profiles, with and without a
+/// zombie): 750 in all.
+const CASES: [(u64, bool, FaultProfile); 6] = [
     (125, false, FaultProfile::Standard),
     (125, true, FaultProfile::Standard),
     (125, false, FaultProfile::CheckpointDamage),
     (125, true, FaultProfile::CheckpointDamage),
+    (125, false, FaultProfile::Trim),
+    (125, true, FaultProfile::Trim),
 ];
 
 /// Worker threads: `RUST_TEST_THREADS` (the mutants jobs set it to 2), else 2.

@@ -4,6 +4,10 @@
 # GET log-while-idle = the fallback polls in the run's final 60 s of idle (0, but 1
 #   at latency-first's 60 s poll): a caught-up compactor reads nothing else;
 # others = their own count (a ratchet). Rewrite with UPDATE_BUDGETS=1.
+# trim: Balanced with log retention (keep 2, a checkpoint every 1-2 segments, a sweep
+#   every 3rd GC pass); LIST gc-passes / gc-sweeps count passes, per-gc-pass-max is
+#   the most LISTs one steady-state pass issued (budget 2), per-gc-sweep the mean
+#   LISTs of a sweep: these four are not per 1,000 ops.
 balanced PUT blob 8.300 8.300
 balanced PUT ckpt 0.100 0.110
 balanced PUT epoch 0.100 0.100
@@ -34,3 +38,23 @@ latency-first LIST ckpt 0.600 0.600
 latency-first LIST epoch 0.100 0.100
 latency-first DELETE ckpt 0.100 0.100
 latency-first DELETE sum 0.100 0.100
+trim PUT blob 8.300 8.300
+trim PUT ckpt 3.100 3.100
+trim PUT epoch 0.100 0.100
+trim PUT log 19.500 19.500
+trim PUT sum 3.100 3.100
+trim GET ckpt 6.100 6.100
+trim GET log 103.300 103.300
+trim LIST blob 22.000 22.000
+trim LIST ckpt 9.600 9.600
+trim LIST epoch 0.100 0.100
+trim LIST gc-passes 21.000 21.000
+trim LIST gc-sweeps 10.000 10.000
+trim LIST log 22.000 22.000
+trim LIST per-gc-pass-max 2.000 2.000
+trim LIST per-gc-sweep 46.000 46.000
+trim LIST sum 3.100 3.100
+trim DELETE blob 8.200 8.200
+trim DELETE ckpt 2.900 2.900
+trim DELETE log 18.400 18.400
+trim DELETE sum 2.900 2.900

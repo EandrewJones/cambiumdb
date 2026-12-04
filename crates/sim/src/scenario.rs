@@ -210,7 +210,7 @@ impl RunJson {
         let profile = match &self.faults {
             None => FaultProfile::Standard,
             Some(n) => FaultProfile::parse(n).ok_or(format!(
-                "run.faults: unknown fault profile {n:?} (standard or checkpoint-damage)"
+                "run.faults: unknown fault profile {n:?} (standard, checkpoint-damage or trim)"
             ))?,
         };
         let mut cfg = sim_config(

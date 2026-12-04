@@ -54,8 +54,9 @@ impl Latency {
     }
 }
 
-/// Every knob of one run. `profile` only picks the owner config (its checkpoint interval);
-/// the fault rates are `faults`, independent of the profile's own rates.
+/// Every knob of one run. `profile` picks the owner config and the compactors' (the checkpoint
+/// interval, and with `trim` log retention and the late compactor); the fault rates are
+/// `faults`, independent of the profile's own rates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Genome {
     pub seed: u64,
@@ -125,13 +126,6 @@ fn rate(rng: &mut ChaCha8Rng, max: f64) -> f64 {
     unit(rng) * max
 }
 
-fn profile_name(p: FaultProfile) -> &'static str {
-    match p {
-        FaultProfile::Standard => "standard",
-        FaultProfile::CheckpointDamage => "checkpoint-damage",
-    }
-}
-
 impl Genome {
     /// Every field drawn uniformly from its range.
     pub fn random(rng: &mut ChaCha8Rng) -> Genome {
@@ -174,11 +168,11 @@ impl Genome {
             0 => self.seed = pick,
             1 => self.latency = Latency::ALL[(pick % 3) as usize],
             2 => {
-                self.profile = if pick.is_multiple_of(2) {
-                    FaultProfile::Standard
-                } else {
-                    FaultProfile::CheckpointDamage
-                }
+                self.profile = [
+                    FaultProfile::Standard,
+                    FaultProfile::CheckpointDamage,
+                    FaultProfile::Trim,
+                ][(pick % 3) as usize]
             }
             3 => self.clients = count(rng, MAX_CLIENTS),
             4 => self.ops = count(rng, MAX_OPS),
@@ -222,7 +216,7 @@ impl Genome {
         let values = [
             self.seed.to_string(),
             self.latency.name().to_string(),
-            profile_name(self.profile).to_string(),
+            self.profile.name().to_string(),
             self.clients.to_string(),
             self.ops.to_string(),
             self.paths.to_string(),

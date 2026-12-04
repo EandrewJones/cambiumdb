@@ -8,13 +8,16 @@
 //!   at once for invariants 2, 7 and 8, its blob references (3) and the model (3, 4, 6). Each
 //!   `Committed` or `Conflict` ack is checked against what storage holds at that moment (1),
 //!   so an owner that acks before its segment is durable is caught. Each `Expired` ack is
-//!   checked against the acking owner's expiry cutoff at that step (11).
+//!   checked against the acking owner's expiry cutoff at that step (11). A log key that a
+//!   `Delete` emptied and a put filled again must hold an empty fence (12), which is not
+//!   history: the model keeps the segment that first landed there.
 //! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
 //!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
 //!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
-//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), the blob half of 14
-//!   (every blob a live entry refers to is stored; `live_blobs`), 9 (every `Unknown`
-//!   resolves) and 5 (every owner's and compactor's checkpoint skip is of a damaged
+//!   12, 13 and 15 (what log retention deleted and what landed in the holes; `trim`), owner
+//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 14 (every live entry,
+//!   of the final state and of each eligible checkpoint at or above the highest floor,
+//!   resolves to stored bytes that match; `trim`), 9 (every `Unknown` resolves) and 5 (every owner's and compactor's checkpoint skip is of a damaged
 //!   checkpoint, or of one deleted under it, the final owner skips exactly the damaged ones
 //!   newest first, every intact checkpoint equals core's replay of the log up to it and every
 //!   summary matches its checkpoint (`checkpoint_matches_log`), each compactor lists `ckpt/`
@@ -41,7 +44,7 @@ use cambiumdb_core::types::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoints;
-mod live_blobs;
+mod trim;
 
 pub use checkpoints::checkpoints_at_start;
 use checkpoints::{
@@ -86,6 +89,11 @@ pub struct RunContext<'a> {
     pub compactor_closed: &'a [CloseReason],
     /// Who issued each event of the trace, parallel to it.
     pub trace_actors: &'a [Actor],
+    /// The floors of GC passes cut short (by a crash) after choosing one; a pass that ended
+    /// reported its floor in `compactor_notices`.
+    pub gc_floors_cut_short: Vec<SegNo>,
+    /// Each compactor slot's `log_retention.keep_checkpoints`, by slot (0 without retention).
+    pub compactor_keep: Vec<u32>,
     /// `outcome()` of the machine still in a slot at the end; `None` if the slot crashed.
     pub slot_outcome: &'a dyn Fn(usize, &OpId) -> Option<Option<Outcome>>,
     /// The owner started on the finished log: its phase and index, and its `outcome()`.
@@ -642,6 +650,11 @@ impl Monitor for LogChecker {
         let Some(stored) = storage.objects().get(key) else {
             return Ok(());
         };
+        // 12: a key a `Delete` emptied takes only an empty fence, which is not history, or
+        // the segment that first landed there again: the model keeps that one.
+        if let Some(first) = trim::refilled(storage, key) {
+            return trim::check_refill(key, stored, first);
+        }
         // 3: a segment's blobs are stored before its put is even issued, so a crash between
         // the two can never leave a segment pointing at a missing blob.
         let seg = decode_segment(stored).ok();
@@ -839,6 +852,11 @@ pub fn check_invariants(
     // 10: the storage model honoured the conformance properties, except on the keys its
     // checkpoint-damage fault corrupted on purpose.
     check_conformance(trace, storage.corrupted())?;
+    // 12, 13 and 15: what log retention deleted, and what owners put in the holes. Before the
+    // closes: an owner that served on a fence in a hole may then close for another reason.
+    trim::check_refills(storage, acks, trace, ctx)?;
+    trim::check_kept_fences(storage, trace, ctx.ns)?;
+    trim::check_deletes_witnessed(storage, trace, ctx)?;
     // Honest storage never corrupts the log and never fails permanently.
     for c in closed {
         match c {
@@ -847,13 +865,19 @@ pub fn check_invariants(
             CloseReason::StoragePermanent(m) => {
                 return fail(10, format!("an owner closed StoragePermanent: {m}"))
             }
-            // No profile deletes a log slot yet, so no summary witnesses a deleted slot: a
-            // restart finds the owner's own fence checkpointed and loads it.
+            // Only once log retention deleted a slot can recovery find history trimmed.
             CloseReason::HistoryTrimmed => {
-                return fail(
-                    2,
-                    "an owner closed HistoryTrimmed, but no log slot was deleted".into(),
-                )
+                let ns_log = keys::log_prefix(ctx.ns);
+                if !storage
+                    .ever_deleted()
+                    .iter()
+                    .any(|k| k.as_str().starts_with(ns_log.as_str()))
+                {
+                    return fail(
+                        2,
+                        "an owner closed HistoryTrimmed, but no log slot was deleted".into(),
+                    );
+                }
             }
         }
     }
@@ -906,7 +930,7 @@ pub fn check_invariants(
     if let Some(v) = checker.model_violation.take() {
         return Err(v);
     }
-    live_blobs::check_live_blobs_present(storage, ctx.ns, checker.model())?;
+    trim::check_live_resolves(storage, ctx, checker.model())?;
     check_resolution(acks, ctx, &checker)?;
     check_skip_notices(storage, trace, ctx)?;
     check_checkpoints_match_log(storage, ctx.ns)?;

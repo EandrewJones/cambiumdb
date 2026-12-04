@@ -1,10 +1,10 @@
 //! The simulator driving the real owner, checked against spec section 5.7's invariants.
-use cambiumdb_core::coverage::{CompactorTransition, Item};
+use cambiumdb_core::coverage::{CompactorTransition, Item, Transition};
 use cambiumdb_core::encoding::{encode_segment, segment_hash};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice};
 use cambiumdb_core::storage::StorageRequest;
-use cambiumdb_core::types::{LogStatus, Outcome, Seq};
+use cambiumdb_core::types::{Location, LogStatus, Outcome, Seq};
 use cambiumdb_sim::invariants::read_log;
 use cambiumdb_sim::real::{self, namespace, FaultProfile};
 use cambiumdb_sim::scheduler::Actor;
@@ -353,8 +353,8 @@ fn compactor_writes_checkpoints() {
 }
 
 /// The blob half of invariant 14: a deleted blob that a live entry refers to fails the run,
-/// while a deleted blob no live entry refers to (what garbage collection may delete) does
-/// not.
+/// while a deleted blob that no live entry refers to, of the final state or of any stored
+/// checkpoint (what garbage collection may delete), does not.
 #[test]
 fn deleted_live_blob_is_invariant_14() {
     let ns = namespace();
@@ -368,13 +368,21 @@ fn deleted_live_blob_is_invariant_14() {
             .into_iter()
             .map(|(s, h)| keys::blob(&ns, s, &h))
             .collect();
-        let dead: Vec<_> = run
-            .sim
-            .storage()
-            .objects()
+        let objects = run.sim.storage().objects();
+        let in_checkpoints: Vec<_> = objects
+            .iter()
+            .filter(|(k, _)| k.as_str().starts_with(keys::ckpt_prefix(&ns).as_str()))
+            .filter_map(|(_, b)| cambiumdb_core::encoding::decode_checkpoint(b).ok())
+            .flat_map(|ck| ck.entries.into_values())
+            .filter_map(|e| match e.location {
+                Location::Blob { segment, hash } => Some(keys::blob(&ns, segment, &hash)),
+                _ => None,
+            })
+            .collect();
+        let dead: Vec<_> = objects
             .keys()
             .filter(|k| k.as_str().starts_with(keys::blob_prefix(&ns).as_str()))
-            .filter(|k| !live.contains(k))
+            .filter(|k| !live.contains(k) && !in_checkpoints.contains(k))
             .cloned()
             .collect();
         let (Some(live), Some(dead)) = (live.first(), dead.first()) else {
@@ -389,4 +397,41 @@ fn deleted_live_blob_is_invariant_14() {
         return;
     }
     panic!("no seed in 0..50 left both a live and a dead blob");
+}
+
+/// The trim profile deletes history and drives stale owners into holes: over seeds 0..500 its
+/// compactors delete log slots, blobs, checkpoints and summaries, and some owner's fence
+/// witness restarts recovery (T27). Every run passes.
+#[test]
+fn trim_profile_deletes_and_restarts() {
+    let trim = FaultProfile::Trim;
+    let (mut log_deletes, mut blob_deletes, mut t27, mut passes) = (0, 0, 0, 0);
+    for seed in 0..500 {
+        let run = real::simulate(
+            real::sim_config(seed, profile(), false, trim),
+            trim.owner_config(),
+        );
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        let deleted = run.sim.storage().ever_deleted();
+        log_deletes += deleted
+            .iter()
+            .filter(|k| k.as_str().contains("/log/"))
+            .count();
+        blob_deletes += deleted
+            .iter()
+            .filter(|k| k.as_str().contains("/blob/"))
+            .count();
+        t27 += run.coverage().count(Item::Transition(Transition::T27));
+        passes += run
+            .report
+            .compactor_notices
+            .iter()
+            .filter(|(_, n)| matches!(n, Notice::GcPass { .. }))
+            .count();
+    }
+    eprintln!("trim 0..500: {passes} passes, {log_deletes} log and {blob_deletes} blob deletes, T27 {t27}");
+    assert!(passes > 0 && log_deletes > 0 && blob_deletes > 0);
+    assert!(t27 > 0, "no fence witness restarted recovery");
 }

@@ -394,3 +394,66 @@ fn no_mutation_passes() {
         .expect("clean");
     }
 }
+
+/// Runs seeds of `profile` with `m` on, in order, until one fails the check; returns that seed
+/// and the violation, or `None` if none of `seeds` does. Only mutated runs: with the bug on,
+/// any violation is the bug's (`no_mutation_passes` and the sweeps keep the clean runs clean),
+/// and the caller asserts which invariants may report it.
+fn first_caught(
+    m: Mutation,
+    seeds: std::ops::Range<u64>,
+    profile: FaultProfile,
+) -> Option<(u64, cambiumdb_sim::invariants::InvariantViolation)> {
+    let found = seeds.into_iter().find_map(|seed| {
+        mutation::set(Some(m));
+        let run = real::simulate(
+            real::sim_config(seed, LatencyProfile::s3_standard(), false, profile),
+            profile.owner_config(),
+        );
+        mutation::set(None);
+        run.check().err().map(|v| (seed, v))
+    });
+    eprintln!("{m:?} {profile:?}: first caught {found:?}");
+    found
+}
+
+/// The trim profile's mutations are each caught within 2,000 seeds, by the invariant the spec
+/// names for it.
+fn caught_by(m: Mutation, ids: &[u8]) {
+    let (seed, v) = first_caught(m, 0..2_000, FaultProfile::Trim)
+        .unwrap_or_else(|| panic!("{m:?} was not caught in 2,000 trim seeds"));
+    assert!(
+        ids.contains(&v.id),
+        "{m:?}: seed {seed} failed invariant {}, not {ids:?}: {}",
+        v.id,
+        v.detail
+    );
+}
+
+#[test]
+fn trim_catches_gc_deletes_fences() {
+    // A pass that forgets the kept fences deletes an epoch-start slot below the floor (13).
+    caught_by(Mutation::GcDeletesFences, &[12, 13]);
+}
+
+#[test]
+fn trim_catches_gc_ignores_pins() {
+    // A pass that forgets the floor's pins deletes a slot or blob holding a live value (14).
+    caught_by(Mutation::GcIgnoresPins, &[14]);
+}
+
+#[test]
+fn trim_catches_skip_fence_witness() {
+    // An owner whose fence landed in a hole serves on it instead of restarting: its next
+    // segment is a batch put in or above the hole (12).
+    caught_by(Mutation::SkipFenceWitness, &[12]);
+}
+
+#[test]
+fn trim_catches_gc_uses_unsummarised_floor() {
+    // Counting unsummarised checkpoints toward `keep_checkpoints` raises the floor above the
+    // keep-th newest eligible one (15). In the simulator every summary carries the right pins,
+    // so no live value is lost (14 cannot see it): over trim seeds 0..2000 the bug changed
+    // the floors of 731 runs and lost nothing.
+    caught_by(Mutation::GcUsesUnsummarisedFloor, &[15]);
+}

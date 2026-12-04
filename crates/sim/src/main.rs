@@ -19,7 +19,7 @@
 //! `coverage` prints it, such as `T21`, `slot:OlderWhileFencing` or `outcome:Unknown`, or a
 //! transition pair `T20>T21`) and the invariants hold; it exits 1 if there are none.
 //! Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`. Fault profiles:
-//! `standard` (default), `checkpoint-damage`.
+//! `standard` (default), `checkpoint-damage`, `trim`.
 //!
 //! `search` runs the coverage-guided genome search (`cambiumdb_sim::search`) for N seconds of
 //! wall time, writing each kept genome to `DIR/NNNN.genome` as it is found (default
@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   cambiumdb-sim run --seeds A..B [--profile s3-standard|s3-express|seaweedfs-local]
-      [--faults standard|checkpoint-damage] [--zombie] [--jobs N]
+      [--faults standard|checkpoint-damage|trim] [--zombie] [--jobs N]
       --jobs N   worker threads (default 4, fixed; the sweep never sizes itself to the machine)
   cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]
   cambiumdb-sim replay --genome FILE [--trace]
@@ -284,6 +284,8 @@ struct Totals {
     notices_lost: u64,
     compactor_skips: u64,
     compactor_reloads: u64,
+    gc_passes: u64,
+    gc_deleted: u64,
     failures: Vec<(u64, InvariantViolation)>,
     /// Every owner's coverage, over every seed (failed ones too).
     coverage: Coverage,
@@ -309,8 +311,10 @@ impl Totals {
             match n {
                 Notice::CheckpointSkipped { .. } => self.compactor_skips += 1,
                 Notice::CompactorReloaded { .. } => self.compactor_reloads += 1,
-                // No profile turns log retention on yet (Task 27's `trim` will).
-                Notice::GcPass { .. } => {}
+                Notice::GcPass { deleted, .. } => {
+                    self.gc_passes += 1;
+                    self.gc_deleted += deleted;
+                }
             }
         }
         for (_, o, _) in &r.acks {
@@ -382,9 +386,14 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
         t.skipped_checkpoints
     );
     println!(
-        "  compactors: crashes {}, notices lost {}, checkpoints skipped {}, reloads {} \
-         (C rows below: their transitions)",
-        t.compactor_crashes, t.notices_lost, t.compactor_skips, t.compactor_reloads
+        "  compactors: crashes {}, notices lost {}, checkpoints skipped {}, reloads {}, \
+         gc passes {} deleting {} objects (C rows below: their transitions)",
+        t.compactor_crashes,
+        t.notices_lost,
+        t.compactor_skips,
+        t.compactor_reloads,
+        t.gc_passes,
+        t.gc_deleted
     );
     for (seed, v) in &t.failures {
         println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
@@ -792,6 +801,7 @@ fn faults_label(f: FaultProfile) -> &'static str {
     match f {
         FaultProfile::Standard => "",
         FaultProfile::CheckpointDamage => " (checkpoint-damage)",
+        FaultProfile::Trim => " (trim)",
     }
 }
 

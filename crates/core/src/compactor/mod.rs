@@ -318,6 +318,16 @@ impl Compactor {
         self.phase.name()
     }
 
+    /// The floor of the GC pass in progress, once it has chosen one; `None` otherwise. A pass
+    /// that ends reports its floor in `Notice::GcPass`; this is how a checker learns the floor
+    /// of one cut short by a crash.
+    pub fn gc_floor(&self) -> Option<SegNo> {
+        match &self.phase {
+            Phase::Gc(g) => g.floor.as_ref().map(|f| f.segment),
+            _ => None,
+        }
+    }
+
     /// What this compactor reached so far; empty unless the `coverage` feature is on.
     pub fn coverage(&self) -> &Coverage {
         &self.coverage

@@ -40,6 +40,7 @@ fn runs() -> Vec<(String, SimConfig, OwnerConfig)> {
         ("standard", false, FaultProfile::Standard),
         ("zombie", true, FaultProfile::Standard),
         ("checkpoint-damage", false, FaultProfile::CheckpointDamage),
+        ("trim", false, FaultProfile::Trim),
     ] {
         for seed in 0..24 {
             let cfg = real::sim_config(seed, s3(), zombie, profile);

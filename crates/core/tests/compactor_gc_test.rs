@@ -534,6 +534,19 @@ fn race(seed: u64) -> bool {
                         StorageResponse::Get(Ok(objects.get(key).cloned()))
                     }
                     StorageRequest::Delete { key } => {
+                        // A log slot is deleted only by a pass, below the floor it reports.
+                        if let Some(slot) = key
+                            .as_str()
+                            .starts_with(keys::log_prefix(&ns()).as_str())
+                            .then(|| keys::parse_number(key))
+                            .flatten()
+                        {
+                            assert!(
+                                cs[i].gc_floor().is_some_and(|f| slot < f.0),
+                                "seed {seed}: log/{slot} deleted outside a pass's floor {:?}",
+                                cs[i].gc_floor()
+                            );
+                        }
                         // Some deletes fail: Transient (not applied), or Ambiguous (applied
                         // or not); the compactor retries both.
                         let (applied, resp) = match next(8) {
@@ -590,6 +603,10 @@ fn race(seed: u64) -> bool {
         }
     }
     assert_eq!(landed, log.len(), "seed {seed}: the run stalled");
+    assert!(
+        cs.iter().all(|c| c.gc_floor().is_none()),
+        "seed {seed}: an idle compactor reports a pass's floor"
+    );
 
     let newest = created.iter().max().expect("a checkpoint was written");
     assert!(

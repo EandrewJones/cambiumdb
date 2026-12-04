@@ -9,7 +9,7 @@ use crate::stepping::{
 };
 use crate::storage_model::{classify, FaultCounts, Issued, LatencyProfile, StorageModel};
 use crate::workload;
-use cambiumdb_core::compactor::{Compactor, CompactorInput};
+use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput};
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -158,6 +158,10 @@ enum EventKind {
     CompactorTick {
         compactor: usize,
     },
+    /// Starts the run's late compactor (`CompactorSetup::late`).
+    StartCompactor {
+        config: CompactorConfig,
+    },
     /// A notice, grant or eviction for a compactor; dropped if it crashed first.
     ToCompactor {
         compactor: usize,
@@ -177,6 +181,7 @@ impl EventKind {
             EventKind::CompactorStorageDone { .. }
                 | EventKind::CompactorTick { .. }
                 | EventKind::ToCompactor { .. }
+                | EventKind::StartCompactor { .. }
         )
     }
 }
@@ -433,7 +438,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             .collect();
         let primary = sim.start_owner_as(Instant(0), StartCause::Initial);
         for _ in 0..cfg.compactors.count {
-            sim.start_compactor(StartCause::Initial);
+            sim.start_compactor(StartCause::Initial, cfg.compactors.config);
         }
         let last_at = submissions.iter().map(|s| s.at.0).max().unwrap_or(0);
         for s in submissions {
@@ -456,6 +461,11 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             // In the first half of the workload, so that it recovers while clients still send.
             let at = sim.rng.next_u64() % (last_at / 2 + 1);
             sim.schedule(primary, Instant(at), EventKind::StartOwner);
+        }
+        if let Some(config) = cfg.compactors.late {
+            // Drawn only with a late compactor, so other runs keep their random stream.
+            let at = sim.rng.next_u64() % (last_at / 2 + 1);
+            sim.schedule_compactor(Instant(at), EventKind::StartCompactor { config });
         }
         sim
     }
@@ -1160,6 +1170,10 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             }
             EventKind::CompactorTick { compactor } => {
                 self.feed_compactor(compactor, CompactorInput::Tick);
+                return;
+            }
+            EventKind::StartCompactor { config } => {
+                self.start_compactor(StartCause::Zombie, config);
                 return;
             }
             EventKind::ToCompactor { compactor, input } => {

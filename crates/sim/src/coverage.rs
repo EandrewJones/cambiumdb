@@ -24,6 +24,9 @@ use std::fmt::Write;
 /// 16, 5498 and 20 times (2026-12-04). With the fence witness, T27 (reached without log
 /// retention when a compactor checkpoints and summarises a recovering owner's fence before its
 /// witness List runs) is reached 19, 64 and 26 times, and T24 19, 109 and 29 (2026-12-04).
+/// The trim profile (`--faults trim`) reaches T27 77 times and T24 52, and the rarest GC item,
+/// C14, 9938 times; the other three configurations count as before it, seed for seed
+/// (2026-12-04).
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.
@@ -34,8 +37,8 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
     // No item depends on `zombie`: pauses give a non-zombie run an older owner racing a newer
     // one, which is everything the second owner adds (T6, T21, T22, T24, OlderWhileFencing),
     // and a compactor crash leaves a dead compactor's checkpoint landing under its
-    // replacement, which reaches C8 without a second compactor. Only C4 depends on `faults`;
-    // an owner's recovery, unlike a compactor's load, reaches T26 without damage, since a
+    // replacement, which reaches C8 without a second compactor. C4, C9 and C12 to C14 depend
+    // on `faults`; an owner's recovery, unlike a compactor's load, reaches T26 without damage, since a
     // recovery that lists a checkpoint the compactor then thins finds it missing.
     let _ = zombie;
     let mut out = vec![
@@ -50,35 +53,43 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
              fence stops it at the fence slot; only a corrupt store reaches a slot above it",
         ),
         (
-            Item::Compactor(CompactorTransition::C9),
-            "the log is always one hash chain (a slot is put if absent, after the slot below \
-             it), notices carry the bytes that landed, and nothing deletes a log slot before \
-             PR 3; only a damaged segment or notice reaches it",
-        ),
-        (
             Item::Compactor(CompactorTransition::C11),
             "the storage model injects no Permanent error, and a compactor's other close (an \
              encoding that does not decode to itself) is a bug the invariants report",
         ),
     ];
-    for c in [
-        CompactorTransition::C12,
-        CompactorTransition::C13,
-        CompactorTransition::C14,
-    ] {
+    if faults == FaultProfile::Trim {
         out.push((
-            Item::Compactor(c),
-            "no profile turns log retention on, so no garbage collection runs (the trim \
-             profile will)",
+            Item::Compactor(CompactorTransition::C9),
+            "too rare to gate: a lagging compactor notified of a slot that the other \
+             compactor's garbage collection deletes before it reads it finds the slot empty \
+             and reloads; seeds 0..10000 reach it once",
         ));
+    } else {
+        out.push((
+            Item::Compactor(CompactorTransition::C9),
+            "the log is always one hash chain (a slot is put if absent, after the slot below \
+             it), notices carry the bytes that landed, and without log retention nothing \
+             deletes a log slot; only a damaged segment or notice reaches it",
+        ));
+        for c in [
+            CompactorTransition::C12,
+            CompactorTransition::C13,
+            CompactorTransition::C14,
+        ] {
+            out.push((
+                Item::Compactor(c),
+                "only the trim profile turns log retention on, so no garbage collection runs",
+            ));
+        }
     }
     if faults != FaultProfile::CheckpointDamage {
         out.push((
             Item::Compactor(CompactorTransition::C4),
             "with no damage a load skips only a checkpoint deleted between its List and its \
-             Get; it Gets the newest listed first, and thinning deletes only below the newest \
-             2 eligible ones, so two more checkpoints would have to be written within that one \
-             round trip",
+             Get; it Gets the newest listed first, and neither thinning nor garbage collection \
+             deletes the newest eligible one, so a newer checkpoint would have to be written \
+             and summarised, and a pass delete the one listed, within that one round trip",
         ));
     }
     out

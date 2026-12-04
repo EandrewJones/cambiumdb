@@ -5,7 +5,7 @@
 //! deliberately with `UPDATE_BUDGETS=1 cargo test -p cambiumdb-sim --test request_budget_test`.
 use cambiumdb_core::checkpoint_policy::{checkpoint_due, TriggerState};
 use cambiumdb_core::cost::{cost_estimate, BucketKind, CostInputs, Preset, Prices};
-use cambiumdb_sim::real::{budget_run, RequestCounts, BUDGET_IDLE_US, BUDGET_OPS};
+use cambiumdb_sim::real::{budget_run, trim_budget_run, RequestCounts, BUDGET_IDLE_US, BUDGET_OPS};
 use cambiumdb_sim::stepping::ReqOp;
 use std::fmt::Write;
 
@@ -15,6 +15,9 @@ const PRESETS: [(&str, Preset); 3] = [
     ("balanced", Preset::Balanced),
     ("cost-first", Preset::CostFirst),
 ];
+/// The most LISTs a GC pass that is not a sweep may issue: `sum/` then `ckpt/` (spec section
+/// 3.2, steady-state passes need no `log/` LIST).
+const LISTS_PER_PASS: f64 = 2.0;
 /// Headroom over the formula.
 const SLACK: f64 = 1.1;
 /// Host memory for the preset's compactor budget; only whether it is 0 matters.
@@ -145,6 +148,43 @@ fn rows() -> Vec<Row> {
             }
         }
     }
+    // Log retention on (Balanced, keep 2, the trim profile's frequent trigger and a sweep
+    // every 3rd pass): every count is a ratchet, and the most LISTs one steady-state pass
+    // issued is budgeted at 2. Those last rows count passes and LISTs, not per 1,000 ops.
+    let run = trim_budget_run(1);
+    for (&(op, prefix), &n) in &run.counts {
+        out.push(Row {
+            preset: "trim",
+            op,
+            prefix,
+            per_1000: n as f64 * 1000.0 / f64::from(BUDGET_OPS),
+            formula: None,
+        });
+    }
+    let gc = run.gc;
+    assert!(gc.passes > 0 && gc.sweeps > 0, "{gc:?}");
+    for (prefix, value, formula) in [
+        ("gc-passes", gc.passes as f64, None),
+        ("gc-sweeps", gc.sweeps as f64, None),
+        (
+            "per-gc-pass-max",
+            gc.max_lists_per_pass as f64,
+            Some(LISTS_PER_PASS),
+        ),
+        (
+            "per-gc-sweep",
+            gc.sweep_lists as f64 / gc.sweeps as f64,
+            None,
+        ),
+    ] {
+        out.push(Row {
+            preset: "trim",
+            op: ReqOp::List,
+            prefix,
+            per_1000: value,
+            formula,
+        });
+    }
     out.sort_by_key(|r| (r.preset, r.op, r.prefix));
     out
 }
@@ -158,7 +198,11 @@ fn table(rows: &[Row]) -> String {
          # PUT ckpt = 1.1 * the trigger's prediction;\n\
          # GET log-while-idle = the fallback polls in the run's final 60 s of idle (0, but 1\n\
          #   at latency-first's 60 s poll): a caught-up compactor reads nothing else;\n\
-         # others = their own count (a ratchet). Rewrite with UPDATE_BUDGETS=1.\n",
+         # others = their own count (a ratchet). Rewrite with UPDATE_BUDGETS=1.\n\
+         # trim: Balanced with log retention (keep 2, a checkpoint every 1-2 segments, a sweep\n\
+         #   every 3rd GC pass); LIST gc-passes / gc-sweeps count passes, per-gc-pass-max is\n\
+         #   the most LISTs one steady-state pass issued (budget 2), per-gc-sweep the mean\n\
+         #   LISTs of a sweep: these four are not per 1,000 ops.\n",
     );
     for r in rows {
         let budget = r.formula.unwrap_or(r.per_1000);

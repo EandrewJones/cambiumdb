@@ -102,7 +102,7 @@ fn search_keeps_only_new_pairs() {
 /// `stall` is tried at 0 too, the worst case measured (a stalled request keeps its owner busy,
 /// so it cannot be paused), and so is a single client, whose owner is idle most often.
 ///
-/// 144 runs take about 15 s in a debug build and 3 s in the sweep profile, so it is ignored
+/// 216 runs (144 before the trim profile) take about 15 s in a debug build and 3 s in the sweep profile, so it is ignored
 /// in normal runs: CI runs it in the sweep profile, which keeps core's debug assertions on
 /// (`cargo test -p cambiumdb-sim --profile sweep --test genome_test -- --ignored`), and
 /// cargo-mutants includes it.
@@ -110,7 +110,11 @@ fn search_keeps_only_new_pairs() {
 #[ignore = "15 s in debug; CI runs it in the sweep profile"]
 fn corner_genomes_finish() {
     for latency in Latency::ALL {
-        for profile in [FaultProfile::Standard, FaultProfile::CheckpointDamage] {
+        for profile in [
+            FaultProfile::Standard,
+            FaultProfile::CheckpointDamage,
+            FaultProfile::Trim,
+        ] {
             for zombie in [false, true] {
                 for stall in [0.0, MAX_FAULT_RATE] {
                     for clients in [1, MAX_CLIENTS] {
