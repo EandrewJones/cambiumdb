@@ -11,7 +11,7 @@ and scenario give the same event stream here as natively.
 | `new SimSession(scenarioJson)` | a session; throws the parse error's message |
 | `step()` | the next step as JSON text, or `undefined` when the run is over |
 | `step_n(n)` | a JSON array of up to `n` steps (empty once the run is over) |
-| `run_until(stopJson, budget)` | `{"stopped": "condition" \| "finished" \| "budget", "last": <last step or null>}` as JSON text; throws on a bad stop |
+| `run_until(stopJson, budget)` | `{"stopped": "condition" \| "finished" \| "budget", "last": <last step or null>}` as JSON text; throws on a bad stop. Always takes at least one step (if `budget > 0`), even when the condition already holds |
 | `snapshot()` | the whole state so far, as JSON text |
 | `schema_version()` | the version of the step and snapshot JSON (a number) |
 
@@ -31,6 +31,17 @@ for (;;) {
 const snapshot = JSON.parse(session.snapshot());
 console.log(snapshot.acks); // { committed, conflict, not_committed, unknown, lost, recent }
 ```
+
+## Event order
+
+- Step 1 also reports what building the run did: the first owner's `owner_started` and its
+  first `request_sent`, with step 1's `now_us`. A `snapshot()` taken before the first step
+  can already list those requests in `inflight`.
+- A step's `phase_changed` events come after the scheduler step's other events, its random
+  crashes and pauses included, so a `phase_changed` can follow a `crashed` or
+  `owner_started` of the same step. An owner crashed in that step reports no phase change.
+- A reply to a paused owner is a `reply` with `delivered: true`, then a `held`. If the
+  owner is crashed before it resumes, the held reply is dropped without an event.
 
 ## Scenarios
 

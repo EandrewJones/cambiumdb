@@ -1,7 +1,9 @@
 //! Golden fingerprints of a fixed set of runs, recorded before the simulator was made
-//! steppable. Every refactor since must leave them unchanged: a mismatch means a random draw
-//! or an event moved. `CAMBIUMDB_BLESS=1 cargo test -p cambiumdb-sim --test golden_test`
-//! rewrites `tests/golden/fingerprints.txt`; do that only for an intended change in behaviour.
+//! steppable, plus the event streams of seed 42 and of one scenario. Every refactor since
+//! must leave them unchanged: a mismatch means a random draw or an event moved.
+//! `CAMBIUMDB_BLESS=1 cargo test -p cambiumdb-sim --test golden_test` rewrites the files in
+//! `tests/golden/` (filter by test name to rewrite one); do that only for an intended change
+//! in behaviour.
 //!
 //! Debug-build time of this test: about 3.5 s (under the 60 s limit, so it is not ignored).
 use cambiumdb_core::types::OwnerConfig;
@@ -123,32 +125,61 @@ fn seed42() -> Run {
     Run::new(Scenario::from_json(r#"{"schema":1,"run":{"seed":42}}"#).unwrap())
 }
 
-/// The event stream of seed 42, as step count, a hash of every step's JSON, and the final
-/// snapshot's length. A mismatch means an event or its JSON moved.
-#[test]
-fn event_stream_matches_golden() {
-    let mut run = seed42();
+/// The event stream of `run`, stepped to the end, as step count, a hash of every step's
+/// JSON, and the final snapshot's length.
+fn event_stream(mut run: Run) -> String {
     let (mut hash, mut steps) = (0xcbf2_9ce4_8422_2325u64, 0u64);
     while let Some(step) = run.step() {
         fnv1a(&mut hash, step.to_json().as_bytes());
         fnv1a(&mut hash, b"\n");
         steps += 1;
     }
-    let actual = format!(
+    format!(
         "steps {steps}\nevents {hash:016x}\nsnapshot_len {}\n",
         run.snapshot().to_json().len()
-    );
+    )
+}
+
+/// Compares `actual` with the golden file `name` (passed in as `golden`, read at compile
+/// time), or rewrites the file under `CAMBIUMDB_BLESS=1`.
+fn check_golden(name: &str, actual: &str, golden: &str) {
     // Blessing writes a file, which wasip1 cannot do; the wasm run only compares.
     #[cfg(not(target_os = "wasi"))]
     if std::env::var("CAMBIUMDB_BLESS").is_ok_and(|v| v == "1") {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/golden/events-seed42.txt"
-        );
-        std::fs::write(path, &actual).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(&path, actual).unwrap_or_else(|e| panic!("{path}: {e}"));
         return;
     }
-    assert_eq!(actual, include_str!("golden/events-seed42.txt"));
+    assert_eq!(actual, golden, "{name} differs");
+}
+
+/// The event stream of seed 42. A mismatch means an event or its JSON moved.
+#[test]
+fn event_stream_matches_golden() {
+    check_golden(
+        "events-seed42.txt",
+        &event_stream(seed42()),
+        include_str!("golden/events-seed42.txt"),
+    );
+}
+
+const PAUSE_BEFORE_FENCE: &str = include_str!("scenarios/pause-before-fence.json");
+
+/// A scenario run, forced pause included: its fingerprint and its event stream. A mismatch
+/// means a forced action, a random draw or an event moved.
+#[test]
+fn scenario_matches_golden() {
+    let scenario = Scenario::from_json(PAUSE_BEFORE_FENCE).unwrap();
+    let fingerprint = Run::new(scenario.clone()).finish().fingerprint();
+    let actual = format!(
+        "fingerprint {fingerprint:016x}\n{}",
+        event_stream(Run::new(scenario))
+    );
+    check_golden(
+        "events-pause-before-fence.txt",
+        &actual,
+        include_str!("golden/events-pause-before-fence.txt"),
+    );
 }
 
 #[test]

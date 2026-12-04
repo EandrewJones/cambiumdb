@@ -15,6 +15,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The default extra latency of a forced stall, past the 30 s op deadline.
 pub const DEFAULT_STALL_US: u64 = 31_000_000;
 
+/// The longest forced stall or pause a scenario may ask for: one day. Simulated time is a
+/// `u64` of microseconds, and a larger delay could overflow it.
+pub const MAX_DELAY_US: u64 = 86_400_000_000;
+
 /// The phase names a trigger may wait for.
 pub const PHASES: [&str; 6] = [
     "claim_epoch",
@@ -259,6 +263,17 @@ fn probability(field: &str, v: f64) -> Result<f64, String> {
     }
 }
 
+/// `v`, if it is at most [`MAX_DELAY_US`]; otherwise an error naming `field`.
+fn delay(field: &str, v: u64) -> Result<u64, String> {
+    if v <= MAX_DELAY_US {
+        Ok(v)
+    } else {
+        Err(format!(
+            "{field}: {v} is more than one day ({MAX_DELAY_US} us)"
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverrideJson {
@@ -333,7 +348,7 @@ impl OverrideJson {
                     (Some(c), None) => Action::Crash { owner: c.owner },
                     (None, Some(p)) => Action::Pause {
                         owner: p.owner,
-                        for_us: p.for_us,
+                        for_us: delay("pause.for_us", p.for_us)?,
                     },
                     _ => {
                         return Err(
@@ -396,7 +411,7 @@ fn convert_force(
         "ambiguous_not_landed" => ForcedFault::AmbiguousNotLanded,
         "transient" => ForcedFault::Transient,
         "stall" => ForcedFault::Stall {
-            stall_us: stall_us.unwrap_or(DEFAULT_STALL_US),
+            stall_us: delay("stall_us", stall_us.unwrap_or(DEFAULT_STALL_US))?,
         },
         "corrupt_checkpoint" => ForcedFault::CorruptCheckpoint {
             byte: byte.unwrap_or(0),

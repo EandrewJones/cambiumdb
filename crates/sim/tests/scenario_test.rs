@@ -2,7 +2,7 @@
 use cambiumdb_sim::genome::{Genome, Latency};
 use cambiumdb_sim::real::RealRun;
 use cambiumdb_sim::real::{sim_config, FaultProfile};
-use cambiumdb_sim::scenario::{Scenario, DEFAULT_STALL_US};
+use cambiumdb_sim::scenario::{Scenario, DEFAULT_STALL_US, PHASES};
 use cambiumdb_sim::stepping::{
     AckOutcome, Event, KeyClass, OverrideState, OwnerStatus, ReplyResult, ReqOp, Run, Snapshot,
     StartCause, Step,
@@ -146,6 +146,46 @@ fn rejects_rates_outside_unit_interval() {
     }
     // The bounds themselves are fine.
     parse(r#"{"schema":1,"run":{"seed":1,"crash_rate":1.0,"pause_rate":0.0}}"#);
+}
+
+#[test]
+fn rejects_delays_over_a_day() {
+    // Past a day, simulated time could overflow when the delay is added to it.
+    rejects(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"request":{"class":"log","op":"put","nth":0},"force":"stall","stall_us":18446744073709551615}]}"#,
+        "stall_us",
+    );
+    rejects(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"when":{"step":3},"pause":{"owner":0,"for_us":86400000001}}]}"#,
+        "pause.for_us",
+    );
+    // A day itself is fine.
+    parse(
+        r#"{"schema":1,"run":{"seed":1},"overrides":[{"request":{"class":"log","op":"put","nth":0},"force":"stall","stall_us":86400000000},{"when":{"step":3},"pause":{"owner":0,"for_us":86400000000}}]}"#,
+    );
+}
+
+#[test]
+fn phase_names_are_triggerable() {
+    // Every phase name the simulator reports (core's `Phase::name`, through
+    // `Owner::phase_name`) must be one a trigger accepts, and every one a trigger accepts
+    // must be reported by some run: a rename in core fails here.
+    let mut seen = std::collections::BTreeSet::new();
+    for (seed, zombie) in [(1, false), (5, false), (42, false), (91, true), (3, true)] {
+        let json = serde_json::json!({"schema": 1, "run": {"seed": seed, "zombie": zombie}});
+        let mut run = Run::new(parse(&json.to_string()));
+        while let Some(step) = run.step() {
+            for e in &step.events {
+                if let Event::PhaseChanged { from, to, .. } = e {
+                    seen.insert(from.clone());
+                    seen.insert(to.clone());
+                }
+            }
+        }
+    }
+    let phases: std::collections::BTreeSet<String> =
+        PHASES.iter().map(|p| (*p).to_owned()).collect();
+    assert_eq!(seen, phases);
 }
 
 // Forced request faults. Every test uses a quiet seed-only run (no random faults, crashes or
@@ -633,6 +673,38 @@ fn action_on_dead_owner_inapplicable() {
         );
     }
     assert_eq!(d.applied_events(), vec![0]);
+    assert_eq!(d.snap.owners[0].status, OwnerStatus::Crashed);
+    d.real.check().expect("invariants hold");
+}
+
+#[test]
+fn crash_while_paused_does_not_resume() {
+    // A forced crash of a paused owner: its resumption later finds the slot dead, and must
+    // report nothing.
+    let d = run_all(forced(
+        "standard",
+        serde_json::json!([
+            {"when": {"step": 5}, "pause": {"owner": 0, "for_us": 1000}},
+            {"when": {"step": 6}, "crash": {"owner": 0}},
+        ]),
+    ));
+    assert_eq!(
+        d.statuses(),
+        vec![
+            OverrideState::Applied { sim_step: 5 },
+            OverrideState::Applied { sim_step: 6 },
+        ]
+    );
+    assert!(d.events().any(|e| *e
+        == Event::Crashed {
+            owner: 0,
+            forced: true
+        }));
+    assert!(
+        d.events()
+            .all(|e| !matches!(e, Event::Resumed { owner: 0 })),
+        "a crashed slot resumed"
+    );
     assert_eq!(d.snap.owners[0].status, OwnerStatus::Crashed);
     d.real.check().expect("invariants hold");
 }

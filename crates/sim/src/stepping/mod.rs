@@ -271,7 +271,9 @@ impl Run {
     }
 
     /// Steps until `stop` holds, the run finishes, or `budget` steps have been taken, and
-    /// returns why, with the last step taken (`None` if none was).
+    /// returns why, with the last step taken (`None` if none was). The condition is checked
+    /// only after a step, so a positive budget always takes at least one step, even if the
+    /// condition already holds.
     pub fn run_until(&mut self, stop: &Stop, budget: u64) -> (StopReason, Option<Step>) {
         let mut last = None;
         for _ in 0..budget {

@@ -35,6 +35,9 @@
 //! `--zombie` only with `--seed-baseline`, and `replay --genome` takes no `--seed` or
 //! configuration flags (the genome holds its whole configuration), and neither does
 //! `replay --scenario`. `find` takes none of those and no `--trace`.
+// The binary runs natively only, so the determinism guard in `crates/sim/clippy.toml` (no std
+// f64 transcendentals) is for the library.
+#![allow(clippy::disallowed_methods)]
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::coverage::Transition;
 use cambiumdb_core::owner::Notice;
@@ -505,7 +508,7 @@ fn replay_scenario(args: &Args) -> ExitCode {
                 ok = false;
             }
             OverrideState::Pending => {
-                println!("override {i}: pending (never matched)");
+                println!("override {i}: pending (never matched, or its put never completed)");
                 ok = false;
             }
         }

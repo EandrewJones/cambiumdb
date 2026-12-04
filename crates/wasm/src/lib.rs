@@ -58,7 +58,8 @@ impl SimSession {
         steps_json(&mut self.run, n)
     }
 
-    /// Steps until the stop condition holds, the run ends or `budget` steps pass.
+    /// Steps until the stop condition holds, the run ends or `budget` steps pass. Always takes
+    /// at least one step (when `budget > 0`), even if the condition already holds.
     pub fn run_until(&mut self, stop_json: &str, budget: u32) -> Result<String, JsError> {
         run_until_json(&mut self.run, stop_json, budget).map_err(|e| JsError::new(&e))
     }
@@ -152,16 +153,11 @@ mod tests {
         assert_eq!(acks["unknown"], count(|o| matches!(o, O::Unknown)));
         assert_eq!(acks["lost"], report.lost.len() as u64);
     }
-}
-
-#[cfg(test)]
-mod last_tests {
-    use super::*;
 
     #[test]
     fn run_until_json_last_is_null_without_steps() {
-        let mut r = session_new(r#"{"schema":1,"run":{"seed":7}}"#).unwrap();
-        let v: serde_json::Value =
+        let mut r = run(r#"{"schema":1,"run":{"seed":7}}"#);
+        let v: Value =
             serde_json::from_str(&run_until_json(&mut r, r#"{"step":5}"#, 0).unwrap()).unwrap();
         assert_eq!(v["stopped"], "budget");
         assert!(v["last"].is_null());

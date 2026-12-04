@@ -40,7 +40,7 @@ pub struct Run { … }
 impl Run {
     pub fn new(scenario: Scenario) -> Run;                       // events on
     pub fn step(&mut self) -> Option<Step>;                      // None once finished
-    pub fn run_until(&mut self, stop: &Stop, budget: u64) -> Option<Step>; // last step taken
+    pub fn run_until(&mut self, stop: &Stop, budget: u64) -> (StopReason, Option<Step>); // why it stopped, last step taken
     pub fn snapshot(&self) -> Snapshot;
     pub fn finish(self) -> RealRun;                              // drains the rest, events off
 }
@@ -64,6 +64,8 @@ pub struct Step { pub n: u64, pub sim_step: u64, pub now_us: u64, pub events: Ve
 ```
 
 `n` counts `Run::step` calls from 1 (the page's scrub position); `sim_step` is the scheduler's step count (the CLI's "step N" in violation details). The events are listed under "Contract with the page".
+
+`run_until` always takes at least one step, even if the condition already holds; with a budget of 0 it takes none and returns `(budget, None)`.
 
 ### 5. Snapshot
 
@@ -168,7 +170,15 @@ pub enum Event {
 //   | ambiguous { landed: bool } | transient.  A corrupted checkpoint replies `created`, with planned_fault telling why.
 //   Flattened into reply: {"kind": "reply", …, "result": "ambiguous", "landed": true}.
 // AckOutcome: committed | conflict | not_committed | unknown.
-// phase_changed has from == to when only the epoch moved.
+// phase_changed has from == to when only the epoch moved. It is computed at the end of the scheduler
+//   step, after that step's random crash and pause draws, so it may follow a crashed, paused or
+//   owner_started of the same step; an owner crashed in the same step reports no phase change.
+// Step 1 also carries what building the run did (the initial owner_started and its first
+//   request_sent) with step 1's now_us, so the snapshot before step 1 can show requests in flight
+//   that no event has reported yet.
+// A reply to a paused owner is reply { delivered: true } then held. If that owner is crashed before
+//   it resumes, the held input is dropped silently. The slot's inflight count drops when the reply
+//   arrives, not when the held input is handed over.
 // A per-step violation (invariant_broken, at per_step) appears again as invariant_broken { at: end }
 //   at the finish, because the end check sees it too.
 ```

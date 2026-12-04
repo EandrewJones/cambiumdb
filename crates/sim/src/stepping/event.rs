@@ -149,18 +149,29 @@ pub enum Event {
         /// A put that created its object.
         created: bool,
         /// False when the owner crashed first: the effect happened, the reply was dropped.
+        /// True for a reply to a paused owner too: it reached the owner's slot, and the
+        /// `held` that follows says it waits for the resume (see [`Event::Held`]). The slot's
+        /// in-flight count drops here, when the reply arrives, not when a held reply is
+        /// finally handed to the owner.
         delivered: bool,
     },
     TimerFired {
         owner: usize,
         delivered: bool,
     },
-    /// Input held back while its owner is paused.
+    /// Input held back while its owner is paused, handed to it when it resumes at
+    /// `until_us`. A held reply follows its `reply` (`delivered: true`) in the same step. If
+    /// the owner is crashed before it resumes, the held input is dropped without an event.
     Held {
         owner: usize,
         until_us: u64,
     },
     /// `from == to` when only the epoch moved.
+    ///
+    /// Computed at the end of the scheduler step, after that step's random crash and pause
+    /// draws, so it may follow a `crashed`, `paused` or `owner_started` of the same step. An
+    /// owner crashed in the step reports no phase change for it: a crashed slot keeps its
+    /// last reported phase.
     PhaseChanged {
         owner: usize,
         from: String,
@@ -246,6 +257,14 @@ impl Event {
 }
 
 /// What one step of a run did.
+///
+/// Step 1 also carries what building the run did: the initial `owner_started` and the first
+/// owner's first `request_sent`, reported with step 1's `now_us`. So a snapshot taken
+/// before step 1 can show requests in flight that no event has reported yet.
+///
+/// Within a scheduler step, the events come in the order they happened; the step's
+/// `phase_changed` events come after those (see [`Event::PhaseChanged`]), then whatever a
+/// forced crash or pause fired after the step caused.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Step {
     /// The Run step number, counting from 1.

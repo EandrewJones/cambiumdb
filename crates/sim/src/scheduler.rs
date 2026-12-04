@@ -771,11 +771,15 @@ impl<M: StateMachine> Sim<M> {
     }
 
     /// Ends a pause, then sends the owner traffic: alternately an earlier op again (same
-    /// `op_id`, new tag) and a copy of one under a fresh `op_id`.
+    /// `op_id`, new tag) and a copy of one under a fresh `op_id`. A slot crashed while paused
+    /// (only a forced crash can do that) stays dead: no `resumed`, no traffic.
     fn resume(&mut self, owner: usize) {
         self.machines[owner].paused_until = None;
+        if self.machines[owner].machine.is_none() {
+            return;
+        }
         self.emit(|| Event::Resumed { owner });
-        if self.machines[owner].machine.is_none() || self.submissions.is_empty() {
+        if self.submissions.is_empty() {
             return;
         }
         let tags: Vec<ClientTag> = self.submissions.keys().copied().collect();
