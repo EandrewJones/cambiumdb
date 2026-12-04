@@ -78,6 +78,8 @@ fn fingerprints_match_golden() {
         .map(|(label, cfg, owner)| format!("{label} {:016x}", simulate(cfg, owner).fingerprint()))
         .collect();
     let actual = lines.join("\n") + "\n";
+    // Blessing writes a file, which wasip1 cannot do; the wasm run only compares.
+    #[cfg(not(target_os = "wasi"))]
     if std::env::var("CAMBIUMDB_BLESS").is_ok_and(|v| v == "1") {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/fingerprints.txt");
         std::fs::write(path, &actual).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -136,6 +138,8 @@ fn event_stream_matches_golden() {
         "steps {steps}\nevents {hash:016x}\nsnapshot_len {}\n",
         run.snapshot().to_json().len()
     );
+    // Blessing writes a file, which wasip1 cannot do; the wasm run only compares.
+    #[cfg(not(target_os = "wasi"))]
     if std::env::var("CAMBIUMDB_BLESS").is_ok_and(|v| v == "1") {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
