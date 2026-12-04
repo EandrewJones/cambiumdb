@@ -54,8 +54,8 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 | unique states | 43,967,668 |
 | total states generated | 123,555,225 |
 | max depth | 42 |
-| wall time | 391 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04, with checkpoint thinning). 262 s before thinning, 157 s in release before the ratio trigger (2026-12-03) |
-| peak memory | under the 4 GB cap (the run was wrapped in `prlimit --as=4000000000`); 0.61 GB before thinning |
+| wall time | 384 s, 4 threads, depth-first, `sweep` profile (debug assertions on; 2026-12-04, with checkpoint thinning). 262 s before thinning, 157 s in release before the ratio trigger (2026-12-03) |
+| peak memory | 0.64 GB resident (`/usr/bin/time -v`, 654,468 kB maximum resident set size, 2026-12-04); 0.61 GB before thinning |
 | result | all five properties hold; all seven reachability checks find an example |
 
 The ratio checkpoint trigger raised the count from 31,225,910 to 33,347,978 unique states (+6.8%): the owner now remembers C, the size of the last checkpoint written or loaded, as part of its state, and a checkpoint can fire after one segment instead of every second one, so more interleavings with in-flight checkpoint puts exist. Before it, the counts were unchanged by time-embedded op ids, `Input::WallClock` and expiry (checked again 2026-12-04 at the same bounds): the model sends no wall clock, so no owner ever raises a cutoff, its op ids carry time 0, and `window_us` is pinned at 0 in `owner_config`.
@@ -85,7 +85,7 @@ The brief's starting point was 2 owners, 3 slots, 2 ops + resubmit, 1 crash, 2 f
 
 With `faults: 1`, no run combines two faults: for example, an ambiguous epoch claim followed by an ambiguous segment put, two failed attempts at one slot, or an ambiguous put whose resolving read is then transient.
 
-Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 faults, 3 owners or 4 slots are out of reach of a 5-minute run. Configuration costs, measured along the way: a 1 us batching window doubled the space (2, 3, 2, 1, 0: 6,562,338 against 3,124,396 states, before abandoned requests were turned into orphans), and an op deadline multiplied the space by about 30 (2, 3, 2, 0, 0: 2,342,552 states with a 4 us deadline and a 1 us window, against 79,516 without the deadline).
+Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 faults, 3 owners or 4 slots are out of reach of a CI run (the CI step allows 20 minutes; the current search takes about 6.5). Configuration costs, measured along the way: a 1 us batching window doubled the space (2, 3, 2, 1, 0: 6,562,338 against 3,124,396 states, before abandoned requests were turned into orphans), and an op deadline multiplied the space by about 30 (2, 3, 2, 0, 0: 2,342,552 states with a 4 us deadline and a 1 us window, against 79,516 without the deadline).
 
 ## What the model abstracts away
 

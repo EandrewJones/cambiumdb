@@ -25,6 +25,17 @@ fn run_mutated(
     profile: FaultProfile,
     eligible: impl Fn(&real::RealRun) -> bool,
 ) -> Caught {
+    run_mutated_when(m, seeds, zombie, profile, |clean, _| eligible(clean))
+}
+
+/// [`run_mutated`] where eligibility may also look at the mutated run.
+fn run_mutated_when(
+    m: Mutation,
+    seeds: std::ops::Range<u64>,
+    zombie: bool,
+    profile: FaultProfile,
+    eligible: impl Fn(&real::RealRun, &real::RealRun) -> bool,
+) -> Caught {
     let cfg = |seed| real::sim_config(seed, LatencyProfile::s3_standard(), zombie, profile);
     let mut c = Caught {
         eligible: 0,
@@ -35,10 +46,11 @@ fn run_mutated(
         mutation::set(None);
         let clean = real::simulate(cfg(seed), profile.owner_config());
         clean.check().expect("the clean run passes");
-        let can_bite = eligible(&clean);
         mutation::set(Some(m));
-        let result = real::simulate(cfg(seed), profile.owner_config()).check();
+        let mutated = real::simulate(cfg(seed), profile.owner_config());
         mutation::set(None);
+        let can_bite = eligible(&clean, &mutated);
+        let result = mutated.check();
         if let Err(v) = result {
             if !c.ids.contains(&v.id) {
                 c.ids.push(v.id);
@@ -192,24 +204,19 @@ fn expired_something(run: &real::RealRun) -> bool {
 
 #[test]
 fn catches_expiry_cutoff_not_monotone() {
-    // Measured: 18/19 seeds (of 0..100) that ack something Expired; it was 18/18 before
-    // checkpoint thinning moved every run, and seed 49 now acks Expired but the bug never
-    // freezing a lower cutoff after a higher one (its mutated run passes). Invariant 2: a header's cutoff below the
-    // segment before it breaks the log's shape.
-    let c = run_mutated(
+    // Eligible: seeds whose mutated run differs from the clean one (the bug fired; where it
+    // never fires the two runs are byte-identical, as in seed 49, which acks Expired but never
+    // freezes a lower cutoff). Invariant 2: a header's cutoff below the segment before it
+    // breaks the log's shape.
+    let c = run_mutated_when(
         Mutation::ExpiryCutoffNotMonotone,
         0..100,
         false,
         FaultProfile::Standard,
-        expired_something,
+        |clean, mutated| clean.sim.storage().history() != mutated.sim.storage().history(),
     );
     assert!(c.eligible >= 10, "eligible {}", c.eligible);
-    assert!(
-        c.caught * 100 >= c.eligible * 90,
-        "caught {}/{}",
-        c.caught,
-        c.eligible
-    );
+    assert_eq!(c.caught, c.eligible);
     assert_eq!(c.ids, vec![2]);
 }
 
@@ -255,7 +262,7 @@ fn catches_thinning_deletes_newest() {
     );
     assert!(c.eligible >= 60, "eligible {}", c.eligible);
     assert_eq!(c.caught, c.eligible);
-    assert!(c.ids.contains(&13), "{:?}", c.ids);
+    assert_eq!(c.ids, vec![13]);
 }
 
 #[test]

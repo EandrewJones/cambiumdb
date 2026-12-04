@@ -6,7 +6,7 @@ use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, segment_hash};
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner};
+use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner, SkipKind};
 use cambiumdb_core::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -817,7 +817,8 @@ fn corrupt_newest_checkpoint_falls_back_to_older() {
     assert_recovered(&owner, &s, &log);
 
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
-    let Notice::CheckpointSkipped { reason, .. } = &s.notices[0];
+    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0];
+    assert_eq!(*kind, SkipKind::Damaged);
     assert!(
         reason.starts_with(&format!("{}: ", ckpt_key(3).as_str())),
         "reason names the key: {reason}"
@@ -881,7 +882,8 @@ fn checkpoint_with_wrong_segment_falls_back() {
     assert_recovered(&owner, &s, &log);
 
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
-    let Notice::CheckpointSkipped { reason, .. } = &s.notices[0];
+    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0];
+    assert_eq!(*kind, SkipKind::Damaged);
     assert!(reason.contains("segment 1"), "{reason}");
 }
 
@@ -1168,4 +1170,28 @@ fn awaits_only_requests_still_pending() {
         Instant(0),
     );
     assert!(!owner.awaits(put[0]));
+}
+
+#[test]
+fn a_listed_checkpoint_that_is_gone_is_skipped_as_missing() {
+    let CkptFixture {
+        ck1,
+        ck3,
+        log,
+        mut s,
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+    // The Get of ckpt/3 finds nothing, as if a live owner's thinning deleted it after the
+    // listing.
+    s.on_times(
+        |r| is_get_of(r, &ckpt_key(3)),
+        StorageResponse::Get(Ok(None)),
+        1,
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    let Notice::CheckpointSkipped { kind, .. } = &s.notices[0];
+    assert_eq!(*kind, SkipKind::Missing);
 }

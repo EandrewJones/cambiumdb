@@ -447,7 +447,9 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
         }
         for (owner, n) in &run.report.notices {
             match n {
-                Notice::CheckpointSkipped { segment, reason } => {
+                Notice::CheckpointSkipped {
+                    segment, reason, ..
+                } => {
                     println!(
                         "notice owner {owner}: skipped checkpoint segment {}: {reason}",
                         segment.0

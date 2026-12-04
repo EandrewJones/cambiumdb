@@ -392,7 +392,9 @@ impl<M: StateMachine + Send + 'static> Task<M> {
             }
             Output::WakeAt(t) => self.wake = Some(t),
             Output::Closed { reason } => return Some(ClosedBy::Owner(reason)),
-            Output::Notice(Notice::CheckpointSkipped { segment, reason }) => {
+            Output::Notice(Notice::CheckpointSkipped {
+                segment, reason, ..
+            }) => {
                 tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
             }
         }

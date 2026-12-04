@@ -54,13 +54,13 @@ jobs:
   # it runs beside the tests. Each test uses 4 checker threads, so the tests run one at a time.
   model-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
       - name: Model checking (exhaustive Stateright search, sweep profile)
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: cargo test -p cambiumdb-check --profile sweep -j 4 -- --test-threads=1
 
   # Mutation testing on the PR's diff only (config: .cargo/mutants.toml). 2 jobs x 2 test

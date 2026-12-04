@@ -24,7 +24,7 @@ use cambiumdb_core::conformance::{self, TraceEvent};
 use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Notice};
+use cambiumdb_core::owner::{CloseReason, Notice, SkipKind};
 use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{
     Checkpoint, ClientTag, Content, Entry, Epoch, FailedRequirement, InstanceId, Instant, Location,
@@ -981,14 +981,32 @@ fn check_skip_notices(
     ctx: &RunContext,
 ) -> Result<(), InvariantViolation> {
     let damaged = |s: SegNo| storage.corrupted().contains(&keys::ckpt(ctx.ns, s));
-    // An owner that listed `ckpt/` just before a live owner's thinning deleted one finds it
-    // missing and falls back: that skip is legitimate, whatever the key's bytes were. The final
-    // owner starts on a quiet store, so it never sees one (checked below).
-    let thinned = |s: SegNo| storage.ever_deleted().contains(&keys::ckpt(ctx.ns, s));
+    // A `Missing` skip (the listing named the key, its Get found nothing) is legitimate for a
+    // live owner when a Delete of the key started before some Get of it that found nothing
+    // ended: a live owner's thinning removed it under the recovery. The final owner starts on
+    // a quiet store, so it never sees one. A `Damaged` skip needs actual damage.
+    let deleted_before_empty_get = |s: SegNo| {
+        let key = keys::ckpt(ctx.ns, s);
+        trace.iter().any(|get| {
+            matches!(&get.req, StorageRequest::Get { key: k, .. } if *k == key)
+                && matches!(&get.resp, StorageResponse::Get(Ok(None)))
+                && trace.iter().any(|d| {
+                    matches!(&d.req, StorageRequest::Delete { key: k } if *k == key)
+                        && d.start < get.end
+                })
+        })
+    };
     let mut final_skips = Vec::new();
     for (slot, notice) in ctx.notices {
-        let Notice::CheckpointSkipped { segment, reason } = notice;
-        let excused = damaged(*segment) || (*slot != ctx.final_slot && thinned(*segment));
+        let Notice::CheckpointSkipped {
+            segment,
+            kind,
+            reason,
+        } = notice;
+        let excused = match kind {
+            SkipKind::Damaged => damaged(*segment),
+            SkipKind::Missing => *slot != ctx.final_slot && deleted_before_empty_get(*segment),
+        };
         if !excused {
             return fail(
                 5,
@@ -1260,6 +1278,7 @@ mod tests {
             0,
             Notice::CheckpointSkipped {
                 segment: SegNo(4),
+                kind: SkipKind::Damaged,
                 reason: format!("{}: bad", keys::ckpt(&ns, SegNo(4)).as_str()),
             },
         )];
@@ -1283,41 +1302,74 @@ mod tests {
         assert_eq!(v.id, 5, "{}", v.detail);
     }
 
-    #[test]
-    fn a_skip_of_a_thinned_checkpoint_is_fine_for_a_live_owner_not_the_final_one() {
+    /// Runs `check_skip_notices` on one skip of `ckpt/4` by `slot` (the final owner is slot 1)
+    /// over a storage that has run `calls`.
+    fn skip_of_4(
+        calls: Vec<StorageRequest>,
+        slot: usize,
+        kind: SkipKind,
+    ) -> Result<(), InvariantViolation> {
         let ns = namespace();
-        let storage = model_after(vec![put_ckpt(4), del_ckpt(4)]);
-        let notice = |slot| {
-            (
-                slot,
-                Notice::CheckpointSkipped {
-                    segment: SegNo(4),
-                    reason: "listed but missing".into(),
-                },
-            )
+        let storage = model_after(calls);
+        let notices = [(
+            slot,
+            Notice::CheckpointSkipped {
+                segment: SegNo(4),
+                kind,
+                reason: "ns/check/ckpt/4: x".into(),
+            },
+        )];
+        let slot_outcome = |_: usize, _: &OpId| None;
+        let ctx = RunContext {
+            ns: &ns,
+            submissions: &BTreeMap::new(),
+            ack_owners: &[],
+            instances: &[],
+            lost: &[],
+            owner_indexes: Vec::new(),
+            slot_outcome: &slot_outcome,
+            final_owner: None,
+            hit_step_cap: false,
+            per_step: None,
+            notices: &notices,
+            final_slot: 1,
+            final_start: Instant(1_000),
         };
-        let check = |slot: usize| {
-            let notices = [notice(slot)];
-            let slot_outcome = |_: usize, _: &OpId| None;
-            let ctx = RunContext {
-                ns: &ns,
-                submissions: &BTreeMap::new(),
-                ack_owners: &[],
-                instances: &[],
-                lost: &[],
-                owner_indexes: Vec::new(),
-                slot_outcome: &slot_outcome,
-                final_owner: None,
-                hit_step_cap: false,
-                per_step: None,
-                notices: &notices,
-                final_slot: 1,
-                final_start: Instant(1_000),
-            };
-            check_skip_notices(&storage, &[], &ctx)
-        };
-        check(0).expect("an earlier owner may find a listed checkpoint thinned away");
-        assert_eq!(check(1).unwrap_err().id, 5);
+        check_skip_notices(&storage, storage.trace(), &ctx)
+    }
+
+    fn get_ckpt(n: u64) -> StorageRequest {
+        StorageRequest::Get {
+            key: keys::ckpt(&namespace(), SegNo(n)),
+            range: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_skip_after_a_delete_is_excused_for_a_live_owner() {
+        // The delete, then a Get that found nothing.
+        let calls = vec![put_ckpt(4), del_ckpt(4), get_ckpt(4)];
+        skip_of_4(calls.clone(), 0, SkipKind::Missing).expect("excused");
+        // Not for the final owner.
+        assert_eq!(skip_of_4(calls, 1, SkipKind::Missing).unwrap_err().id, 5);
+    }
+
+    #[test]
+    fn a_missing_skip_with_no_prior_delete_fails() {
+        // The key is still stored (or was never deleted before the empty Get).
+        let v = skip_of_4(vec![put_ckpt(4)], 0, SkipKind::Missing).unwrap_err();
+        assert_eq!(v.id, 5, "{}", v.detail);
+        // Deleted only after the empty Get.
+        let late = vec![get_ckpt(4), put_ckpt(4), del_ckpt(4)];
+        let v = skip_of_4(late, 0, SkipKind::Missing).unwrap_err();
+        assert_eq!(v.id, 5, "{}", v.detail);
+    }
+
+    #[test]
+    fn a_damaged_skip_of_an_intact_key_thinned_later_fails() {
+        let calls = vec![put_ckpt(4), get_ckpt(4), del_ckpt(4)];
+        let v = skip_of_4(calls, 0, SkipKind::Damaged).unwrap_err();
+        assert_eq!(v.id, 5, "{}", v.detail);
     }
 
     /// A model that has run `calls` in order, one tick apart.

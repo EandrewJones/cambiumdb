@@ -72,7 +72,21 @@ pub enum Output {
 pub enum Notice {
     /// Recovery skipped `ckpt/<segment>` and will try an older one or replay from `log/1`.
     /// `reason` starts with the checkpoint's full key.
-    CheckpointSkipped { segment: SegNo, reason: String },
+    CheckpointSkipped {
+        segment: SegNo,
+        kind: SkipKind,
+        reason: String,
+    },
+}
+
+/// Why recovery skipped a listed checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkipKind {
+    /// The listing named it but its Get returned nothing: it was deleted after the listing
+    /// (thinning by a live owner).
+    Missing,
+    /// It was there but does not decode, fails its CRC, or does not match its key.
+    Damaged,
 }
 
 pub trait StateMachine {
