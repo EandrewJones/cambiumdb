@@ -1164,15 +1164,17 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
                 Output::Notice(n) => {
-                    self.emit(|| match &n {
-                        Notice::CheckpointSkipped {
-                            segment, reason, ..
-                        } => Event::CheckpointSkipped {
+                    // Owners emit no other notice.
+                    if let Notice::CheckpointSkipped {
+                        segment, reason, ..
+                    } = &n
+                    {
+                        self.emit(|| Event::CheckpointSkipped {
                             owner,
                             segment: segment.0,
                             reason: reason.clone(),
-                        },
-                    });
+                        });
+                    }
                     self.notices.push((owner, n));
                 }
             }

@@ -455,6 +455,9 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
                         segment.0
                     );
                 }
+                Notice::CompactorReloaded { reason } => {
+                    println!("notice owner {owner}: compactor reloaded: {reason}");
+                }
             }
         }
     }

@@ -14,12 +14,13 @@ mod recovery;
 mod resolve;
 mod state;
 
+use crate::backoff::Backoff;
 use crate::coverage::{Coverage, SlotCase, Transition};
 use crate::index::Index;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
 use checkpoint::Checkpointer;
-use state::{Backoff, Pacing, Phase, Purpose, Timer};
+use state::{Pacing, Phase, Purpose, Timer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +68,8 @@ pub enum Output {
     Notice(Notice),
 }
 
-/// A condition worth an operator's attention that the owner handled on its own.
+/// A condition worth an operator's attention that the owner or the compactor handled on its
+/// own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Notice {
     /// Recovery skipped `ckpt/<segment>` and will try an older one or replay from `log/1`.
@@ -77,6 +79,9 @@ pub enum Notice {
         kind: SkipKind,
         reason: String,
     },
+    /// The compactor dropped its index: a segment it followed failed its CRC, did not decode,
+    /// broke the hash chain, or was missing. The next build reloads from storage.
+    CompactorReloaded { reason: String },
 }
 
 /// Why recovery skipped a listed checkpoint.
@@ -123,6 +128,9 @@ pub struct Owner {
     timers: Vec<Timer>,
     /// The last `WakeAt` emitted and not yet delivered as a `Tick`.
     armed: Option<Instant>,
+    /// Reset on progress: a phase change, a replayed probe slot, a committed batch or an
+    /// absorbed predecessor segment. One value is shared: at most one segment put is being
+    /// resolved at a time, and blob retries precede it.
     backoff: Backoff,
     /// Submissions not yet admitted, in arrival order: those that arrived during recovery,
     /// and, while serving, those that did not fit the building batch while one is in flight.
@@ -271,7 +279,9 @@ impl Owner {
 
     /// Re-issues `request` after the current backoff delay.
     fn send_later(&mut self, purpose: Purpose, request: StorageRequest) {
-        let delay = self.backoff.next(&self.config);
+        let delay = self
+            .backoff
+            .next(self.config.backoff_initial_us, self.config.backoff_max_us);
         self.timers.push(Timer {
             due: Instant(self.now.0.saturating_add(delay)),
             purpose,

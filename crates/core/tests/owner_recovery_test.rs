@@ -789,6 +789,7 @@ fn skipped_segments(s: &ScriptedStorage) -> Vec<SegNo> {
         .iter()
         .map(|n| match n {
             Notice::CheckpointSkipped { segment, .. } => *segment,
+            other => panic!("an owner emitted {other:?}"),
         })
         .collect()
 }
@@ -817,7 +818,9 @@ fn corrupt_newest_checkpoint_falls_back_to_older() {
     assert_recovered(&owner, &s, &log);
 
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
-    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0];
+    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0] else {
+        panic!("expected a skip, got {:?}", s.notices[0]);
+    };
     assert_eq!(*kind, SkipKind::Damaged);
     assert!(
         reason.starts_with(&format!("{}: ", ckpt_key(3).as_str())),
@@ -882,7 +885,9 @@ fn checkpoint_with_wrong_segment_falls_back() {
     assert_recovered(&owner, &s, &log);
 
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
-    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0];
+    let Notice::CheckpointSkipped { reason, kind, .. } = &s.notices[0] else {
+        panic!("expected a skip, got {:?}", s.notices[0]);
+    };
     assert_eq!(*kind, SkipKind::Damaged);
     assert!(reason.contains("segment 1"), "{reason}");
 }
@@ -1192,6 +1197,8 @@ fn a_listed_checkpoint_that_is_gone_is_skipped_as_missing() {
     let owner = s.start(cfg(), &ns(), US);
     assert_recovered(&owner, &s, &log);
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
-    let Notice::CheckpointSkipped { kind, .. } = &s.notices[0];
+    let Notice::CheckpointSkipped { kind, .. } = &s.notices[0] else {
+        panic!("expected a skip, got {:?}", s.notices[0]);
+    };
     assert_eq!(*kind, SkipKind::Missing);
 }

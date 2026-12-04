@@ -1002,7 +1002,10 @@ fn check_skip_notices(
             segment,
             kind,
             reason,
-        } = notice;
+        } = notice
+        else {
+            continue;
+        };
         let excused = match kind {
             SkipKind::Damaged => damaged(*segment),
             SkipKind::Missing => *slot != ctx.final_slot && deleted_before_empty_get(*segment),

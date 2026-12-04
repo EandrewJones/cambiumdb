@@ -119,6 +119,11 @@ impl Index {
         }
     }
 
+    /// Paths with an entry, tombstones included.
+    pub fn path_count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn get(&self, path: &Path) -> Option<&Entry> {
         self.entries.get(path)
     }

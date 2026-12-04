@@ -77,34 +77,6 @@ pub(crate) struct Timer {
     pub(crate) request: StorageRequest,
 }
 
-/// Retry delay: starts at `backoff_initial_us`, doubles up to `backoff_max_us`, and resets on
-/// progress (a phase change, a replayed probe slot, a committed batch or an absorbed
-/// predecessor segment), never merely on a successful response. One value is shared: at most
-/// one segment put is being resolved at a time, and blob retries precede it.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Backoff {
-    next_us: Option<u64>,
-}
-
-impl Backoff {
-    pub(crate) fn new() -> Self {
-        Backoff { next_us: None }
-    }
-    pub(crate) fn next(&mut self, cfg: &OwnerConfig) -> u64 {
-        let d = self
-            .next_us
-            .unwrap_or(cfg.backoff_initial_us)
-            .min(cfg.backoff_max_us)
-            // A zero delay would double to zero forever: treat 0 as 1 us.
-            .max(1);
-        self.next_us = Some(d.saturating_mul(2).min(cfg.backoff_max_us));
-        d
-    }
-    pub(crate) fn reset(&mut self) {
-        self.next_us = None;
-    }
-}
-
 /// A frozen segment put: the bytes never change once first issued, and retries resend them.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FenceState {
@@ -214,21 +186,4 @@ pub(crate) struct FrozenPut {
     pub(crate) bytes: Bytes,
     pub(crate) hash: [u8; 32],
     pub(crate) filled: Segment,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zero_initial_backoff_still_grows() {
-        let cfg = OwnerConfig {
-            backoff_initial_us: 0,
-            backoff_max_us: 8,
-            ..OwnerConfig::default()
-        };
-        let mut b = Backoff::new();
-        let got: Vec<u64> = (0..6).map(|_| b.next(&cfg)).collect();
-        assert_eq!(got, vec![1, 2, 4, 8, 8, 8]);
-    }
 }

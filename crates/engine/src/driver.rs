@@ -397,6 +397,9 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
             }) => {
                 tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
             }
+            Output::Notice(Notice::CompactorReloaded { reason }) => {
+                tracing::warn!(%reason, "compactor reloaded its index")
+            }
         }
         None
     }

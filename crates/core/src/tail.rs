@@ -4,6 +4,16 @@
 //! Sans-IO: the caller sends the Gets for the slots `issue` names, reports each answer with
 //! `arrived`, and drains `take` for the slots it can replay next. `next_replay` is always the
 //! caller's lowest unreplayed slot; it is the only slot that may be replayed next.
+//!
+//! The caller's contract:
+//! - `next_replay` never decreases, and every call made while handling one answer passes the
+//!   same value until the caller replays a slot (which moves it on by one).
+//! - `budget` (and `window`) stay the same for the reader's whole life.
+//! - Each `arrived` is followed by `take` calls until one returns `None`, before the next
+//!   `issue` or `arrived`. Otherwise the arrived head is not replayed and lingers outside the
+//!   budget.
+//! - Kept so, the reader holds at most `budget` bytes of buffered segments plus one head
+//!   segment.
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 

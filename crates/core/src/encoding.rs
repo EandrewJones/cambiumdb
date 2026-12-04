@@ -10,7 +10,10 @@
 //!
 //! Checkpoint layout: `"CDBC" | version u8 | crc32c u32le | postcard(Checkpoint)`.
 //! Summary layout: the same with magic `"CDBS"` and `postcard(CheckpointSummary)`.
-use crate::types::{Checkpoint, CheckpointSummary, Content, CorruptError, LoggedUpdate, Segment};
+use crate::keys;
+use crate::types::{
+    Checkpoint, CheckpointSummary, Content, CorruptError, LoggedUpdate, Namespace, SegNo, Segment,
+};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
@@ -199,4 +202,40 @@ pub fn encode_summary(s: &CheckpointSummary) -> Bytes {
 pub fn decode_summary(buf: &[u8]) -> Result<CheckpointSummary, CorruptError> {
     let body = check_frame(buf, SUM_MAGIC)?;
     postcard::from_bytes(body).map_err(|_| corrupt("undecodable summary"))
+}
+
+/// Decodes the segment read from `log/<slot>` and checks that it names `ns` and `slot`. The
+/// error says which slot.
+pub fn decode_segment_at(ns: &Namespace, slot: u64, bytes: &[u8]) -> Result<Segment, String> {
+    let seg = decode_segment(bytes).map_err(|e| format!("slot {slot}: {}", e.reason))?;
+    if seg.header.namespace != *ns || seg.header.segment != SegNo(slot) {
+        return Err(format!(
+            "slot {slot} holds namespace {:?} segment {}",
+            seg.header.namespace.as_str(),
+            seg.header.segment.0
+        ));
+    }
+    Ok(seg)
+}
+
+/// Decodes `ckpt/<s>` as read (`None`: the Get found nothing) and checks that it names `ns`
+/// and `s`. Every failure means the checkpoint is bad: a reader skips it and tries an older
+/// one. The error starts with the checkpoint's full key.
+pub fn classify_checkpoint(
+    ns: &Namespace,
+    s: SegNo,
+    got: Option<&[u8]>,
+) -> Result<Checkpoint, String> {
+    let key = keys::ckpt(ns, s);
+    let bad = |detail: String| format!("{}: {detail}", key.as_str());
+    let bytes = got.ok_or_else(|| bad("listed but missing".into()))?;
+    let ck = decode_checkpoint(bytes).map_err(|e| bad(e.reason))?;
+    if ck.namespace != *ns || ck.segment != s {
+        return Err(bad(format!(
+            "names namespace {:?} segment {}",
+            ck.namespace.as_str(),
+            ck.segment.0
+        )));
+    }
+    Ok(ck)
 }

@@ -3,7 +3,7 @@
 use super::state::{FenceState, LoadState, Phase, Purpose, ServingState};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
 use crate::coverage::Transition;
-use crate::encoding::{decode_checkpoint, decode_segment, encode_segment, segment_hash};
+use crate::encoding::{classify_checkpoint, decode_segment_at, encode_segment, segment_hash};
 use crate::index::Index;
 use crate::keys;
 use crate::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -219,23 +219,15 @@ impl Owner {
     /// recovery skips it. One that decodes and matches but whose epoch cannot be in history
     /// closes the owner, since that is a newer owner or a bug, not damage.
     fn load_checkpoint(&self, s: SegNo, got: Option<Bytes>) -> Result<(Index, u64), CkptError> {
-        let key = keys::ckpt(&self.ns, s);
-        let bad =
-            |kind, detail: String| CkptError::Bad(kind, format!("{}: {detail}", key.as_str()));
-        let bytes = got.ok_or_else(|| bad(SkipKind::Missing, "listed but missing".into()))?;
-        let ck = decode_checkpoint(&bytes).map_err(|e| bad(SkipKind::Damaged, e.reason))?;
-        if ck.namespace != self.ns || ck.segment != s {
-            return Err(bad(
-                SkipKind::Damaged,
-                format!(
-                    "names namespace {:?} segment {}",
-                    ck.namespace.as_str(),
-                    ck.segment.0
-                ),
-            ));
-        }
+        let kind = match got {
+            None => SkipKind::Missing,
+            Some(_) => SkipKind::Damaged,
+        };
+        let ck = classify_checkpoint(&self.ns, s, got.as_deref())
+            .map_err(|reason| CkptError::Bad(kind, reason))?;
         self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
-        Ok((Index::from_checkpoint(&ck), bytes.len() as u64))
+        let len = got.map_or(0, |b| b.len() as u64);
+        Ok((Index::from_checkpoint(&ck), len))
     }
 
     /// A history epoch above ours means a newer owner exists. Ours cannot appear in history:
@@ -324,16 +316,7 @@ impl Owner {
 
     /// Decodes and checks a segment read from `slot`: CRC, namespace and slot number.
     pub(super) fn decode_slot(&self, slot: u64, bytes: &[u8]) -> Result<Segment, CloseReason> {
-        let seg =
-            decode_segment(bytes).map_err(|e| corrupt(format!("slot {slot}: {}", e.reason)))?;
-        if seg.header.namespace != self.ns || seg.header.segment != SegNo(slot) {
-            return Err(corrupt(format!(
-                "slot {slot} holds namespace {:?} segment {}",
-                seg.header.namespace.as_str(),
-                seg.header.segment.0
-            )));
-        }
-        Ok(seg)
+        decode_segment_at(&self.ns, slot, bytes).map_err(corrupt)
     }
 
     /// Applies the segment at `next_replay` to the index, checking epoch order and the chain.
