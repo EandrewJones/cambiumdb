@@ -1,5 +1,6 @@
 //! Transition coverage: which of its transitions, slot-rule cases and ack outcomes an owner
-//! reached, and how often each transition followed another.
+//! reached, and how often each transition followed another; and which transitions a compactor
+//! reached.
 //!
 //! Counting is behind the `coverage` feature. With it off, `Coverage` holds no data, every
 //! recording call is an empty inline body, and every count is 0. Either way the core stays
@@ -40,6 +41,44 @@
 //! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
+//!
+//! # Compactor transitions
+//!
+//! The compactor's phases are `Idle`, `Waiting`, `Load`, `Follow`, `Write` and `Closed`.
+//! Its transitions are counted as items only: no pairs, and they do not move the owner's
+//! previous-transition pointer. C12 to C14 (garbage collection) are added with GC.
+//!
+//! | C | From -> to | Trigger |
+//! |---|---|---|
+//! | C1 | Idle -> Waiting | trigger due (or first start); `WantGrant` |
+//! | C2 | Waiting -> Load | `Grant` without a resident index |
+//! | C3 | Waiting -> Follow | `Grant` with a resident index |
+//! | C4 | Load -> Load | a listed checkpoint is bad; try older |
+//! | C5 | Load -> Follow | checkpoint loaded or none |
+//! | C6 | Follow -> Write | tail applied; encode, verify, List |
+//! | C7 | Write -> Idle | checkpoint, read-back and summary done; `Released` |
+//! | C8 | Write -> Load | a listed checkpoint at or above ours; reload |
+//! | C9 | any -> Idle | chain or decode failure; `CompactorReloaded`; index dropped |
+//! | C10 | Idle -> Idle | fallback poll found new slots |
+//! | C11 | any -> Closed | `Permanent` storage error |
+//!
+//! Recorded by trigger, where the compactor commits to it:
+//!
+//! - **C1** is also the first start (`Compactor::new`), which asks for the first grant.
+//! - **C2 / C3** are chosen by the `Grant`: with a resident index it is C3, even when that
+//!   index is already complete and the build ends at once (no tail to read), and even when
+//!   the grant then goes straight to writing.
+//! - **C5** counts both a loaded checkpoint and an empty index after the listed ones failed.
+//! - **C6** is recorded when the write starts, so a grant that finds a resident index
+//!   complete and due records C3 then C6.
+//! - **C7** is a finished write only. A write that gives up (the read-back differed, or an
+//!   existing checkpoint was not equivalent) also returns to idle but records nothing.
+//! - **C9** is recorded by every dropped index with a `CompactorReloaded` notice (a segment
+//!   failing its checks, a notified slot found empty).
+//! - **C10** is one per slot the poll finds.
+//! - **C11** is recorded for every close, not only `Permanent`: a compactor also closes
+//!   `Corrupt` on an encoding that does not decode to itself, and on a response of the wrong
+//!   kind.
 //!
 //! # Where each is recorded, and the calls made
 //!
@@ -171,6 +210,47 @@ impl Transition {
     }
 }
 
+/// A compactor state-machine transition, numbered as in the module docs' table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompactorTransition {
+    C1,
+    C2,
+    C3,
+    C4,
+    C5,
+    C6,
+    C7,
+    C8,
+    C9,
+    C10,
+    C11,
+}
+
+impl CompactorTransition {
+    pub const ALL: [CompactorTransition; 11] = {
+        use CompactorTransition::*;
+        [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11]
+    };
+
+    /// The trigger, as in the module docs' table.
+    pub fn describe(self) -> &'static str {
+        use CompactorTransition::*;
+        match self {
+            C1 => "trigger due (or first start); WantGrant",
+            C2 => "Grant without a resident index",
+            C3 => "Grant with a resident index",
+            C4 => "a listed checkpoint is bad; try older",
+            C5 => "checkpoint loaded or none",
+            C6 => "tail applied; encode, verify, List",
+            C7 => "checkpoint, read-back and summary done; Released",
+            C8 => "a listed checkpoint at or above ours; reload",
+            C9 => "chain or decode failure; CompactorReloaded; index dropped",
+            C10 => "fallback poll found new slots",
+            C11 => "a storage error that is Permanent (or another close)",
+        }
+    }
+}
+
 /// A row of the slot-rule table (see `owner/resolve.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SlotCase {
@@ -238,16 +318,18 @@ pub enum Item {
     Transition(Transition),
     SlotCase(SlotCase),
     Outcome(OutcomeKind),
+    Compactor(CompactorTransition),
 }
 
 impl Item {
-    /// Every item: transitions, then slot cases, then outcome kinds.
+    /// Every item: transitions, then slot cases, outcome kinds, then compactor transitions.
     pub fn all() -> Vec<Item> {
         Transition::ALL
             .into_iter()
             .map(Item::Transition)
             .chain(SlotCase::ALL.into_iter().map(Item::SlotCase))
             .chain(OutcomeKind::ALL.into_iter().map(Item::Outcome))
+            .chain(CompactorTransition::ALL.into_iter().map(Item::Compactor))
             .collect()
     }
 }
@@ -258,6 +340,7 @@ impl fmt::Display for Item {
             Item::Transition(t) => write!(f, "{t:?}"),
             Item::SlotCase(c) => write!(f, "slot:{c:?}"),
             Item::Outcome(o) => write!(f, "outcome:{o:?}"),
+            Item::Compactor(c) => write!(f, "{c:?}"),
         }
     }
 }
@@ -348,6 +431,16 @@ impl Coverage {
         #[cfg(feature = "coverage")]
         {
             *self.counts.entry(Item::SlotCase(c)).or_default() += 1;
+        }
+        #[cfg(not(feature = "coverage"))]
+        let _ = c;
+    }
+
+    #[inline]
+    pub(crate) fn record_compactor(&mut self, c: CompactorTransition) {
+        #[cfg(feature = "coverage")]
+        {
+            *self.counts.entry(Item::Compactor(c)).or_default() += 1;
         }
         #[cfg(not(feature = "coverage"))]
         let _ = c;

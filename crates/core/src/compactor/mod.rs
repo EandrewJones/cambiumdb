@@ -32,7 +32,7 @@ mod write;
 
 use crate::backoff::Backoff;
 use crate::checkpoint_policy::{checkpoint_due, CheckpointPolicy, TriggerState};
-use crate::coverage::Coverage;
+use crate::coverage::{CompactorTransition::*, Coverage};
 use crate::encoding::{classify_checkpoint, decode_segment_at, segment_hash};
 use crate::index::Index;
 use crate::keys;
@@ -174,7 +174,7 @@ impl Compactor {
         ns: Namespace,
         now: Instant,
     ) -> (Compactor, Vec<CompactorOutput>) {
-        let c = Compactor {
+        let mut c = Compactor {
             config,
             ns,
             phase: Phase::Waiting,
@@ -193,6 +193,7 @@ impl Compactor {
             backoff: Backoff::new(),
             coverage: Coverage::default(),
         };
+        c.coverage.record_compactor(C1);
         (c, vec![CompactorOutput::WantGrant])
     }
 
@@ -310,6 +311,7 @@ impl Compactor {
         if matches!(self.phase, Phase::Closed) {
             return;
         }
+        self.coverage.record_compactor(C11);
         let held = self.phase.building();
         self.drop_index();
         if held {
@@ -399,6 +401,7 @@ impl Compactor {
 
     /// Drops the index after a failed check, and says so.
     fn reload(&mut self, reason: String) {
+        self.coverage.record_compactor(C9);
         self.drop_index();
         self.outbox
             .push_back(CompactorOutput::Notice(Notice::CompactorReloaded {
@@ -452,6 +455,7 @@ impl Compactor {
     fn on_polled(&mut self, slot: u64, got: Option<Bytes>) {
         match got {
             Some(b) => {
+                self.coverage.record_compactor(C10);
                 self.tail.landed(slot, Some(b.len() as u64));
                 if self.index.is_some() {
                     self.offer(slot, b);
@@ -471,14 +475,21 @@ impl Compactor {
             return;
         }
         match self.index.take() {
-            Some(index) if index.last_segment().0 >= self.tail.last() => self.built(index),
+            Some(index) if index.last_segment().0 >= self.tail.last() => {
+                self.coverage.record_compactor(C3);
+                self.built(index)
+            }
             Some(index) => {
+                self.coverage.record_compactor(C3);
                 // Read what is outstanding; whatever the notices brought is read again.
                 self.ahead.clear();
                 let first = index.last_segment().0 + 1;
                 self.start_follow(index, first);
             }
-            None => self.start_load(),
+            None => {
+                self.coverage.record_compactor(C2);
+                self.start_load()
+            }
         }
     }
 
@@ -527,6 +538,7 @@ impl Compactor {
     fn maybe_want_grant(&mut self) {
         if matches!(self.phase, Phase::Idle) && self.due() {
             // Not `enter`: requests of the idle phase (a Fetch, a poll) carry on.
+            self.coverage.record_compactor(C1);
             self.phase = Phase::Waiting;
             self.poll_due = None;
             self.outbox.push_back(CompactorOutput::WantGrant);
@@ -558,6 +570,7 @@ impl Compactor {
         };
         match l.remaining.pop() {
             None => {
+                self.coverage.record_compactor(C5);
                 self.tail.reset(0, 0);
                 self.start_follow(Index::empty(), 1);
             }
@@ -568,11 +581,13 @@ impl Compactor {
     fn on_checkpoint(&mut self, s: SegNo, got: Option<Bytes>) {
         match classify_checkpoint(&self.ns, s, got.as_deref()) {
             Ok(ck) => {
+                self.coverage.record_compactor(C5);
                 let len = got.map_or(0, |b| b.len() as u64);
                 self.tail.reset(s.0, len);
                 self.start_follow(Index::from_checkpoint(&ck), s.0 + 1);
             }
             Err(reason) => {
+                self.coverage.record_compactor(C4);
                 let kind = match got {
                     None => SkipKind::Missing,
                     Some(_) => SkipKind::Damaged,

@@ -38,6 +38,7 @@
 //! as everywhere in the compactor.
 use super::state::{DeleteJob, Phase, Purpose, Write};
 use super::Compactor;
+use crate::coverage::CompactorTransition::*;
 use crate::encoding::{classify_checkpoint, decode_checkpoint, encode_checkpoint, encode_summary};
 use crate::index::Index;
 use crate::keys;
@@ -50,6 +51,7 @@ use sha2::{Digest, Sha256};
 impl Compactor {
     /// Steps 1 to 3.
     pub(super) fn start_write(&mut self, index: Index) {
+        self.coverage.record_compactor(C6);
         let segment = index.last_segment();
         #[allow(unused_mut)]
         let mut ck = index.to_checkpoint(&self.ns);
@@ -176,6 +178,7 @@ impl Compactor {
             self.newest_checkpoint = self.newest_checkpoint.max(n.0);
             if n >= segment {
                 // The pending requests and the index go with the phase.
+                self.coverage.record_compactor(C8);
                 return self.start_load();
             }
         }
@@ -431,6 +434,7 @@ impl Compactor {
         let Phase::Write(w) = std::mem::replace(&mut self.phase, Phase::Waiting) else {
             return;
         };
+        self.coverage.record_compactor(C7);
         self.settle(w.index);
     }
 

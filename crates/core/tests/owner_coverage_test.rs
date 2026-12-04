@@ -1,13 +1,18 @@
 //! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T26), slot-rule
-//! cases and ack outcomes it reaches, and the transition pairs it takes.
+//! cases and ack outcomes it reaches, and the transition pairs it takes; the compactor counts
+//! its transitions (C1-C11).
 mod support;
 
 use bytes::Bytes;
-use cambiumdb_core::coverage::{Coverage, Item, OutcomeKind, SlotCase, Transition};
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
+use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput, CompactorOutput};
+use cambiumdb_core::coverage::{
+    CompactorTransition, Coverage, Item, OutcomeKind, SlotCase, Transition,
+};
 use cambiumdb_core::encoding::encode_checkpoint;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::Owner;
-use cambiumdb_core::storage::{StorageError, StorageResponse};
+use cambiumdb_core::owner::{Owner, StateMachine};
+use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -237,10 +242,13 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 26 + 7 + 5);
+    assert_eq!(all.len(), 26 + 7 + 5 + 11);
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::SlotCase(SlotCase::Ours));
     assert_eq!(all[33], Item::Outcome(OutcomeKind::Committed));
+    assert_eq!(all[38], Item::Compactor(CompactorTransition::C1));
+    assert_eq!(Item::Compactor(CompactorTransition::C10).to_string(), "C10");
+    assert!(CompactorTransition::C8.describe().contains("reload"));
     assert_eq!(Item::Transition(T7).to_string(), "T7");
     assert_eq!(Item::SlotCase(SlotCase::Ours).to_string(), "slot:Ours");
     assert_eq!(
@@ -296,4 +304,238 @@ fn fence_collision_with_predecessor_counts_absorb() {
     assert_eq!(cov.pair(T21, T22), 1);
     assert_eq!(cov.pair(T22, T7), 1);
     assert_eq!(cov.count(Item::SlotCase(SlotCase::OlderWhileFencing)), 1);
+}
+
+// ---- the compactor ------------------------------------------------------------------------
+
+type Hook = Box<dyn FnMut(&mut BTreeMap<Key, Bytes>, &StorageRequest) -> Option<StorageResponse>>;
+
+/// An honest store driving one compactor: it answers every request in order, grants at once
+/// on `WantGrant`, and delivers `Tick` at each `WakeAt`.
+struct Drive {
+    objects: BTreeMap<Key, Bytes>,
+    now: u64,
+    outstanding: Vec<(ReqId, StorageRequest)>,
+    grant_due: bool,
+    wake: Option<Instant>,
+    hook: Option<Hook>,
+    c: Compactor,
+}
+
+impl Drive {
+    fn start(objects: BTreeMap<Key, Bytes>, config: CompactorConfig, hook: Option<Hook>) -> Drive {
+        let (c, initial) = Compactor::new(config, ns(), Instant(0));
+        let mut d = Drive {
+            objects,
+            now: 0,
+            outstanding: Vec::new(),
+            grant_due: false,
+            wake: None,
+            hook,
+            c,
+        };
+        for out in initial {
+            d.accept(out);
+        }
+        d.run_until(0);
+        d
+    }
+
+    fn accept(&mut self, out: CompactorOutput) {
+        match out {
+            CompactorOutput::Storage { req, request } => self.outstanding.push((req, request)),
+            CompactorOutput::WakeAt(t) => self.wake = Some(t),
+            CompactorOutput::WantGrant => self.grant_due = true,
+            _ => {}
+        }
+    }
+
+    fn input(&mut self, input: CompactorInput) {
+        self.c.handle(input, Instant(self.now));
+        while let Some(out) = self.c.poll() {
+            self.accept(out);
+        }
+    }
+
+    /// Answers requests, grants and wake-ups due by `t`.
+    fn run_until(&mut self, t: u64) {
+        for _ in 0..100_000 {
+            if self.grant_due {
+                self.grant_due = false;
+                self.input(CompactorInput::Grant);
+            } else if !self.outstanding.is_empty() {
+                let (req, request) = self.outstanding.remove(0);
+                let resp = self.answer(&request);
+                self.input(CompactorInput::Storage { req, resp });
+            } else if let Some(w) = self.wake.filter(|w| w.0 <= t) {
+                self.wake = None;
+                self.now = self.now.max(w.0);
+                self.input(CompactorInput::Tick);
+            } else {
+                self.now = self.now.max(t);
+                return;
+            }
+        }
+        panic!("compactor did not quiesce");
+    }
+
+    fn answer(&mut self, request: &StorageRequest) -> StorageResponse {
+        if let Some(hook) = &mut self.hook {
+            if let Some(resp) = hook(&mut self.objects, request) {
+                return resp;
+            }
+        }
+        match request {
+            StorageRequest::PutIfAbsent { key, bytes } => {
+                if self.objects.contains_key(key) {
+                    StorageResponse::Put(Ok(PutOutcome::AlreadyExists))
+                } else {
+                    self.objects.insert(key.clone(), bytes.clone());
+                    StorageResponse::Put(Ok(PutOutcome::Created))
+                }
+            }
+            StorageRequest::Get { key, .. } => {
+                StorageResponse::Get(Ok(self.objects.get(key).cloned()))
+            }
+            StorageRequest::Delete { key } => {
+                self.objects.remove(key);
+                StorageResponse::Delete(Ok(()))
+            }
+            StorageRequest::List { prefix } => StorageResponse::List(Ok(self
+                .objects
+                .keys()
+                .filter(|k| k.as_str().starts_with(prefix.as_str()))
+                .cloned()
+                .collect())),
+        }
+    }
+
+    fn count(&self, c: CompactorTransition) -> u64 {
+        self.c.coverage().count(Item::Compactor(c))
+    }
+}
+
+fn log_of(n: usize) -> Vec<Built> {
+    let specs: Vec<SegSpec> = (0..n)
+        .map(|i| SegSpec::puts(1, vec![(i as u8, "a", b"v")]))
+        .collect();
+    build_log(&ns(), &specs)
+}
+
+fn store(objects: &mut BTreeMap<Key, Bytes>, log: &[Built]) {
+    for b in log {
+        objects.insert(keys::log(&ns(), b.segment.header.segment), b.bytes.clone());
+    }
+}
+
+fn checkpoint_bytes(log: &[Built], s: usize) -> Bytes {
+    encode_checkpoint(&replay_all(&log[..s]).to_checkpoint(&ns()))
+}
+
+/// A trigger that fires on the segment count alone.
+fn every(n: u64) -> CompactorConfig {
+    CompactorConfig {
+        checkpoint: CheckpointPolicy {
+            min_segments: n,
+            max_segments: n,
+            ..CheckpointPolicy::default()
+        },
+        ..CompactorConfig::default()
+    }
+}
+
+#[test]
+fn compactor_transitions_recorded() {
+    use CompactorTransition::*;
+    let mut total = Coverage::default();
+
+    // First start, a build with no checkpoint, a write, and a fallback poll that finds a slot.
+    let log = log_of(8);
+    let mut objects = BTreeMap::new();
+    store(&mut objects, &log[..6]);
+    let mut d = Drive::start(objects, every(3), None);
+    assert_eq!(d.c.phase_name(), "idle");
+    for (c, n) in [
+        (C1, 1),
+        (C2, 1),
+        (C5, 1),
+        (C6, 1),
+        (C7, 1),
+        (C3, 0),
+        (C10, 0),
+    ] {
+        assert_eq!(d.count(c), n, "{c:?}");
+    }
+    store(&mut d.objects, &log[6..7]);
+    d.run_until(every(3).fallback_poll_us + 1);
+    assert_eq!(d.count(C10), 1, "one slot found; the next was empty");
+    total.merge(d.c.coverage());
+
+    // A bad checkpoint: try an older one (here none is left).
+    let mut objects = BTreeMap::new();
+    store(&mut objects, &log[..6]);
+    objects.insert(keys::ckpt(&ns(), SegNo(4)), Bytes::from_static(b"junk"));
+    let d = Drive::start(objects, CompactorConfig::default(), None);
+    assert_eq!((d.count(C4), d.count(C5)), (1, 1));
+    total.merge(d.c.coverage());
+
+    // A resident index and a trigger that becomes due: want a grant, follow, write; then a
+    // segment that fails its checks drops the index.
+    let mut objects = BTreeMap::new();
+    store(&mut objects, &log[..2]);
+    let mut d = Drive::start(objects, every(3), None);
+    assert_eq!((d.count(C1), d.count(C3), d.count(C6)), (1, 0, 0));
+    d.input(CompactorInput::Committed {
+        segment: SegNo(3),
+        bytes: Some(log[2].bytes.clone()),
+    });
+    d.run_until(0);
+    assert_eq!(d.count(C1), 2, "the trigger asked again");
+    assert_eq!((d.count(C3), d.count(C6), d.count(C7)), (1, 1, 1));
+    assert_eq!(d.count(C9), 0);
+    d.input(CompactorInput::Committed {
+        segment: SegNo(4),
+        bytes: Some(Bytes::from_static(b"not a segment")),
+    });
+    assert_eq!(d.count(C9), 1);
+    assert!(d.c.index().is_none());
+    total.merge(d.c.coverage());
+
+    // A checkpoint at or above ours appeared before step 3: reload.
+    let log12 = log_of(12);
+    let mut objects = BTreeMap::new();
+    store(&mut objects, &log12[..8]);
+    objects.insert(keys::ckpt(&ns(), SegNo(4)), checkpoint_bytes(&log12, 4));
+    let (later_log, later_ckpt) = (log12[8..10].to_vec(), checkpoint_bytes(&log12, 10));
+    let mut lists = 0;
+    let hook: Hook = Box::new(move |objs, r| {
+        if matches!(r, StorageRequest::List { prefix } if prefix.as_str().ends_with("/ckpt/")) {
+            lists += 1;
+            if lists == 2 {
+                store(objs, &later_log);
+                objs.insert(keys::ckpt(&ns(), SegNo(10)), later_ckpt.clone());
+            }
+        }
+        None
+    });
+    let d = Drive::start(objects, every(4), Some(hook));
+    assert_eq!((d.count(C6), d.count(C8), d.count(C7)), (1, 1, 0));
+    assert_eq!(d.c.phase_name(), "idle");
+    total.merge(d.c.coverage());
+
+    // A Permanent storage error closes.
+    let hook: Hook = Box::new(|_, r| {
+        matches!(r, StorageRequest::List { .. })
+            .then(|| StorageResponse::List(Err(StorageError::Permanent("gone".into()))))
+    });
+    let d = Drive::start(BTreeMap::new(), CompactorConfig::default(), Some(hook));
+    assert_eq!(d.c.phase_name(), "closed");
+    assert_eq!(d.count(C11), 1);
+    total.merge(d.c.coverage());
+
+    for c in CompactorTransition::ALL {
+        assert!(total.count(Item::Compactor(c)) >= 1, "{c:?} never reached");
+    }
+    // Compactor items do not touch the owner's.
+    assert_transitions(&total, &[]);
 }
