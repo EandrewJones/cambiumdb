@@ -17,7 +17,7 @@ use cambiumdb_storage::Storage;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
 
@@ -134,8 +134,19 @@ fn open_error(reason: ClosedBy) -> OpenError {
     }
 }
 
-fn random_op_id() -> OpId {
-    OpId::new(0, rand::random())
+/// Unix milliseconds from the system clock. Far below the 48 bits an `OpId` holds.
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A new random op id stamped with the current time, for callers who supply their own id with
+/// [`OpBuilder::op_id`] (to resubmit across processes). Ids older than the namespace's
+/// `op_retention_ms` are answered `Outcome::Expired`; ids more than `max_future_ms` ahead of
+/// the clock are refused with `SubmitError::Invalid`.
+pub fn new_op_id() -> OpId {
+    OpId::new(now_unix_ms(), rand::random())
 }
 
 fn check_metadata(metadata: &Metadata) -> Result<(), NameError> {
@@ -533,6 +544,7 @@ impl Engine {
                 backoff_initial_us: self.config.backoff_initial_us,
                 backoff_max_us: self.config.backoff_max_us,
             },
+            max_future_ms: self.config.max_future_ms,
         })
     }
 }
@@ -542,7 +554,8 @@ impl Engine {
 /// Builds an op from string paths; they are validated at `submit`. A path given twice keeps
 /// the last value.
 ///
-/// The op id is fixed when the builder is created (random unless `.op_id(..)` replaces it), so
+/// The op id is fixed when the builder is created (stamped with the current time and random
+/// unless `.op_id(..)` replaces it), so
 /// a clone resubmits the same op: after `Outcome::Unknown`, `submit(op.clone())` (to this or a
 /// new owner) returns the original outcome and never commits twice.
 ///
@@ -558,6 +571,11 @@ impl Engine {
 ///   its stale `actual` versions, and never re-evaluates the requirements. Retry with
 ///   [`with_new_id`](OpBuilder::with_new_id) after updating the requirements.
 ///
+/// - `Expired`: the id is older than the namespace remembers (`op_retention_ms`, or beyond
+///   `max_outcomes`), so its outcome was forgotten. The op may have committed, and resubmitting
+///   it cannot tell: inspect state (`read`) instead of resubmitting, and build a new op with
+///   [`with_new_id`](OpBuilder::with_new_id) only if the state shows it did not land.
+///
 /// `Clone` copies the id; it does not make a new op.
 #[derive(Debug, Clone)]
 pub struct OpBuilder {
@@ -572,7 +590,7 @@ impl OpBuilder {
     pub fn new(origin: &str) -> OpBuilder {
         OpBuilder {
             origin: origin.to_string(),
-            op_id: random_op_id(),
+            op_id: new_op_id(),
             requirements: Vec::new(),
             updates: Vec::new(),
             reads: Vec::new(),
@@ -588,7 +606,7 @@ impl OpBuilder {
     /// (which consumes the old id). Do not use it to retry after `Unknown`: that would commit
     /// twice if the first attempt landed.
     pub fn with_new_id(mut self) -> OpBuilder {
-        self.op_id = random_op_id();
+        self.op_id = new_op_id();
         self
     }
 
@@ -658,6 +676,21 @@ impl OpBuilder {
 struct Inner {
     driver: DriverHandle<Owner>,
     fetch: Fetcher,
+    max_future_ms: u64,
+}
+
+impl Inner {
+    /// Refuses an op id stamped further ahead of the clock than `max_future_ms`: the owner
+    /// would answer it `NotCommitted` forever, and an id far ahead would outlive its window.
+    fn check_id_time(&self, id: &OpId) -> Result<(), NameError> {
+        if id.unix_ms() > now_unix_ms().saturating_add(self.max_future_ms) {
+            return Err(NameError(format!(
+                "op id is stamped more than {} ms in the future",
+                self.max_future_ms
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// An open namespace. Clones (and repeated `Engine::open`s) share one owner; dropping the last
@@ -687,14 +720,20 @@ impl NamespaceHandle {
     pub async fn submit(&self, op: OpBuilder) -> Result<Outcome, SubmitError> {
         let op = op.build().map_err(SubmitError::Invalid)?;
         self.inner
+            .check_id_time(&op.op_id)
+            .map_err(SubmitError::Invalid)?;
+        self.inner
             .driver
             .submit(op)
             .await
             .map_err(SubmitError::Closed)
     }
 
-    /// The durable outcome of `op_id`; `None` while it is pending or unknown. After the owner
-    /// closes, an op that may have landed is resolved by resubmitting it to a new owner.
+    /// The durable outcome of `op_id`, if this owner still remembers it. `None` means the op is
+    /// pending, unknown, or its outcome was pruned (older than `op_retention_ms`, or beyond
+    /// `max_outcomes`); a pruned op stays `None` for good. After the owner closes, an op that
+    /// may have landed is resolved by resubmitting it to a new owner: it gets its stored
+    /// outcome, or `Outcome::Expired` if the new owner has pruned it.
     pub async fn outcome(&self, op_id: OpId) -> Result<Option<Outcome>, Closed> {
         self.inner
             .driver
@@ -724,7 +763,7 @@ impl NamespaceHandle {
         Txn {
             ns: self,
             op: Op {
-                op_id: random_op_id(),
+                op_id: new_op_id(),
                 origin: String::new(),
                 requirements: BTreeMap::new(),
                 updates: BTreeMap::new(),

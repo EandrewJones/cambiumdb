@@ -33,6 +33,8 @@ let stale = OpBuilder::new("bob")
 let conflict = ns.submit(stale.clone()).await.unwrap();
 // A conflict consumes the op id: retry with `stale.with_new_id()` after fixing the
 // requirements. After `Unknown` or `SubmitError::Closed`, resubmit with the same id instead.
+// `Outcome::Expired` means the id is older than the namespace remembers (`op_retention_ms`,
+// default 1 h): the op may have committed, so read state instead of resubmitting.
 assert!(matches!(outcome, Outcome::Committed { .. }));
 assert!(matches!(conflict, Outcome::Conflict { .. }));
 }

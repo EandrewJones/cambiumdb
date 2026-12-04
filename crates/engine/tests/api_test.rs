@@ -202,7 +202,7 @@ async fn open_submit_read_round_trip() {
     assert!(matches!(err, SubmitError::Invalid(_)), "{err:?}");
 
     // A supplied op_id is used, and outcome() finds it.
-    let id = OpId::new(0, [9; 10]);
+    let id = OpId::new(system_now_ms(), [9; 10]);
     let out = ns.submit(put("c", b"x").op_id(id)).await.unwrap();
     assert_eq!(ns.outcome(id).await.unwrap(), Some(out));
     assert_eq!(ns.outcome(OpId::new(0, [1; 10])).await.unwrap(), None);
@@ -244,7 +244,7 @@ async fn txn_records_reads_into_op() {
 async fn conflict_outcome_names_failed_path() {
     let (engine, _) = engine();
     let ns = engine.open("conflict").await.unwrap();
-    let id = OpId::new(0, [3; 10]);
+    let id = OpId::new(system_now_ms(), [3; 10]);
     let out = ns
         .submit(
             put("x", b"v")
@@ -367,7 +367,7 @@ async fn state_at_returns_past_value_after_overwrite() {
 async fn reopen_after_drop_recovers_state() {
     let (engine, _) = engine();
     let ns = engine.open("durable").await.unwrap();
-    let id = OpId::new(0, [5; 10]);
+    let id = OpId::new(system_now_ms(), [5; 10]);
     let out = ns.submit(put("k", b"kept").op_id(id)).await.unwrap();
     drop(ns);
 
@@ -816,4 +816,60 @@ async fn recovery_timings_with_a_checkpoint_has_one_load_checkpoint_span() {
             .count(),
         1
     );
+}
+
+fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[test]
+fn builder_ids_carry_now() {
+    let now = system_now_ms();
+    for id in [
+        OpBuilder::new("a").id(),
+        cambiumdb_engine::new_op_id(),
+        OpBuilder::new("a").with_new_id().id(),
+    ] {
+        assert!(
+            id.unix_ms().abs_diff(now) < 1_000,
+            "{} vs {now}",
+            id.unix_ms()
+        );
+    }
+}
+
+#[tokio::test]
+async fn old_supplied_id_is_expired() {
+    let (engine, _s) = engine_with(OwnerConfig {
+        op_retention_ms: 1_000,
+        ..OwnerConfig::default()
+    });
+    let ns = engine.open("expiry").await.unwrap();
+    // The wall term of the cutoff is clamped to the newest logged id, so commit two fresh ops
+    // first: the second one's segment carries the raised cutoff.
+    ns.submit(put("a", b"1")).await.unwrap();
+    ns.submit(put("b", b"2")).await.unwrap();
+    let old = OpBuilder::new("late")
+        .op_id(OpId::new(system_now_ms() - 10_000, [1; 10]))
+        .put("c", Bytes::from("3"), meta());
+    assert_eq!(ns.submit(old).await.unwrap(), Outcome::Expired);
+    assert!(ns.read("c").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn far_future_supplied_id_invalid() {
+    let (engine, _s) = engine();
+    let ns = engine.open("future").await.unwrap();
+    let far = OpBuilder::new("x")
+        .op_id(OpId::new(system_now_ms() + 3_600_000, [2; 10]))
+        .put("c", Bytes::from("3"), meta());
+    assert!(matches!(
+        ns.submit(far.clone()).await,
+        Err(SubmitError::Invalid(_))
+    ));
+    // Nothing was sent: the namespace is still empty.
+    assert!(ns.read("c").await.unwrap().is_none());
 }

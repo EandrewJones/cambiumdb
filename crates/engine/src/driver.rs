@@ -14,7 +14,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // Wall-clock time for timings; `Instant` here is the state machine's own clock type.
 use std::time::Instant as WallInstant;
 use tokio::sync::{mpsc, oneshot};
@@ -22,18 +22,27 @@ use tokio::sync::{mpsc, oneshot};
 /// Source of monotonic time for the state machine.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+    /// Wall-clock Unix milliseconds, fed to the state machine as `Input::WallClock`.
+    fn unix_ms(&self) -> u64;
 }
 
 /// Monotonic microseconds since construction, on tokio's clock so paused-time
 /// tests are deterministic.
+///
+/// Wall time is read from `SystemTime` once, at construction, and advanced by the monotonic
+/// elapsed time, so it never steps backwards.
 pub struct SystemClock {
     start: tokio::time::Instant,
+    start_unix_ms: u64,
 }
 
 impl SystemClock {
     pub fn new() -> Self {
         SystemClock {
             start: tokio::time::Instant::now(),
+            start_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
         }
     }
 }
@@ -47,6 +56,10 @@ impl Default for SystemClock {
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant(self.start.elapsed().as_micros() as u64)
+    }
+
+    fn unix_ms(&self) -> u64 {
+        self.start_unix_ms + self.start.elapsed().as_millis() as u64
     }
 }
 
@@ -399,6 +412,14 @@ impl<M: StateMachine + Send + 'static> Task<M> {
         }
     }
 
+    /// Feeds `Input::WallClock` and then `input`, so the machine sees the current wall time
+    /// before every `Submit` and `Tick`. It keeps the maximum wall time it has seen.
+    fn feed_timed(&mut self, input: Input) -> Option<ClosedBy> {
+        let unix_ms = self.clock.unix_ms();
+        self.feed(Input::WallClock { unix_ms })
+            .or_else(|| self.feed(input))
+    }
+
     fn feed(&mut self, input: Input) -> Option<ClosedBy> {
         let now = self.clock.now();
         let started = WallInstant::now();
@@ -461,7 +482,7 @@ impl<M: StateMachine + Send + 'static> Task<M> {
                     None => Some(ClosedBy::Driver("shut down".into())),
                     Some(Command::Submit { op, tag, reply }) => {
                         self.pending.insert(tag, reply);
-                        self.feed(Input::Submit { op, tag })
+                        self.feed_timed(Input::Submit { op, tag })
                     }
                     Some(Command::Query(f)) => {
                         f(&self.machine);
@@ -476,7 +497,7 @@ impl<M: StateMachine + Send + 'static> Task<M> {
                 }
                 _ = async { sleep.unwrap().await }, if sleep.is_some() => {
                     self.wake = None;
-                    self.feed(Input::Tick)
+                    self.feed_timed(Input::Tick)
                 }
             };
         }

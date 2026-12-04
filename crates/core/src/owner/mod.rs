@@ -219,9 +219,11 @@ impl Owner {
 
     /// The durable outcome of `op_id`: `Committed` or `Conflict` once the segment recording it
     /// is durable (or was found in the log). `None` for an op that is unknown or still pending,
-    /// including one already acked `Unknown` at its deadline that is still being resolved. After
-    /// the owner closes, `None` may persist for an op whose put was issued: the client must
-    /// resubmit to a new owner, where exactly-once dedups it.
+    /// including one already acked `Unknown` at its deadline that is still being resolved, and
+    /// for one whose outcome was pruned (id time below the expiry cutoff, or beyond
+    /// `max_outcomes`), which stays `None` for good. After the owner closes, `None` may persist
+    /// for an op whose put was issued: the client resubmits to a new owner, which returns the
+    /// stored outcome, or `Outcome::Expired` if that owner has pruned it.
     pub fn outcome(&self, op_id: &OpId) -> Option<Outcome> {
         self.index.outcomes().get(op_id).cloned()
     }
