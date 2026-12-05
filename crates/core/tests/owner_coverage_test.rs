@@ -407,7 +407,7 @@ struct Drive {
 
 impl Drive {
     fn start(objects: BTreeMap<Key, Bytes>, config: CompactorConfig, hook: Option<Hook>) -> Drive {
-        let (c, initial) = Compactor::new(config, ns(), Instant(0));
+        let (c, initial) = Compactor::new(config, ns(), Instant(0), config.log_retention.is_some());
         let mut d = Drive {
             objects,
             now: 0,

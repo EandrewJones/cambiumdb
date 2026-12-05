@@ -180,6 +180,17 @@ fn trim_compactor_config(config: CompactorConfig, keep: u32) -> CompactorConfig 
     }
 }
 
+/// The pause rate of a `--faults trim --zombie` run; every other run uses 0.03.
+///
+/// Pauses are drawn per owner step, and each pause starts a replacement owner (more steps)
+/// and later resumes with traffic (more steps), so past a threshold pauses feed themselves
+/// until the runaway guard (invariant 9) trips; `crate::genome`'s `MAX_PAUSE_RATE` notes
+/// the same loop. Trim with a zombie has the most owner steps per run (stale owners restart
+/// on markers, and since spec section 3.6.11 every reopen Gets the newest epoch record), and
+/// at 0.03 it ran near that threshold: over seeds 0..10000, 34 runs reached 80 owner slots
+/// and one 402 (the guard is 400). At 0.02 the most was 46, with every gated item reached.
+pub const TRIM_ZOMBIE_PAUSE_RATE: f64 = 0.02;
+
 /// The reader actors of a trim run (see `scheduler::readers`).
 pub const TRIM_READERS: u32 = 8;
 
@@ -204,7 +215,8 @@ pub fn late_compactor_config(profile: FaultProfile) -> Option<CompactorConfig> {
 /// steps and a pause attempt every 33 steps on average, and clients that retry until they get a
 /// definitive answer.
 ///
-/// The pause rate is set so a gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each configuration
+/// The pause rate (0.03; [`TRIM_ZOMBIE_PAUSE_RATE`] with `--faults trim --zombie`) is set so a
+/// gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each configuration
 /// reaches every transition it can (see [`crate::coverage`]): a pause that lands while an owner
 /// waits out a backoff during recovery lets its replacement overtake it (T6, T24), and one that
 /// lands just before the replacement's fence lets the paused owner's next segment race that fence
@@ -231,7 +243,11 @@ pub fn sim_config(
         paths: 16,
         zombie,
         crash_rate: 0.002,
-        pause_rate: 0.03,
+        pause_rate: if trim && zombie {
+            TRIM_ZOMBIE_PAUSE_RATE
+        } else {
+            0.03
+        },
         max_resubmits: 1_000,
         max_steps: 2_000_000,
         compactors: CompactorSetup {

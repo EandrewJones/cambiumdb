@@ -200,6 +200,32 @@ fn idle_namespace_costs_its_fallback_poll() {
 /// GET of the newest `epoch/` record: $0.0000004 more, inside the 5%). The estimate takes the
 /// mean tail, half the segments between checkpoints, so a 200-segment trigger gives a
 /// 100-segment tail. Opens are additive, and each namespace pays its own.
+/// One open's requests, counted by pricing one kind at $1 each and the other at nothing: 5
+/// PUT-class (LIST `epoch/`, PUT `epoch/`, LIST `ckpt/`, PUT fence, LIST `trim/`) and 135
+/// GETs: the newest `epoch/` record (retention spec section 3.6.11), the checkpoint, the
+/// 100-segment mean tail, the slot after it and a 32-slot probe window.
+#[test]
+fn one_open_counts_the_epoch_record_get() {
+    let mut i = row(Preset::Balanced, BucketKind::Standard, 0.0);
+    i.fallback_poll_us = None;
+    i.checkpoint.max_segments = 200;
+    i.opens_per_month = 1.0;
+    i.prices.put_per_1000 = 0.0;
+    i.prices.get_per_1000 = 1000.0;
+    assert!(
+        (cost_estimate(&i).opens - 135.0).abs() < 1e-9,
+        "{}",
+        cost_estimate(&i).opens
+    );
+    i.prices.put_per_1000 = 1000.0;
+    i.prices.get_per_1000 = 0.0;
+    assert!(
+        (cost_estimate(&i).opens - 5.0).abs() < 1e-9,
+        "{}",
+        cost_estimate(&i).opens
+    );
+}
+
 #[test]
 fn opens_cost_their_requests() {
     let mut i = row(Preset::Balanced, BucketKind::Standard, 0.0);

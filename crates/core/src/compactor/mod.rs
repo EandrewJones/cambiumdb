@@ -257,13 +257,19 @@ pub struct Compactor {
 
 impl Compactor {
     /// Creates a compactor and asks for its first grant, so the first build learns C and the
-    /// tail.
+    /// tail. `namespace_log_retention` is whether the namespace runs log retention, as its
+    /// owner's open checked it: a config that differs closes the compactor at once, as in
+    /// [`Compactor::new_seeded`].
     pub fn new(
         config: CompactorConfig,
         ns: Namespace,
         now: Instant,
+        namespace_log_retention: bool,
     ) -> (Compactor, Vec<CompactorOutput>) {
         let mut c = Compactor::blank(config, ns, now, Phase::Waiting);
+        if let Some(initial) = c.refuse_other_setting(namespace_log_retention) {
+            return (c, initial);
+        }
         c.coverage.record_compactor(C1);
         (c, vec![CompactorOutput::WantGrant])
     }
@@ -283,14 +289,7 @@ impl Compactor {
         seed: CompactorSeed,
     ) -> (Compactor, Vec<CompactorOutput>) {
         let mut c = Compactor::blank(config, ns, now, Phase::Idle);
-        if config.log_retention.is_some() != seed.log_retention {
-            c.close(CloseReason::InvalidConfig(format!(
-                "the compactor runs log_retention {:?}; the namespace was created with log \
-                 retention {}",
-                config.log_retention,
-                if seed.log_retention { "on" } else { "off" }
-            )));
-            let initial = c.outbox.drain(..).collect();
+        if let Some(initial) = c.refuse_other_setting(seed.log_retention) {
             return (c, initial);
         }
         c.tail.reset(seed.checkpoint.0, seed.checkpoint_bytes);
@@ -301,6 +300,24 @@ impl Compactor {
         c.arm();
         let initial = c.outbox.drain(..).collect();
         (c, initial)
+    }
+
+    /// For a new compactor whose config runs log retention the other way than the namespace:
+    /// closes it at once and returns its outputs.
+    fn refuse_other_setting(
+        &mut self,
+        namespace_log_retention: bool,
+    ) -> Option<Vec<CompactorOutput>> {
+        if self.config.log_retention.is_some() == namespace_log_retention {
+            return None;
+        }
+        self.close(CloseReason::InvalidConfig(format!(
+            "the compactor runs log_retention {:?}; the namespace was created with log \
+             retention {}",
+            self.config.log_retention,
+            if namespace_log_retention { "on" } else { "off" }
+        )));
+        Some(self.outbox.drain(..).collect())
     }
 
     fn blank(config: CompactorConfig, ns: Namespace, now: Instant, phase: Phase) -> Compactor {

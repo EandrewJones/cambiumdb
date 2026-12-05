@@ -215,7 +215,7 @@ impl Owner {
     /// the newest record is read first and must hold the same setting (`on_predecessor`).
     fn claim_after(&mut self, listed: &[crate::storage::Key]) {
         match listed.iter().filter_map(keys::parse_number).max() {
-            None | Some(0) => self.put_epoch(Epoch(1)),
+            None => self.put_epoch(Epoch(1)),
             Some(max) => self.send(
                 Purpose::GetPredecessor(Epoch(max)),
                 StorageRequest::Get {

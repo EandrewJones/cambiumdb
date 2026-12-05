@@ -377,6 +377,10 @@ pub struct Violations {
     /// A GC pass chose a floor whose checkpoint had no summary stored (eligibility is by
     /// summary sha, spec section 2.3; the simulator's invariant 15).
     pub unsummarised_floor: bool,
+    /// An owner closed `InvalidConfig`: every owner opens with the run's log retention
+    /// setting, so its check of the newest `epoch/` record must always pass (spec section
+    /// 3.6.11).
+    pub invalid_config: bool,
 }
 
 /// What the trim model has seen happen (evidence for reachability checks).
@@ -819,14 +823,16 @@ impl State {
         }
     }
 
-    /// `Corrupt` only after a damage, and never `HistoryTrimmed` after one.
+    /// `Corrupt` only after a damage, never `HistoryTrimmed` after one, and never
+    /// `InvalidConfig`.
     fn judge_close(&mut self, reason: &CloseReason) {
         let damaged = self.damaged.is_some();
         match reason {
             CloseReason::Corrupt(_) if !damaged => self.violations.corrupt_without_damage = true,
             CloseReason::Corrupt(_) => self.reached.damage_corrupt |= self.log_retention.is_some(),
             CloseReason::HistoryTrimmed => self.violations.trimmed_after_damage |= damaged,
-            _ => {}
+            CloseReason::InvalidConfig(_) => self.violations.invalid_config = true,
+            CloseReason::Fenced | CloseReason::StoragePermanent(_) => {}
         }
     }
 

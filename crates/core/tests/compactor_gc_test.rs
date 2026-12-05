@@ -590,7 +590,7 @@ fn race(seed: u64) -> bool {
         }
     }
     for (i, config) in configs.iter().enumerate() {
-        let (c, initial) = Compactor::new(*config, ns(), now);
+        let (c, initial) = Compactor::new(*config, ns(), now, config.log_retention.is_some());
         cs.push(c);
         for out in initial {
             if out == CompactorOutput::WantGrant {

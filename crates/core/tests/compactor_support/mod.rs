@@ -61,7 +61,8 @@ impl Harness {
     }
 
     pub fn start(&mut self, config: CompactorConfig) -> Compactor {
-        let (mut c, initial) = Compactor::new(config, ns(), self.now);
+        let (mut c, initial) =
+            Compactor::new(config, ns(), self.now, config.log_retention.is_some());
         for out in initial {
             self.accept(out);
         }

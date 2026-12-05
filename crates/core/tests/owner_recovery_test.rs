@@ -223,6 +223,58 @@ fn racing_first_opens_one_winner_and_the_loser_checks_its_record() {
     }
 }
 
+/// An `Ambiguous` put of `epoch/1` whose rival with the other setting had landed first: the
+/// Get finds the rival's record, the owner re-lists, reads that record as its predecessor and
+/// closes `InvalidConfig` with nothing written.
+#[test]
+fn ambiguous_first_claim_against_a_rival_of_the_other_setting_is_invalid_config() {
+    let mut s = ScriptedStorage::new();
+    let k = keys::epoch(&ns(), Epoch(1));
+    s.insert(k.clone(), epoch_record(9, true));
+    // The first List does not see the rival yet; the put is ambiguous and did not land.
+    s.on(
+        |r| matches!(r, StorageRequest::List { prefix } if prefix.as_str().ends_with("/epoch/")),
+        Action::Respond(StorageResponse::List(Ok(vec![]))),
+    );
+    let kc = k.clone();
+    s.on(
+        move |r| is_put_to(r, &kc),
+        Action::Respond(StorageResponse::Put(Err(StorageError::Ambiguous))),
+    );
+    let owner = s.start_retained(cfg(), &ns(), US, None);
+    assert!(
+        matches!(&s.closed, Some(CloseReason::InvalidConfig(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert_eq!(
+        epoch_gets(&s),
+        vec![&k, &k],
+        "the Ambiguous Get, then the predecessor's"
+    );
+    assert!(epoch_setting(&s, 1), "the rival's record stands");
+    assert!(!s.objects.contains_key(&keys::epoch(&ns(), Epoch(2))));
+}
+
+/// A listed `epoch/0` (never written by an owner) is checked like any predecessor.
+#[test]
+fn a_listed_epoch_0_is_checked_too() {
+    let mut s = ScriptedStorage::new();
+    s.insert(keys::epoch(&ns(), Epoch(0)), epoch_record(1, true));
+    s.start_retained(cfg(), &ns(), US, None);
+    assert!(
+        matches!(&s.closed, Some(CloseReason::InvalidConfig(_))),
+        "{:?}",
+        s.closed
+    );
+    let mut s = ScriptedStorage::new();
+    s.insert(keys::epoch(&ns(), Epoch(0)), epoch_record(1, false));
+    let owner = s.start_retained(cfg(), &ns(), US, None);
+    assert_serving(&owner, &s);
+    assert!(!epoch_setting(&s, 1));
+}
+
 #[test]
 fn a_damaged_or_missing_epoch_record_is_corrupt_never_invalid_config() {
     let e1 = keys::epoch(&ns(), Epoch(1));

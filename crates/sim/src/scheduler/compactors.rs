@@ -197,8 +197,12 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
 
     /// Starts a compactor with `config` in a fresh slot.
     pub(super) fn start_compactor(&mut self, cause: StartCause, config: CompactorConfig) -> usize {
-        let (machine, initial) =
-            Compactor::new(config, self.compactor_setup.namespace.clone(), self.now);
+        let (machine, initial) = Compactor::new(
+            config,
+            self.compactor_setup.namespace.clone(),
+            self.now,
+            self.compactor_setup.config.log_retention.is_some(),
+        );
         let compactor = self.compactors.len();
         self.compactors.push(CompactorSlot {
             config,

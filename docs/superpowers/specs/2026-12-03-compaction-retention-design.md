@@ -456,7 +456,7 @@ Recovery uses the markers, by slot. One rule: **a failure that suspects slot s r
 - **Damage, not config.** A listed record that is missing or fails to decode is `Corrupt` (`epoch/` objects are never deleted); `Transient` and `Ambiguous` Gets retry with backoff, as everywhere in recovery.
 - **Every deleter is bound.** Only the compactor deletes, and the engine starts one only after its owner's open has passed the check, seeded from that owner (`CompactorSeed::log_retention`); `Compactor::new_seeded` closes `InvalidConfig` at once, before any request, if its config disagrees with the seed. The simulator and the model checker run every owner and compactor of a run with the run's one setting.
 - **Changing it** on an existing namespace is not supported: it is fixed at creation. A migration (for example a recorded, monotone switch from off to on) is a follow-up.
-- **Cost.** One GET of a 26-byte object per open of an existing namespace (none on its first open), on the open path only; 5 more bytes per `epoch/` object. Nothing on the commit or read paths.
+- **Cost.** One GET of a 26-byte object per open of an existing namespace (none on its first open), on the open path only; 5 more bytes per `epoch/` object. Nothing on the commit or read paths. Latency: the GET is a sequential round trip before the epoch claim, so an open of an existing namespace takes one GET longer (about 20-30 ms on S3 Standard, a few ms on Express).
 
 ### 4. Knobs (Balanced defaults)
 

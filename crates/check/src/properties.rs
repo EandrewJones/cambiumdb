@@ -49,6 +49,9 @@ pub const FLOOR_SUMMARISED: &str = "every GC pass's floor checkpoint has its sum
 /// Spec section 3.6: `Corrupt` means the store is damaged.
 pub const NO_CORRUPT_WITHOUT_DAMAGE: &str =
     "no owner closes Corrupt and no read returns Corrupt unless Damage ran";
+/// Spec section 3.6.11: every owner opens with the run's log retention setting, so none closes
+/// `InvalidConfig` (a misread epoch record would).
+pub const NO_INVALID_CONFIG: &str = "no owner closes InvalidConfig";
 /// Spec section 3.6.7: every restart (and the refused one before `HistoryTrimmed`) names a
 /// marker stored when it was emitted and above its suspect slot.
 pub const RESTARTS_PROVEN: &str =
@@ -91,6 +94,9 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
         }),
         Property::always(RESTARTS_PROVEN, |_, s: &State| {
             !s.violations.unproven_restart
+        }),
+        Property::always(NO_INVALID_CONFIG, |_, s: &State| {
+            !s.violations.invalid_config
         }),
         Property::sometimes("reach: a Committed ack", |_, s: &State| {
             acks(s).any(|a| matches!(a.outcome, Outcome::Committed { .. }))

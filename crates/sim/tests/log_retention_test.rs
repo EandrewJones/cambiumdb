@@ -139,3 +139,32 @@ fn later_opens_check_the_recorded_setting() {
         assert_eq!(recorded(&sim), [(1, true), (2, true)], "seed {seed}");
     }
 }
+
+/// The simulator builds its compactors through the namespace check too: a trim run (log
+/// retention on) whose late compactor runs it off has that compactor close `InvalidConfig` at
+/// once, before any request, and the run fails; the run's own late compactor (keeping 2)
+/// joins and the run passes.
+#[test]
+fn a_compactor_with_the_other_setting_is_refused() {
+    let base = || {
+        let mut cfg = real::sim_config(3, LatencyProfile::s3_standard(), false, FaultProfile::Trim);
+        cfg.damage = false;
+        cfg
+    };
+    let ok = real::simulate(base(), FaultProfile::Trim.owner_config());
+    ok.check().expect("the run's own late compactor joins");
+    assert!(ok.report.compactor_closed.is_empty());
+
+    let mut cfg = base();
+    cfg.compactors.late = Some(real::compactor_config(FaultProfile::Standard));
+    let refused = real::simulate(cfg, FaultProfile::Trim.owner_config());
+    assert!(
+        matches!(
+            refused.report.compactor_closed.as_slice(),
+            [CloseReason::InvalidConfig(_)]
+        ),
+        "{:?}",
+        refused.report.compactor_closed
+    );
+    assert!(refused.check().is_err(), "a closed compactor fails the run");
+}

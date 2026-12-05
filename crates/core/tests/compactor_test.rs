@@ -24,7 +24,7 @@ fn first_grant_loads_newest_good_checkpoint_and_tail() {
     h.store_checkpoint(&log, 2);
     let c4 = h.store_checkpoint(&log, 4);
 
-    let (mut c, initial) = Compactor::new(config(), ns(), h.now);
+    let (mut c, initial) = Compactor::new(config(), ns(), h.now, false);
     assert!(initial.contains(&CompactorOutput::WantGrant), "{initial:?}");
     assert_eq!(c.phase_name(), "waiting");
     assert_eq!(c.resident_bytes(), 0);
@@ -364,7 +364,7 @@ fn grant_with_resident_index_reads_only_what_is_outstanding() {
 #[test]
 fn permanent_error_closes() {
     let mut h = Harness::new();
-    let (mut c, initial) = Compactor::new(config(), ns(), h.now);
+    let (mut c, initial) = Compactor::new(config(), ns(), h.now, false);
     for out in initial {
         h.accept(out);
     }
@@ -389,7 +389,7 @@ fn transient_errors_retry_after_backoff() {
     let mut h = Harness::new();
     let log = log_of(3);
     h.store_log(&log);
-    let (mut c, initial) = Compactor::new(config(), ns(), h.now);
+    let (mut c, initial) = Compactor::new(config(), ns(), h.now, false);
     for out in initial {
         h.accept(out);
     }
@@ -953,7 +953,7 @@ fn build_ending_at_the_newest_checkpoint_writes_nothing() {
         },
         ..config()
     };
-    let (mut c, initial) = Compactor::new(cfg, ns(), h.now);
+    let (mut c, initial) = Compactor::new(cfg, ns(), h.now, cfg.log_retention.is_some());
     for out in initial {
         h.accept(out);
     }
@@ -990,7 +990,7 @@ fn build_over_a_tiny_probe_budget_reads_each_slot_once() {
         probe_bytes: 1,
         ..config()
     };
-    let (mut c, initial) = Compactor::new(cfg, ns(), h.now);
+    let (mut c, initial) = Compactor::new(cfg, ns(), h.now, cfg.log_retention.is_some());
     for out in initial {
         h.accept(out);
     }
@@ -1008,7 +1008,7 @@ fn grant_evict_and_notice_during_build() {
     let log = log_of(8);
     h.store_log(&log[..6]);
     h.store_checkpoint(&log, 4);
-    let (mut c, initial) = Compactor::new(config(), ns(), h.now);
+    let (mut c, initial) = Compactor::new(config(), ns(), h.now, false);
     for out in initial {
         h.accept(out);
     }
@@ -1252,6 +1252,24 @@ fn seeded_compactor_with_another_log_retention_closes_invalid_config() {
             ..seed
         };
         let (c, initial) = Compactor::new_seeded(config, ns(), Instant(0), seed);
+        assert!(
+            matches!(
+                initial.as_slice(),
+                [CompactorOutput::Closed {
+                    reason: CloseReason::InvalidConfig(_)
+                }]
+            ),
+            "{initial:?}"
+        );
+        assert_eq!(c.phase_name(), "closed");
+    }
+    // The unseeded constructor (the simulator's) checks the same way.
+    for (namespace, ours) in [(false, keep(1)), (true, None)] {
+        let config = CompactorConfig {
+            log_retention: ours,
+            ..every(1)
+        };
+        let (c, initial) = Compactor::new(config, ns(), Instant(0), namespace);
         assert!(
             matches!(
                 initial.as_slice(),
