@@ -11,7 +11,7 @@
 
 **Tech Stack:** Rust 2021; bytes, postcard, crc32c, sha2 (core); tokio, object_store (storage/engine); proptest; Stateright (check); cargo-mutants.
 
-**Spec:** `docs/superpowers/specs/2026-12-03-compaction-retention-design.md` (revision 2). Cost model: `docs/design/2026-12-03-cost-model.md`.
+**Spec:** `docs/superpowers/specs/2026-12-03-compaction-retention-design.md` (revision 2; revision 3's trim markers, §3.6, are Tasks 30–34). Cost model: `docs/design/2026-12-03-cost-model.md`.
 
 ## Global Constraints
 
@@ -735,3 +735,138 @@
 - [ ] **Step 1: Run** `cargo mutants -p cambiumdb-core --file crates/core/src/retention.rs --file 'crates/core/src/compactor/*' --file crates/core/src/owner/recovery.rs --file crates/core/src/checkpoint_policy.rs -j 2 -- --jobs 2`. Every survivor gets a test or a reasoned exclusion.
 - [ ] **Step 2: Run** the full PR gate. Expected: green.
 - [ ] **Step 3: Commit** `docs: compaction and retention; mutants clean`. **PR 3 ends here.**
+
+---
+
+# PR 3 amendment: trim markers (Tasks 30–34)
+
+Spec revision 3, §3.6. These tasks land on the PR 3 branch after Task 29 and keep PR 3's gate. They replace inferred `Trimmed`-against-`Corrupt` classification with create-only trim markers.
+
+**Run rules for every step below** (they override the Global Constraints' `--jobs 4` where they differ):
+- every `cargo test`, sim sweep, model check and `cargo mutants` runs under `prlimit --as=4000000000`, with `cargo -j 4`, sweeps `--jobs 2`, mutants `-j 2 -- --jobs 2`;
+- workspace debug runs exclude `cambiumdb-server` and `cambiumdb-check`: `cargo test -j 4 --workspace --exclude cambiumdb-server --exclude cambiumdb-check`; the check crate runs only in the `sweep` profile;
+- never run the weekly full model bounds (`exhaustive_at_full_bounds`, `trim_model_holds_full`) locally;
+- engine and storage integration tests that hang under `prlimit` in parallel (seen in Task 25) are rerun with `-- --test-threads=1`, still under `prlimit`;
+- goldens are re-blessed only with a recorded control experiment (rulings R13, R20, R26, R31, R32, R38): a temporary local patch that turns the new behaviour off must reproduce the pre-task goldens byte for byte, and the patch text goes into the task report.
+
+### Task 30: Core: trim keys, markers before GC deletes, thinning, recovery by marker
+
+**Files:**
+- Modify:
+  - `crates/core/src/keys.rs`: `trim`, `trim_ckpt`, `trim_prefix`, `parse_trim`, `MarkerKind::{History, Checkpoint}`.
+  - `crates/core/src/retention.rs`: `largest_markers(listed: &[Key]) -> Markers { history: Option<(SegNo, Seq)>, checkpoint: Option<(SegNo, Seq)> }` (max of parsed pairs, order-independent); `plan_range` and `plan_sweep` add, after the summaries, `trim/<s>-<q>` and `trim/<s>-<q>-ckpt` for every checkpoint they delete; `plan_sweep` takes the listed `trim/` keys and deletes every marker below the floor.
+  - `crates/core/src/compactor/gc.rs`, `state.rs`: after the floor is chosen, `Purpose::GcPutMarker` (`PutIfAbsent trim/F-q`, empty body); `Created` or `AlreadyExists` confirms; `Transient`/`Ambiguous` re-put with backoff; no delete is queued before confirmation. A sweep also lists `trim/`. Module doc rewritten for the new step.
+  - `crates/core/src/compactor/write.rs`: with `log_retention` set, step 7 is skipped (GC deletes those checkpoints); with it off, `Purpose::ThinPutMarker` puts `trim/<cut>-ckpt` and is confirmed before the first delete; each deleted checkpoint's `trim/<s>-<q>-ckpt` is deleted after it.
+  - `crates/core/src/owner/recovery.rs`, `owner/state.rs`, `owner/resolve.rs` (the absorb path): the fence witness lists `trim/` (T27 iff the fence slot `< F_g`); every replay failure that would close `Corrupt` enters `Phase::CheckTrim { suspect, reason, close_as }` and lists `trim/` (T28 iff `suspect < F_g`; the suspect of a `prev_hash` break between `t − 1` and `t` is `t − 1`); after a restart only checkpoints `≥` the proving marker's `F`; none of them loads: list `trim/`, a larger history marker restarts (T29), the same closes `Corrupt`. `Notice::RecoveryRestarted { cause: Transition, suspect: SegNo, marker: (SegNo, Seq) }` on every restart.
+  - `crates/core/src/owner/mod.rs`: `CloseReason::HistoryTrimmed` doc.
+  - `crates/core/src/coverage.rs`: T27, T28 rows rewritten; new T29 row "LoadCheckpoint -> LoadCheckpoint | no checkpoint at or above the restart floor loads, and a larger trim marker is listed; restart".
+  - `crates/core/src/mutation.rs`: `SkipTrimMarker`, `DeleteBeforeMarker`, `ThinningSkipsMarker`.
+- **Removes:** `Purpose::ListWitnessSummaries` and `on_witness_summaries` (R35); `Purpose::ListBreakWitness`'s `sum/` prefix and `on_break_witness` (R39, replaced by `CheckTrim`); `Owner::abandoned`, `Owner::refunds`, `MAX_REFUNDS`, `refund_restart` and `load_checkpoint`'s own-epoch `ours` path (R47); `Phase::CheckBreak`/`BreakState` (folded into `CheckTrim`); thinning's run with log retention on; the tests that pinned them, in `owner_recovery_test`: `benign_restarts_are_refunded`, `refunds_stop_at_the_backstop`, `unsummarised_checkpoint_of_our_fence_is_not_evidence` and its helper `checkpoint_our_fence_before_the_witness`, `all_retained_bad_after_trim_closes_history_trimmed` (replaced below), and the `sum/`-scripted `hash_break_below_a_witnessed_floor_restarts`, `hash_break_in_the_slot_rules_absorb_restarts`, `break_restarts_use_up_the_restarts_and_close_history_trimmed`, `hash_break_with_no_witnessed_floor_closes_corrupt`, `no_restarts_left_closes_history_trimmed_at_the_witness` and `witness_transient_retries` (each rewritten against `trim/` listings, keeping its name where the behaviour survives); `owner_coverage_test::witness_restart_counts_t27` is re-scripted; the `.cargo/mutants.toml` exclusions that name removed functions.
+- Test: `crates/core/tests/retention_test.rs`, `prop_retention_test.rs`, `compactor_gc_test.rs`, `compactor_test.rs`, `owner_recovery_test.rs`, `keys` unit tests.
+
+**Interfaces:**
+```rust
+pub enum MarkerKind { History, Checkpoint }
+pub fn trim(ns: &Namespace, s: SegNo, last_seq: Seq) -> Key;        // ns/<n>/trim/<20>-<20>
+pub fn trim_ckpt(ns: &Namespace, s: SegNo, last_seq: Seq) -> Key;   // ns/<n>/trim/<20>-<20>-ckpt
+pub fn trim_prefix(ns: &Namespace) -> Key;
+pub fn parse_trim(key: &Key) -> Option<(SegNo, Seq, MarkerKind)>;
+pub struct Markers { pub history: Option<(SegNo, Seq)>, pub checkpoint: Option<(SegNo, Seq)> }
+pub fn largest_markers(listed: &[Key]) -> Markers;
+```
+
+- [ ] **Step 1: Write the failing tests:**
+  - `keys::trim_round_trips` and prop `largest_marker_ignores_order` (any permutation of listed markers, with foreign keys mixed in, gives the same `Markers`);
+  - `gc_puts_marker_before_any_delete` (the first request after the floor is chosen is `PutIfAbsent trim/F-q`; no `Delete` is emitted until it is answered);
+  - `gc_marker_ambiguous_retries_then_deletes`, `gc_marker_already_exists_counts_as_confirmed`, `gc_marker_transient_never_deletes_meanwhile`;
+  - `gc_deletes_old_markers_last` (after the summaries; the previous floor's `trim/` and `trim/…-ckpt` keys) and `sweep_deletes_markers_below_floor` (never the pass's own or a higher one);
+  - `lower_floor_pass_never_deletes_higher_marker`;
+  - `thinning_skipped_with_log_retention` (no `Delete` from step 7; the GC pass deletes the same checkpoints);
+  - `thinning_puts_checkpoint_marker_first` (retention off; `trim/<cut>-ckpt` confirmed before the first delete);
+  - `witness_lists_trim_and_restarts_below_marker` (fence at P, marker `F > P`: T27), `witness_serves_at_or_above_marker` (marker `F ≤ P`, including a compactor that checkpointed our fence: no restart);
+  - `break_below_marker_restarts` (junk at `F − 1`, break noticed at `log/F`: suspect `F − 1`, T28) and `break_at_or_above_marker_closes_corrupt`;
+  - `bad_slot_below_marker_restarts`, `bad_slot_above_marker_closes_corrupt` (CRC failure);
+  - `absorbed_junk_break_restarts` (the slot rule absorbs a junk fence while fencing);
+  - `restart_tries_only_checkpoints_at_or_above_marker`;
+  - `no_checkpoint_above_marker_loads_closes_corrupt` (same marker) and `no_checkpoint_above_marker_loads_restarts_when_marker_moved` (T29);
+  - `restarts_need_rising_markers` (a second restart with the same marker is impossible: the filtered load cannot fall below it);
+  - `all_retained_bad_after_trim_closes_corrupt_not_history_trimmed` (replaces `all_retained_bad_after_trim_closes_history_trimmed`: damage costs one restart, then `Corrupt`);
+  - `history_trimmed_after_cap_of_proven_restarts`;
+  - `restart_emits_recovery_restarted_notice`;
+  - mutations: `skip_trim_marker_deletes_without_marker`, `delete_before_marker_sends_deletes_first`, `thinning_skips_marker` (each a white-box check that the mutation changes the request order, so the sim catches in Task 32 are not vacuous).
+- [ ] **Step 2: Run** `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-core --features coverage,mutation-testing`. Expected: FAIL (the new tests).
+- [ ] **Step 3: Implement.** Delete the removed code; grep for `refund`, `abandoned`, `MAX_REFUNDS`, `ListWitnessSummaries`, `ListBreakWitness`, `sum_prefix` in `crates/core/src/owner` and expect only doc mentions of history, which are reworded.
+- [ ] **Step 4: Run** the core command of step 2 and `prlimit --as=4000000000 cargo test -j 4 --workspace --exclude cambiumdb-server --exclude cambiumdb-check`. Expected: core PASS. The sim's golden, fingerprint, harness-trace, request-budget and corpus tests and the check crate may be red (every run's witness now lists `trim/`, thinning puts a marker); Tasks 32 and 33 restore them (as ruling R7). List what is red in the commit message body.
+- [ ] **Step 5: Commit** `feat(core): trim markers before every delete; recovery restarts only on a marker`.
+
+### Task 31: Core reader; engine reads by marker; `ReadError::Busy`
+
+**Files:**
+- Create: `crates/core/src/reader.rs`: a sans-IO `StateReader` (the `state_at` algorithm of spec §3.6.6: list `ckpt/`, walk down past missing or bad checkpoints, replay to `seq`, re-list on failure, retry while the qualifying checkpoints changed, then one `List trim/` and classify) and `ValueRead` (a snapshot or live value read: Get, check, and on failure one `List trim/`). Both expose `poll() -> ReaderStep { Request(StorageRequest) | Done(Result<_, ReadFailure>) }` and `answer(StorageResponse)`. `ReadFailure::{Trimmed { oldest }, Busy { seq, attempts }, Corrupt(String), Storage(StorageError), BeyondLastSeq}`. Pure `classify(seq, markers, last_listing) -> Classification` is public and property-tested.
+- Modify:
+  - `crates/core/src/lib.rs`; `crates/core/src/mutation.rs`: `ReaderIgnoresMarker`, `ReaderTrimmedAbove`; `crates/core/src/coverage.rs`: reader items (retry after a re-list, `Trimmed` by clause 1, `Trimmed` by clause 2, `Busy`, `Corrupt`).
+  - `crates/engine/src/api.rs`: `Fetcher` drives `StateReader`/`ValueRead` against `Storage` (it keeps the content cache, ranged Gets and `READ_ATTEMPTS` retries of `Transient`); `ReadError::Busy { seq: Seq, attempts: u32 }` (Display "state at seq {seq} changed under {attempts} attempts; retry"); `NamespaceHandle::read` and `Txn::read` classify by the owner's index `last_seq`; rustdoc of `Trimmed`, `Busy`, `Corrupt` and `state_at` per spec §3.6.6.
+- **Removes:** `Fetcher::retention_keep` and its wiring in `Opener::fetcher` (R48); `Fetcher::trimmed_or`; `Fetcher::index_at`/`replay_to`/`checkpoint_at`/`list_checkpoints` (moved to core); the `Corrupt("… kept moving under … attempts")` error; api_test `gc_between_reader_lists_still_trimmed` (its race, two Lists, no longer exists; replaced below); docs that say a reader uses its own `keep_checkpoints`.
+- Test: `crates/core/tests/reader_test.rs`, `crates/core/tests/prop_reader_test.rs`, `crates/engine/tests/api_test.rs`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - core `reader_test`: `below_history_marker_is_trimmed`, `at_or_above_marker_missing_slot_is_corrupt`, `thinned_checkpoint_walks_down_not_corrupt` (listed, Get answers nothing, an older one loads), `changed_listing_retries`, `listing_changing_every_attempt_is_busy`, `busy_below_marker_is_trimmed`, `floor_checkpoint_thinned_under_checkpoint_marker_is_trimmed` (clause 2), `floor_checkpoint_missing_without_checkpoint_marker_is_corrupt`, `no_history_marker_never_trimmed` (retention off everywhere: damage is `Corrupt`), `value_below_marker_trimmed_above_corrupt`, `one_trim_list_per_failure` (request count), `no_trim_list_on_success`;
+  - core prop `classify_matches_spec` (random markers, seqs and listings against a direct transcription of §3.6.6's four clauses) and prop `reader_never_corrupt_on_honest_store` (a random history, a random sequence of GC passes and thinning, each with its marker first, a reader interleaved with them step by step: never `Corrupt`);
+  - engine `api_test`: `state_at_below_floor_trimmed` (kept), `snapshot_overtaken_by_floor_is_trimmed` (kept), `live_read_unaffected_by_trim` (kept), `missing_slot_at_floor_is_corrupt_not_trimmed` (kept), new `reader_without_retention_classifies_by_marker` (an engine with `log_retention: None` reading a namespace another engine trims: `Trimmed`, not `Corrupt`), `reader_with_other_keep_classifies_by_marker` (keep 5 reader, keep 1 trimmer: the band reads `Trimmed`), `stale_live_read_below_floor_is_trimmed`, `state_at_busy_under_checkpoint_churn` (a test storage that inserts and deletes a qualifying checkpoint between every List: `Busy`, never `Corrupt`).
+- [ ] **Step 2: Run** `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-core --test reader_test --test prop_reader_test` and `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-engine --test api_test`. Expected: FAIL.
+- [ ] **Step 3: Implement.** The engine keeps no classification logic of its own: grep `crates/engine/src` for `Trimmed {` and expect only the `From<ReadFailure>` mapping and docs.
+- [ ] **Step 4: Run** `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-core --features coverage,mutation-testing` and `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-engine` (rerun hanging integration tests with `-- --test-threads=1`). Expected: PASS. `cargo build -p cambiumdb-core --target wasm32-unknown-unknown`: PASS.
+- [ ] **Step 5: Commit** `feat: reader classification in core by trim markers; ReadError::Busy`.
+
+### Task 32: Simulator: invariants 16 and 17, readers, the damage phase, mixed compactors
+
+**Files:**
+- Modify:
+  - `crates/sim/src/scheduler.rs`, `scheduler/compactors.rs`, new `scheduler/readers.rs`: reader actors in the `trim` profile (core's `StateReader`/`ValueRead` through the faulty scheduler, at random times, at random committed seqs, some below the floor); a third compactor with `log_retention: None` starting at a random time in a quarter of `trim` runs; the **damage phase** (spec §3.6.10) in half the `trim` runs: after quiescence stop the compactors, flip one byte of or remove one object of `Needed(G)` chosen from the store (log slots only flipped), then reader probes at and above `q_g` and a fresh owner open.
+  - `crates/sim/src/storage_model.rs`: `damage(key, kind)` recorded as injected damage, kept apart from `corrupted()` (checkpoint damage on landing).
+  - `crates/sim/src/invariants/trim.rs` (or new `invariants/markers.rs` if `trim.rs` passes ~1,000 lines): **16** and **17** per spec §3.6.10, reading markers' landing times from the store's history; `Needed(G)` computed from the store's floor summary.
+  - `crates/sim/src/invariants.rs`: inv 2's `HistoryTrimmed` excuse ("some log slot was deleted") replaced by 17's proven-restart check; inv 2 allows an owner `Corrupt` only in the damage phase; invariants 5, 10, 14 and the log checker skip keys the damage phase touched, as 10 already skips `corrupted()`.
+  - `crates/sim/src/coverage.rs`: `Trim` expects T27, T29 is listed rare (corpus), T28 stays corpus-only; reader items and "damage surfaced `Corrupt` (reader)", "(open)" expected under `Trim`.
+  - `crates/sim/src/main.rs`, `genome.rs`: the damage and mixed-compactor draws are genome knobs; `--trace` prints `PUT trim`, `LIST trim`.
+  - `crates/sim/tests/mutation_test.rs`: `SkipTrimMarker` (16 or 17), `DeleteBeforeMarker` (16), `ThinningSkipsMarker` (16), `ReaderIgnoresMarker` (17), `ReaderTrimmedAbove` (17), each caught under `Trim` within 2,000 seeds; `BreakClosesCorrupt` re-pointed at the marker witness (17 or 2).
+  - `crates/sim/tests/mutants_sweep_test.rs`, `crates/sim/budgets/requests.txt` (`PUT trim`, `DELETE trim`, `LIST trim` rows; the witness's `LIST ckpt` per open becomes `LIST trim`; `per-gc-pass-max` stays 2), `crates/sim/README.md` (invariants 16, 17, the damage phase).
+  - Goldens (`crates/sim/tests/golden/*`), scenario seeds, the corpus (`crates/sim/corpus/`, regenerated with `Trim` genomes that reach T28, T29 and the damage items).
+- **Removes:** the R39 `sum/`-listing expectations in sim scenario tests and the `corpus/0015` genome's T28-by-summary purpose (replaced by a marker-witness genome); the inv-2 "no log slot deleted" `HistoryTrimmed` rule; budget rows `LIST sum` on the open path, if present.
+
+- [ ] **Step 1: Write the failing tests:** the five mutation tests; `trim_profile_reads_and_damages` (seeds 0..500 reach a reader `Trimmed`, a `Busy` or a retry, a damage surfaced `Corrupt` by a reader and by an open, and a T27); `no_corrupt_without_damage_in_trim` (seeds 0..2,000, damage phase off: no reader or owner `Corrupt`); invariant unit tests in the style of `planted_overwrites_are_seen_by_the_log_reader`: a planted delete before its marker fails 16, a planted `Trimmed` above the floor fails 17, a planted restart without a marker fails 17.
+- [ ] **Step 2: Run** `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-sim`. Expected: FAIL.
+- [ ] **Step 3: Implement.** Split before growing a file past ~2,000 lines (the Task 18 and 27 rule).
+- [ ] **Step 4: Run** the five gated sweeps, each `prlimit --as=4000000000 cargo run -j 4 --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 2` with no flag, `--zombie`, `--faults checkpoint-damage`, `--faults trim` and `--faults trim --zombie`; the budget test; `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-sim`. Expected: exit 0 and PASS. Record per-sweep wall time and the reader and damage coverage counts. If a damage-phase or no-`Corrupt` failure appears, it is a design finding: stop and report it, do not weaken 16 or 17.
+- [ ] **Step 5: Goldens, with controls.** Re-bless fingerprints, event streams, scenario seeds and the budget only after: (a) a temporary patch that restores revision 2 behaviour (no marker puts, witness listing `ckpt/` then `sum/`, thinning with retention on, no readers or damage phase) reproduces the pre-task goldens byte for byte; (b) with the new behaviour, filtering `trim/` requests, reader actors and the damage phase out of the traces leaves every golden equal, or each remaining difference is traced in the report. Record both patches in the task report.
+- [ ] **Step 6: Commit** `feat(sim): trim markers checked by invariants 16 and 17; readers and damage phase`.
+
+### Task 33: Stateright trim model: markers, a damage and a read
+
+**Files:**
+- Modify:
+  - `crates/check/src/model.rs`: `PlanGc` stores the plan and the floor; a separate `WriteMarker` action puts `trim/F-q` (create-only in the model store); `Delete(key)` is enabled only once the pass's marker is stored (`DeleteBeforeMarker` enables it at once, `SkipTrimMarker` skips `WriteMarker`). `Bounds` gains `damage: u8` and `reads: u8` (both 0 or 1): `Damage(key)` flips an object of `Needed(G)` once; `Read(seq)` drives core's `StateReader` to completion against the model store in one action, at the last committed seq or at a seq below the floor.
+  - `crates/check/src/properties.rs`: `always` `DELETES_COVERED` (every delete ran with a covering marker stored), `NO_CORRUPT_WITHOUT_DAMAGE` (no owner closed `Corrupt`, no read returned `Corrupt`, unless `Damage` ran), `RESTARTS_PROVEN` (each `RecoveryRestarted` notice names a marker stored at that moment and above its suspect), `READ_EXACT` (a `Read` at or above `q_g` is `Ok` and equal to the history's state, or `Corrupt` after damage; `Trimmed` only below `q_g`), `DAMAGE_NEVER_HISTORY_TRIMMED`; `sometimes` reach items: a marker written, a delete after it, T28 by marker, a read `Trimmed`, damage closes an owner `Corrupt`.
+  - `crates/check/tests/check_test.rs`: `trim_model_holds` and `trim_model_holds_at_two_checkpoints` with the new actions; `trim_catches_skip_trim_marker`, `trim_catches_delete_before_marker` (each with the mutation-off control of `catch_control_follows_an_unmutated_path`); the weekly-only full bound gains the actions too.
+  - `crates/check/README.md`: state counts, depth, wall time and peak memory for each per-PR search, measured under `prlimit`; the weekly bounds marked unmeasured since this task (as R37).
+- **Removes:** the model's T28-by-`sum/` reach (it becomes T28 by marker); the witness's `ckpt/`+`sum/` listings in the model's owner stepping (core does it; nothing model-side should list `sum/` for recovery).
+
+- [ ] **Step 1: Write the failing tests** (as listed).
+- [ ] **Step 2: Run** `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-check --profile sweep --test check_test -- --test-threads=1 trim_`. Expected: FAIL.
+- [ ] **Step 3: Implement.** `damage` and `reads` are on only in `trim_ci_two_checkpoints` and the catches at first. If `trim_ci` grows more than 50% in states (now 25,693,942) or its wall time passes 10 minutes locally, keep `WriteMarker` atomic with `PlanGc` in `trim_ci` and leave the separate action, the damage and the read to `trim_ci_two_checkpoints` and the catches; record the measurement and the choice in the README.
+- [ ] **Step 4: Run** the per-PR model jobs as CI does: `prlimit --as=4000000000 cargo test -j 4 -p cambiumdb-check --profile sweep -- --test-threads=1 --skip trim_` and the `trim_` filter. Expected: PASS. Record states, depth, time and memory. Do not run the weekly bounds.
+- [ ] **Step 5: Commit** `test(check): trim markers, a damage and a read in the trim model`.
+
+### Task 34: Docs, cost, mutants, gate
+
+**Files:**
+- Modify:
+  - `docs/operations.md` "What readers see": remove the "every engine … same `log_retention`" bullet and the "`HistoryTrimmed` is not proof …" paragraph; state the marker rule: `Trimmed` and `HistoryTrimmed` mean deliberately deleted, `Corrupt` means damage, `Busy` means retry; what an operator sees under `trim/` and why markers are tiny; damage below the floor reads `Trimmed`; mixed `log_retention` across engines is safe.
+  - `ARCHITECTURE.md`: the storage layout (`trim/`), the fence witness and the failure witness by marker (lines on T27/T28), "Readers", "Racing compactors", the sim invariants (16, 17, the damage phase) and the trim model's new properties; thinning with retention on folded into GC.
+  - `docs/design/2026-12-03-cost-model.md`: §5.4 gains the marker PUT and the marker DELETEs per pass and the sweep's `List trim/`; §4/§5 thinning gains one PUT per thinning; §8 the witness lists `trim/` (same count) and the break witness line becomes the failure witness's `List trim/`; §9 the failed read lists `trim/` once (not `sum/`), with a `Busy` sentence; the §10 note adds the marker PUT to the "checkpoint PUT + LIST" term (cells move by under 0.2%, so no cell changes; say so).
+  - `crates/core/src/cost.rs`: the marker PUT per checkpoint in the checkpoint term, if `cost_estimate` counts per-checkpoint PUTs; its tests updated within 5%.
+  - `README.md` (roadmap line for #9 mentions trim markers), `crates/core/README.md` or module docs if they list key prefixes.
+  - `.cargo/mutants.toml`: exclusions only with a reason; remove any naming deleted functions.
+- [ ] **Step 1: Run** `prlimit --as=4000000000 cargo mutants -p cambiumdb-core --file crates/core/src/reader.rs --file crates/core/src/retention.rs --file 'crates/core/src/compactor/*' --file crates/core/src/owner/recovery.rs --file crates/core/src/keys.rs -j 2 -- --jobs 2`. Every survivor gets a test or a reasoned exclusion.
+- [ ] **Step 2: Run** the full PR 3 gate under the run rules: fmt; clippy `-D warnings` default and all features (excluding `cambiumdb-server`); the workspace tests; the core and sim wasm32 builds; the budget test; the five 10,000-seed sweeps; both per-PR model jobs. Expected: green. Record the numbers in the task report.
+- [ ] **Step 3: Grep** the repo for `same log_retention`, `R48`, `refund`, `MAX_REFUNDS`, `ListWitnessSummaries`, `retention_keep`, `kept moving`: only spec history and the ledger may mention them.
+- [ ] **Step 4: Commit** `docs: trim markers in architecture, operations and cost model; mutants clean`. **The PR 3 amendment ends here.**

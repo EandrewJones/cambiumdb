@@ -1,6 +1,6 @@
 # Compaction and retention (issue #9)
 
-Date: 2026-12-03, revision 2. Issue: #9. Builds on the log engine slice 1 spec (`2026-11-29-log-engine-slice-1-design.md`, cited as "slice 1 spec"), the hardening spec (`2026-11-30-slice-1-hardening-design.md`), the verification spec (`2026-12-03-verification-slice-design.md`) and the **cost model** (`docs/design/2026-12-03-cost-model.md`, cited as "cost model §n"). The design was talked through with the user twice on 2026-12-03, and their decisions are folded in. "Calls made without asking" lists only what was decided after the second round.
+Date: 2026-12-03, revision 3 (2026-12-05). Issue: #9. Builds on the log engine slice 1 spec (`2026-11-29-log-engine-slice-1-design.md`, cited as "slice 1 spec"), the hardening spec (`2026-11-30-slice-1-hardening-design.md`), the verification spec (`2026-12-03-verification-slice-design.md`) and the **cost model** (`docs/design/2026-12-03-cost-model.md`, cited as "cost model §n"). The design was talked through with the user twice on 2026-12-03, and their decisions are folded in. "Calls made without asking" lists only what was decided after the second round.
 
 **Revision 2** follows the cost model. It changes:
 - the PR order: a cheap PR that closes the biggest leaks comes first;
@@ -12,6 +12,14 @@ Date: 2026-12-03, revision 2. Issue: #9. Builds on the log engine slice 1 spec (
 - recovery's restart cap: it gets its own close reason;
 - knobs, presets, `cost_estimate` and a simulator request budget: now first-class deliverables;
 - deployment traps: they get operator docs.
+
+**Revision 3** (2026-12-05, user-approved) replaces the inferred `Trimmed`-against-`Corrupt` classification with **trim markers** (§3.6). It changes:
+- GC: a create-only `trim/<F>-<q>` marker is put, and confirmed, before a pass deletes anything below its floor; old markers are deleted only below a newer one;
+- thinning: with log retention on it is done by GC after the marker; with it off it puts a checkpoint marker first;
+- readers and recovery: a failure is `Trimmed` (reader) or a restart (recovery) only when a listed marker is above it, otherwise `Corrupt`, independent of the engine's own configuration; reader classification moves into core;
+- `ReadError::Busy` for a `state_at` whose checkpoints kept changing;
+- it supersedes rulings R35, R39, R47 and R48 and the "same `log_retention` everywhere" operator caveat;
+- verification: sim invariants 16 and 17, reader actors and a damage phase in the `trim` profile, marker properties in the trim model, five new mutations.
 
 ## Why
 
@@ -247,7 +255,7 @@ pub enum CompactorOutput {
 #### 3.1 Policy
 
 `CompactorConfig::log_retention: Option<LogRetention { keep_checkpoints: u32 }>`, default **None** (no log deletion). When set:
-- thinning keeps at least that many eligible checkpoints;
+- thinning keeps at least that many eligible checkpoints (from revision 3 thinning does not run with log retention on: GC deletes the checkpoints below its floor after its marker, §3.6.5);
 - the **floor F** is the segment of the oldest of the newest `keep_checkpoints` eligible checkpoints.
 
 #### 3.2 Who deletes, and why stale writers cannot resurrect history
@@ -257,27 +265,26 @@ pub enum CompactorOutput {
   - a log segment `s < F` that is neither pinned nor a kept fence (an element of `epoch_starts`). The floor's own slot `log/F` is kept: were it deleted, a stale owner could fence junk into it, and another owner replaying from an older checkpoint would take that junk as history and fence at F + 1, above every checkpoint, so no witness would see the hole;
   - a blob keyed to a slot `≤ F` that the floor's summary does not pin;
   - checkpoints and summaries older than the floor's.
-- **Never deleted:** the newest checkpoint, `epoch/` objects, and the floor's own log slot `log/F`.
+- **Never deleted:** the newest checkpoint, `epoch/` objects, the floor's own log slot `log/F`, the largest trim marker of each kind and, while it is the largest, its floor checkpoint (§3.6.2).
 - **Rule 1 (stale serving owners).** The slot after a serving owner's last own segment is always the fence of a higher epoch. Kept fences are never deleted, so the stale owner's next put gets `AlreadyExists` and the slot rule closes it `Fenced`. This costs nothing on the commit path.
-- **Rule 2 (stale recovering owners).** After the owner's fence put lands (`Created`, or the slot rule finds it) at slot P, the owner lists `ckpt/`:
-  - If a checkpoint at segment `≥ P` is listed, confirmed by a listed summary (`sum/`) at segment `≥ P`, slot P may have been written and later deleted: the owner abandons the fence and restarts recovery (**T27**). A checkpoint alone is not enough, because a compactor may checkpoint the owner's own fence before the witness List runs; when that checkpoint's put was damaged it is never summarised and never loadable, and restarting on it would close a namespace that lost nothing. A checkpoint without a summary cannot have been a floor, and P now holds a kept fence, so no later floor deletes it.
-  - After a restart the owner tries only checkpoints at or above the abandoned fence's slot, and accepts one of its own epoch only when it ends at that fence (by segment and hash): that is history ending at its own fence, which was not junk.
-  - A restart whose next load accepts the checkpoint ending at its own abandoned fence was benign (a compactor checkpointed and summarised that fence before the witness ran; nothing was trimmed), so it is refunded and the abandoned fence is cleared once consumed (ruling R47). At most 8 restarts are refunded per open; after that benign restarts count like any other, which bounds the loop even with a very eager compactor.
-  - After `max_recovery_restarts` (default 3) counted restarts it closes with **`CloseReason::HistoryTrimmed`** (engine: `OpenError::HistoryTrimmed`), meaning "no readable checkpoint covers the trimmed history".
-  - **Why the witness is always visible:** a log slot is deleted only below an eligible floor, a checkpoint with its summary, strictly above the slot. The floor's checkpoint and summary are deleted only once a newer eligible one exists, and the newest eligible one never is, so an eligible checkpoint above any deleted slot is visible to any List that starts after the deletion.
-  - **Residual risk:** recovery accepts a checkpoint of its own epoch that matches the abandoned fence. A lagging compactor that checkpointed the owner's junk fence would produce one, but only if every newer eligible checkpoint fails too, i.e. only under bit rot of eligible checkpoints, which the simulator does not model.
+- **Rule 2 (stale recovering owners).** After the owner's fence put lands (`Created`, or the slot rule finds it) at slot P, the owner lists `trim/` (revision 3, §3.6.7):
+  - If the largest history marker's segment `F_g` is above P, slot P was written once and later deleted: the owner abandons the fence and restarts recovery (**T27**), trying only checkpoints at or above `F_g`.
+  - After `max_recovery_restarts` (default 3) counted restarts it closes with **`CloseReason::HistoryTrimmed`** (engine: `OpenError::HistoryTrimmed`), meaning "the history this open was reading was deleted under it more than that many times".
+  - **Why the witness is always visible:** a GC pass deletes a log slot only after it confirmed a marker above the slot, and the largest marker is never deleted, so a marker above any deleted slot is visible to any List that starts after the deletion.
+  - (Revision 2's summary-confirmed witness, R35, its refunds, R47, and its residual risk are superseded: §3.6.8.)
   - This costs one List per recovery.
 - **Stray sweep.** Rule 2 can leave an empty junk fence in a deleted hole. Every `gc_sweep_every` passes (default 100), and on the first pass after the compactor starts, GC lists `log/` below the floor and `blob/` at or below it (digit prefixes of `1..=F`; Express has no `start-after` and no order). It deletes log slots below F that are neither pinned nor kept fences, and blobs keyed at or below F that the floor does not pin.
   - Junk is therefore swept, never a permanent leak.
   - It never becomes wrong data: an empty junk fence breaks the next real segment's hash link.
-  - **What recovery does at that break** (ruling R39). Another stale owner whose replay reads the junk fence as history (in its tail probe, or absorbed by the slot rule while fencing) meets a `prev_hash` that does not chain at the next real slot. Since `log/F` is kept, that is the only way a chain through junk can end, other than a fence in another hole, which the witness restarts. On the break the owner lists `sum/`: a summary at or above the broken slot means a summary-witnessed floor stands there, so it restarts recovery (T28, counted toward `max_recovery_restarts`, so `HistoryTrimmed` once they are used up), trying only checkpoints at or above that slot. No such summary means the log itself is broken, and the owner closes `Corrupt` as before. This costs one `sum/` List, only on the break path.
+  - **What recovery does at that break** (ruling R39, superseded by §3.6.7). Another stale owner whose replay reads the junk fence as history meets a `prev_hash` that does not chain at the next real slot. The break is attributed to the earlier slot and, before closing `Corrupt`, the owner lists `trim/`: a history marker above that slot restarts recovery (T28), counted toward `max_recovery_restarts`; none means the log itself is broken, and the owner closes `Corrupt`.
 - **Steady-state passes** need no `log/` LIST.
+  - First put the pass's trim marker `trim/<F>-<q>` and wait until it is confirmed (§3.6.3).
   - Delete log slots in `[F_prev, F)` minus pins and fences, by number, in windows of `probe_window` (the previous floor's own slot goes once it is below the floor; the current floor's stays).
   - Delete blobs from the summaries' `blobs_written` for that range, minus the floor's `pinned_blobs`. Blobs orphaned by losing owners are left for the sweep.
-  - Delete checkpoints and summaries below the floor, checkpoint first.
+  - Delete checkpoints and summaries below the floor, checkpoint first, then the markers of the checkpoints deleted (§3.6.4).
   - `F_prev` is held in memory, so the first pass after a restart is a sweep.
 - **Racing compactors are safe:**
-  - each deletes only below a floor that a present eligible checkpoint witnesses;
+  - each deletes only below a floor that a present eligible checkpoint witnesses, and only after its own marker for that floor is confirmed;
   - the newest checkpoint ever written is never deleted;
   - pins are monotone (§3.3).
 - **The summary-write race:** a checkpoint without a summary is ineligible, so a crash between the two puts can never make a floor whose pins are unknown.
@@ -300,20 +307,140 @@ Each pass reports `Notice::GcPass { floor, deleted, pinned_segments, pinned_byte
 #### 3.5 Checkpoint keys and readers
 
 - Keys: `ns/<n>/ckpt/<20-digit segment>-<20-digit last_seq>`, parsed by `keys::parse_ckpt`. `state_at` no longer reads segment headers.
-- `ReadError::Trimmed { oldest: Seq }` is returned when:
-  - `state_at(seq)` targets a seq below the oldest checkpoint while log retention has deleted history (that is, a summary-witnessed floor exists);
-  - a snapshot, or a `state_at` in progress, meets a missing object or failed check, and a `sum/` List shows the floor has passed its seq. The reader's floor estimate is the checkpoint named by the `keep_checkpoints`-th newest listed summary (ruling R48): summaries are a superset of GC's eligible set (a summary is put only after its checkpoint's read-back), and the extra ones are orphans older than the newest `keep`, so the estimate is at or above the floor that trimmed anything. One List, so a GC pass between two Lists cannot leave it short. The estimate uses the reader's own `log_retention`, so every engine opening a namespace should configure the same one.
+- `ReadError::Trimmed { oldest: Seq }` is returned exactly when a read failed and a listed trim marker shows that history was deliberately deleted there; `ReadError::Busy` when a `state_at`'s checkpoints kept changing; otherwise a failure is `Corrupt`. The rule, and why it is exact, are in §3.6.6. (Revision 2's estimate from `sum/` and the reader's own `log_retention`, ruling R48, is superseded.)
 - A checkpoint whose body's `last_seq` disagrees with its key's is a bad checkpoint: `state_at` skips it, and recovery falls back past it.
 - With log retention off, `state_at` below the oldest kept checkpoint replays from `log/1`, as today.
 - **What each actor loses and keeps:**
 
 | Actor | Loses | Keeps |
 |---|---|---|
-| `state_at` / `Snapshot` | history below the floor (with log retention on); a snapshot the floor overtakes gets `Trimmed` | never wrong data; everything at or above the floor |
+| `state_at` / `Snapshot` | history below the floor (with log retention on); a snapshot the floor overtakes gets `Trimmed` | never wrong data; everything at or above the floor; `Corrupt` only for damage, `Busy` under checkpoint churn |
 | resubmit / `outcome` | ids below the op-id cutoff (PR 1; independent of the floor) | exactly-once above the cutoff |
-| Owner recovery | fallback below the floor; the full replay from `log/1` once trimmed | fallback among retained checkpoints; a stale view restarts (T27, a checkpoint and a summary at or above its fence) and never serves; `HistoryTrimmed` after the cap |
+| Owner recovery | fallback below the floor; the full replay from `log/1` once trimmed | fallback among retained checkpoints; a stale view restarts (T27, a trim marker above its fence; T28, a marker above a replay failure) and never serves; damage at or above the floor closes `Corrupt`; `HistoryTrimmed` after the cap |
 | Stale serving owner | nothing new | it hits a kept fence and is `Fenced` |
 | Compactor | none | a lagging compactor reloads instead of checkpointing behind the floor |
+
+### 3.6 Trim markers (revision 3)
+
+**Why.** Through revision 2, GC deleted first and readers and recovery inferred the cause of a failure afterwards, from a `sum/` listing and the reader's own `keep_checkpoints`. That inference was wrong in four known ways:
+1. a reader with another `keep_checkpoints`, or with retention off, misread the band between the two floors (a trim as `Corrupt`, or damage as `Trimmed`);
+2. `index_at` returned `Corrupt("kept moving")` after `READ_ATTEMPTS` re-lists: contention, not damage;
+3. recovery's break witness (ruling R39, T28) restarted on any summary at or above a hash break, so real damage could end as `HistoryTrimmed`, and one orphan summary was enough;
+4. ruling R47's refunds patched benign fence-witness restarts that the summary-confirmed witness (R35) caused.
+
+Revision 3 makes the classification exact. **`Corrupt` means the store is damaged; `Trimmed` and `HistoryTrimmed` mean history was deliberately deleted.** Neither is inferred from a configuration.
+
+#### 3.6.1 The marker
+
+- **Key.** `ns/<n>/trim/<20-digit F>-<20-digit q>` is a *history marker*; `ns/<n>/trim/<20-digit F>-<20-digit q>-ckpt` is a *checkpoint marker* (§3.6.5). `(F, q)` is a checkpoint's segment and `last_seq`: for a history marker, the floor checkpoint of the GC pass that wrote it; for a checkpoint marker, thinning's cut. Core gains `keys::trim(ns, F, q)`, `keys::trim_ckpt(ns, F, q)`, `keys::trim_prefix(ns)` and `keys::parse_trim(&Key) -> Option<(SegNo, Seq, MarkerKind)>` (`MarkerKind::{History, Checkpoint}`). The body is empty: the key is the record.
+- **"Largest".** The numbers are fixed-width, so S3 Standard lists markers in order, but nothing relies on order (Express lists unordered): the largest marker of a kind is the maximum of the parsed `(F, q)` pairs of one listing. `G = (F_g, q_g)` below is the largest history marker, `K = (F_k, q_k)` the largest checkpoint marker; either may be absent.
+- **Coverage.** A history marker `(F, q)` covers log slots `< F`, blobs keyed at slots `≤ F`, checkpoints, summaries and markers of either kind below `(F, q)`. A checkpoint marker covers checkpoints, summaries and checkpoint markers below `(F, q)`.
+- **Needed.** For the largest history marker G, `Needed(G)` is every object a read at a seq `≥ q_g`, or a recovery that loads a checkpoint at or above `F_g`, can need: log slots `≥ F_g` (`log/F_g` included, ruling R36), the floor summary's pinned segments and epoch starts below `F_g`, blobs at slots `> F_g` and the floor's pinned blobs, the floor checkpoint `ckpt/F_g-q_g` and its summary, the newest checkpoint, the markers G and K, and every `epoch/` object. Checkpoints above the floor checkpoint are not needed: the floor checkpoint and the log above `F_g` rebuild any state they hold.
+- **The one rule for deletes.** A delete is sent only after its deleter has confirmed a marker that covers the key (§3.6.3), and never removes an object in `Needed(G)` for the largest history marker, with one sanctioned exception: thinning may delete the floor checkpoint under a checkpoint marker above it (§3.6.5). Since pins are monotone (§3.3) and history markers only rise, a delete outside `Needed(m)` for its own marker `m` is outside `Needed(G)` for every larger G too.
+
+#### 3.6.2 Delete-path audit
+
+Every `StorageRequest::Delete` in production code is sent by the compactor, from `compactor/gc.rs` (GC) or `compactor/write.rs` (thinning); the owner sends none (since PR 2), the engine none. Tests, the storage conformance suite and the simulator's and model checker's storage models also execute deletes, under test prefixes or as the store itself.
+
+| # | Delete path | What it deletes | Range against the floor F | Could a read at or above F, or recovery from a checkpoint at or above F, need it? | Marker rule |
+|---|---|---|---|---|---|
+| 1 | GC range pass (`plan_range`) | log slots in `[F_prev, F)` minus the floor's pins and epoch starts | below F | no: pins and fences are kept; `log/F` is kept | covered by the pass's history marker `trim/F-q`, sent first |
+| 2 | GC, ruling R34 | log slots the previous floor pinned and F does not | below F | no: not live at F, so not live at any state at or above it (§3.3) | covered by `trim/F-q` |
+| 3 | GC blobs (`blobs_written` in `(F_prev, F]`, and R34's unpinned blobs) | blobs keyed at slots `≤ F` that F does not pin | at or below F | no: a value live at a seq `≥ q` and written at a slot `≤ F` is live at F, so pinned | covered by `trim/F-q` (blobs at slot F included) |
+| 4 | GC sweep, log (`plan_sweep`) | listed log slots below F, unpinned, not epoch starts: old slots and junk fences in holes | below F | no | covered by `trim/F-q` |
+| 5 | GC sweep, blobs | listed blobs at slots `≤ F` the floor does not pin: orphans of owners that lost their slot | at or below F | no | covered by `trim/F-q` |
+| 6 | GC checkpoints | checkpoints below `(F, q)`, the previous floor's included | below F | no: reads at or above `q` start from the floor checkpoint or a newer one | covered by `trim/F-q`. Today this also happens in thinning before the pass's marker exists: see row 9 |
+| 7 | GC summaries (orphans included) | summaries below `(F, q)`, each after its checkpoint | below F | no: from revision 3 readers and recovery never read `sum/`; only GC eligibility does | covered by `trim/F-q` |
+| 8 | Thinning, log retention off | checkpoints below thinning's cut, then their summaries | anywhere below the cut; with another engine's retention racing, possibly the history marker's floor checkpoint | only the floor checkpoint of a history marker, and only when another engine runs log retention on the namespace (mixed configurations); every other one is redundant | a checkpoint marker `trim/<cut>-ckpt` first (§3.6.5); a reader that listed a thinned checkpoint and gets a 404 walks down to an older one (already the code: a missing checkpoint is skipped), and the re-list after a failed attempt retries (§3.6.6) |
+| 9 | Thinning, log retention on | checkpoints below the cut, which equals or trails the next floor | can include the **current** largest marker's floor checkpoint, deleted before the pass that will cover it writes its marker | **yes**: a read at a seq in `[q_prev, q_new)` needs the previous floor checkpoint, and the log below it is gone; it would read `Corrupt` | **moves**: with log retention on, thinning is skipped and GC deletes the same checkpoints after its marker (`plan_range` already deletes checkpoints below the floor) |
+| 10 | Old markers | history markers below the deleter's own confirmed one; checkpoint markers below its own | below every marker that still matters | no: classification uses only the largest of each kind, and a lower marker is deleted only after a higher one is confirmed | §3.6.4 |
+| 11 | Storage conformance tests, sim and model storage | test keys, the store's own bookkeeping | n/a | n/a | n/a |
+
+**Never deleted:** `epoch/` objects; kept fences (epoch starts); `log/F` for the largest floor (R36: were it deletable, a junk fence there would sit above every marker); the newest checkpoint; while G is the largest history marker, the floor checkpoint `ckpt/F_g-q_g` and its summary (except row 8's sanctioned case); the largest marker of each kind.
+
+**A thinned checkpoint above the floor is not damage.** A reader finds checkpoints by `List ckpt/`. A checkpoint deleted before the List is simply not listed. One listed and then deleted answers its Get with nothing: `checkpoint_at` already treats that as a bad checkpoint and walks down to the next older listed one, which, at or above `q_g`, reaches the floor checkpoint (kept) at worst; the floor checkpoint plus the log above `F_g` is enough. If the attempt fails anyway, the re-list differs from the listing it used (the thinned key is gone), so the reader retries rather than classify (§3.6.6). Recovery likewise skips a missing checkpoint (T26) and falls back.
+
+#### 3.6.3 Writing a marker
+
+- **Order.** A GC pass, once it has chosen its floor (unchanged: eligibility by summary sha, §2.3), puts `trim/F-q` with `PutIfAbsent`, empty body, and sends no delete until the marker is confirmed. Then log slots, blobs and checkpoints, then summaries (as today), then old markers (§3.6.4).
+- **Confirmed** means the put answered `Created` or `AlreadyExists`. Under the storage contract `AlreadyExists` proves the key exists: an equal marker from an earlier attempt, a crashed pass or a racing compactor with the same floor is as good as ours. No read-back is needed.
+- **`Ambiguous` and `Transient`** retry the same put with backoff until it is confirmed. `Permanent` closes the compactor, as everywhere. Nothing is deleted meanwhile.
+- **A crash between the marker and its deletes** leaves a marker that over-claims: nothing below it was deleted yet. That is allowed. The marker records a decision to give up that history, and the next pass (a sweep, since `F_prev` is in memory only) carries it out. Until then a failure below the marker reads `Trimmed`, which is the accepted reading of damage below the floor.
+- **A racing pass with a lower floor** (a lagging compactor) still writes its own, lower marker before its own deletes. That is harmless: the largest marker is unchanged, its deletes are below its own floor and outside `Needed` of the larger one (pins are monotone), and it deletes only markers below its own.
+- **Coverage is monotone.** If a higher pass deletes our marker after we confirmed it, our deletes are covered by the higher one, which covers more.
+
+#### 3.6.4 Deleting old markers
+
+- **When and by whom.** Last in a GC pass, after its summaries: for each checkpoint the pass deleted, `trim/<s>-<q>` and `trim/<s>-<q>-ckpt` (deleting a missing key is `Ok` and free). The previous pass's floor checkpoint is below the new floor, so its marker goes this way, with no listing and nothing held in memory. A sweep pass also lists `trim/` and deletes every marker of either kind below its own. Thinning deletes `trim/<s>-<q>-ckpt` for each checkpoint it deleted, after it. Nobody ever deletes a marker at or above its own confirmed marker, so the largest of each kind is never deleted.
+- **Readers stay correct** because the `trim/` List is sent after the read failed, and the store is strongly consistent: a List started after a put was acknowledged sees it. The deletes that made the read fail were sent after their covering marker was confirmed, and a marker is deleted only after a higher one was confirmed. So the List sees a marker at least as high as the one covering anything that read lost. This is the one consistency assumption the rule makes, the one the conformance suite already checks (properties 5 and 9).
+- **Leaks.** A crash between a pass's checkpoint deletes and its marker deletes can leave a marker whose checkpoint is gone; the next sweep removes it. With log retention off there is no sweep, so a thinning compactor that crashes mid-run can leave one checkpoint marker for ever: bounded by crashes, like the orphan summaries of revision 2.
+
+#### 3.6.5 Thinning
+
+- **Log retention on: no separate thinning.** Thinning ran before the GC pass that follows it and could delete the current largest marker's floor checkpoint before the new marker existed (audit row 9). GC's `plan_range` already deletes every checkpoint and summary below its floor, after its marker, and its floor is never below thinning's cut (thinning's eligible set is a subset of GC's and keeps at least as many). The net effect on stored checkpoints is the same.
+- **Log retention off: a checkpoint marker first.** Thinning in a retention-off engine deletes only redundant checkpoints unless another engine on the same namespace runs log retention. Then thinning may delete that engine's floor checkpoint, and the band of history between the two floors is gone. No List can prevent it: the other engine's marker can be written between any List thinning makes and its delete. So thinning makes its decision visible instead: it puts `trim/<cut>-ckpt` (confirmed as in §3.6.3) before its deletes. A checkpoint marker never makes recovery restart, and readers consult it only when the largest history marker's floor checkpoint is gone (§3.6.6), so in a namespace where no engine runs log retention a failed read is still `Corrupt`.
+- Cost: one PUT per thinning that deletes (about one per checkpoint), and free DELETEs.
+
+#### 3.6.6 Readers
+
+All reader classification moves into core, as a sans-IO `reader` module (the owner's and compactor's style), which the engine drives and the simulator and model checker run. The engine keeps no `retention_keep`: readers do not depend on their engine's configuration.
+
+- **`state_at(seq)`.** An attempt lists `ckpt/`, walks down from the newest checkpoint with `last_seq ≤ seq` past missing or bad ones, and replays the log to `seq`. On failure (a missing object, a failed check, a broken chain) it re-lists `ckpt/`:
+  - if the checkpoints with `last_seq ≤ seq` differ from those the attempt used, it retries with the new listing, at most `READ_ATTEMPTS` (3) attempts in all;
+  - then one `List trim/`, and:
+    1. `seq < q_g`: `ReadError::Trimmed { oldest: q_g }`;
+    2. else, `ckpt/F_g-q_g` is not in the last listing and `seq < q_k` (thinning deliberately deleted the floor checkpoint, §3.6.5): `Trimmed { oldest: q_k }`;
+    3. else, if every attempt's re-list differed: **`ReadError::Busy { seq, attempts }`** (retry; never damage);
+    4. else (a stable listing): `ReadError::Corrupt`.
+- **Snapshot reads and live reads.** A value read that fails lists `trim/` once: `Trimmed { oldest: q_g }` when the read's seq is below `q_g`, else `Corrupt`. A snapshot's seq is its own; a live read (`NamespaceHandle::read`, `Txn::read`) uses the owner's index `last_seq`, so a stale serving owner whose view the floor has overtaken reads `Trimmed` instead of `Corrupt`. Thinning never deletes values, so clause 2 does not apply.
+- **`ReadError::Busy { seq: Seq, attempts: u32 }`**, displayed "state at seq {seq} changed under {attempts} attempts; retry": the checkpoints a `state_at` depends on kept changing (a compactor checkpointing or thinning faster than the read could fetch). It never means damage. Retry with backoff; if it persists, a namespace is checkpointing very often (raise `checkpoint_min_segments`).
+- **Why it is exact.**
+  - *Honest stores never read `Corrupt`.* With a stable listing and `seq ≥ q_g`, the floor checkpoint qualifies; if it is listed, its Get was answered after the listing, before the re-list that still lists it, so it was present, and the attempt reached it or a newer intact checkpoint and then read only log slots above `F_g`. All of that is in `Needed(G)`, so its failure is damage. If the floor checkpoint is not listed, only thinning under a checkpoint marker above it can have deleted it (GC deletes it only under a higher history marker, which would then be G), so clause 2 applies. A value live at a seq `≥ q_g` is pinned or above the floor.
+  - *Damage at or above the floor never reads `Trimmed`.* Clause 1 needs `seq < q_g`; clause 2 needs the floor checkpoint gone under a checkpoint marker. Neither is caused by damage to an object in `Needed(G)`.
+  - *Damage below the floor reads `Trimmed`* (accepted): that history is given up either way.
+
+#### 3.6.7 Recovery
+
+Recovery uses history markers only, by slot. One rule: **a failure that suspects slot s restarts recovery iff `s < F_g`; otherwise it closes `Corrupt`.**
+
+- **The fence witness (T27), kept.** After the fence lands at slot P (`Created`, or the slot rule finds ours), the owner lists `trim/` (instead of `ckpt/`, then `sum/`). `P < F_g`: P lies in history below a floor checkpoint, so it was written once and is empty only because it was deleted; the fence is in a hole, and recovery restarts. Otherwise P was never deleted (nothing at or above `F_g` is), the replay that reached `P − 1 ≥ F_g` chained through the kept `log/F_g`, so it was genuine, and the owner serves. This is not a heuristic: it is exact with markers, and still necessary, because a hole looks exactly like the end of the log to the tail probe. It costs the one List per open it always cost. A compactor that checkpoints and summarises the owner's own fence before the witness List can raise the floor to at most P, never above it, so the benign restart that ruling R47 refunded cannot happen.
+- **The failure witness (T28, generalised from R39).** A replay failure that would close `Corrupt` (in the tail probe, or while the slot rule absorbs a segment during fencing) lists `trim/` first. The suspect slot is: for a `prev_hash` break between slots `t − 1` and `t`, the earlier slot `t − 1` (the one whose bytes `t` rejects; when a junk fence in a hole chains onto a genuine `t − 1`, the break shows at `t + 1` and the suspect is the junk slot itself; when it does not, `t − 1` is below the hole and so below the floor too); for a segment that does not decode, fails its CRC, names another namespace or slot, or breaks epoch order, its own slot. (An epoch above ours is still `Fenced`, not a failure.) `s < F_g` restarts; otherwise `Corrupt`. Honest runs never close `Corrupt` here: junk exists only in holes, holes only below a history marker written before the delete, and a chain through junk breaks at or before the kept `log/F_g`, so the suspect is below `F_g`. Damage at or above `F_g` has a suspect at or above it and closes `Corrupt`. (This covers the junk-refill case of R39: a stale owner refills a deleted slot `F_g − 1` with a junk fence, and the break is noticed reading `log/F_g`: the suspect is `F_g − 1`.)
+- **After a restart** the owner tries only checkpoints at or above the proving marker's `F` (the restart floor; `abandoned`, the own-epoch exception and the refunds are removed: our abandoned fence is below that floor, so no checkpoint of it can qualify). If none of them loads (all missing or bad), it lists `trim/` again: a larger history marker means the floor moved past them (T29, a restart with the new floor); the same marker means every checkpoint at or above the floor is damaged, and it closes `Corrupt`.
+- **The cap.** `max_recovery_restarts` (default 3) keeps its meaning: counted restarts, after which the next closes `HistoryTrimmed`. Every restart is now proven by a marker above its suspect, and every restart after the first needs a strictly larger history marker than the previous one (the owner already reads only at or above the old one), so the count is bounded by the GC passes that overtook this open. `HistoryTrimmed` therefore means exactly "the history this open was reading was deleted under it more than `max_recovery_restarts` times". Retrying the open is safe.
+- **The first attempt** is unfiltered (it has no marker yet). If it falls back below the floor because every checkpoint at or above it is bad, it meets a hole, its fence witness restarts it once, and the filtered attempt then closes `Corrupt`. Damage costs one restart, never a `HistoryTrimmed`.
+- The compactor is unchanged: it never closes on storage contents (a chain or decode failure reloads it), and a compactor that fell below the floor and builds on a hole skips its checkpoint at step 3, since the floor checkpoint is listed above it.
+
+#### 3.6.8 What revision 3 supersedes and keeps
+
+- **Superseded:** the summary-confirmed fence witness (ruling R35) and its `ListWitnessSummaries`; the break witness's `sum/` listing (ruling R39); the abandoned-fence acceptance, the refunds and `MAX_REFUNDS` (ruling R47) and the "residual risk" of §3.2; the reader's floor estimate from `sum/` (ruling R48) and `Fetcher::retention_keep`; `Corrupt("kept moving")`; the operator caveat that every engine must use the same `log_retention`; thinning with log retention on.
+- **Kept:** the fence witness itself (T27), now by marker; `log/F` kept (R36); kept fences; eligibility by summary sha for choosing a floor (§2.3); pins (§3.3); the sweep; the sim's excuse of a never-served owner whose replay read a refill (inv 5).
+
+#### 3.6.9 Cost
+
+- **GC pass:** +1 PUT (the marker), +2 free DELETEs per deleted checkpoint (its markers, usually absent). On Standard $0.000005 per pass. A sweep adds one `List trim/` (a page).
+- **Thinning with retention off:** +1 PUT per thinning that deletes, about one per checkpoint, and free DELETEs. A GC pass also follows each checkpoint, so either way it is one more small PUT per checkpoint: at most about half the "checkpoint PUT + LIST" term of cost model §10, so at most $0.29 a month at λ = 1,000/s on Standard (balanced), against $279 for the namespace, and $0.07 on Express.
+- **Open:** unchanged: the fence witness's one List moves from `ckpt/` to `trim/`, and its conditional `sum/` List is gone.
+- **Failure paths only:** a failed read lists `trim/` once (it listed `sum/` before); a failed `state_at` re-lists `ckpt/` per attempt, as before; a recovery failure lists `trim/` once (it listed `sum/` before). A `trim/` listing is one page: markers are deleted as they are superseded.
+- The request budget gains `PUT trim`, `DELETE trim` and `LIST trim` rows; `LIST` per steady-state GC pass stays at most 2.
+
+#### 3.6.10 Verification
+
+- **Sim invariant 16 (deletes are covered).** From the storage model's history: every delete that may have landed started after a marker covering its key had landed (a history marker for a compactor with log retention, a checkpoint marker for thinning), and no delete removed an object in `Needed(G)` for the largest history marker landed when it started, except row 8's floor checkpoint under a landed checkpoint marker above it.
+- **Sim invariant 17 (exact classification).** Reader actors (core's `reader`) run `state_at` at random seqs and snapshot reads during `--faults trim` runs, through the faulty scheduler.
+  - No reader `Corrupt` and no owner or compactor `Corrupt` in a run, or the part of a run, without injected damage (checkpoint damage on landing is not injected damage: recovery and readers fall back past it).
+  - A reader `Ok` equals the model's state or value at its seq; `Trimmed` only when the seq is below the largest history marker landed when its `trim/` List was answered (or clause 2 holds by the store); `Busy` is allowed and counted.
+  - Every recovery restart is proven: the owner reports `Notice::RecoveryRestarted { suspect, marker }`, and that marker had landed when the List was answered and lies above the suspect.
+  - **Damage phase.** After the workload quiesces, a run with `damage` drawn (half the `trim` runs) stops the compactors and flips one byte of, or removes, one object in `Needed(G)` (removal only for checkpoints, summaries and blobs; a removed log slot is indistinguishable from the log's end, see residual risks), chosen from the store's ground truth. Then readers probe seqs at and above `q_g` (and some below), and a fresh owner opens. Every probe that fails at a seq `≥ q_g` reads `Corrupt`; the fresh open serves the model's state or closes `Corrupt`, never `HistoryTrimmed`; probes below `q_g` may read `Trimmed`.
+- **Mixed configurations.** The trim profile adds, at a random time in some runs, a third compactor with log retention off (thinning only), so row 8 and clause 2 are exercised.
+- **Mutations**, each caught under `--faults trim` within 2,000 seeds: `SkipTrimMarker` (GC deletes without a marker; 16, and 17 by a reader or owner `Corrupt`), `DeleteBeforeMarker` (GC sends its deletes with the marker put, not after its confirmation; 16), `ThinningSkipsMarker` (16), `ReaderIgnoresMarker` (the core reader classifies every failure `Corrupt`; 17), `ReaderTrimmedAbove` (the reader compares with `F_g` instead of `q_g`; 17, damage phase). `BreakClosesCorrupt` and `SkipFenceWitness` stay. `GcUsesUnsummarisedFloor`, `GcIgnoresPins`, `GcDeletesFences` stay.
+- **Coverage.** T27 (fence witness), T28 (failure witness), T29 (the floor moved past every checkpoint at or above it), and reader items: retried after a re-list, `Trimmed` (clauses 1 and 2), `Busy`, damage surfaced as `Corrupt` by a reader and by an open. T28 and T29 are rare and reached by corpus genomes if the sweeps miss them.
+- **The trim model.** The marker put is a separate action (`WriteMarker`) after `PlanGc`; `Delete` actions are enabled only once it has landed (the `DeleteBeforeMarker` mutation enables them at once). New `always` properties: every delete was covered by a marker present when it ran; no owner closes `Corrupt` without damage; every restart was proven by a marker above its suspect. A bounded `Damage(key)` action (at most one, on an object in `Needed(G)`) and an atomic `Read(seq)` action (at most one, driving core's `reader` to completion against the model store) give: a read below `q_g` may be `Trimmed`, at or above it is `Ok` or, after damage, `Corrupt`; damage never leads to `HistoryTrimmed`. Reachability: a marker written, a delete after it, a damage closing an owner `Corrupt`, a read `Trimmed`. `SkipTrimMarker` and `DeleteBeforeMarker` are caught with a mutation-off control.
+- **Residual risks.**
+  - A *removed log slot* at or above the floor (an object the backend lost) still looks like the log's end to the tail probe, as it did before revision 3; recovery may fence into it. Object stores do not lose objects silently at that rate, and nothing in the engine deletes there, so it is out of scope and not injected.
+  - Damage below the floor reads `Trimmed`, as accepted.
+  - A marker that over-claims (crash between the marker and its deletes) makes failures below it read `Trimmed` until the next pass deletes them.
+  - The rule relies on strong list-after-write consistency (S3 Standard, Express, LocalFs, SeaweedFS under conformance properties 5 and 9).
+
 
 ### 4. Knobs (Balanced defaults)
 
@@ -342,7 +469,7 @@ Each pass reports `Notice::GcPass { floor, deleted, pinned_segments, pinned_byte
 | `probe_window` / `probe_bytes` | Owner, Compactor | count / B | 32 / 64 MiB | 32–256 | open latency against memory; raise with `checkpoint_max_segments` |
 | `cache_bytes` | Engine | B | 256 MiB | workload | memory against read GETs |
 | `idle_close_after` | Engine | s | none | ≥ 10 × the open time | memory of idle namespaces against open cost |
-| `max_recovery_restarts` | Owner | count | 3 | 1–10 | how long recovery chases a moving floor before `HistoryTrimmed` |
+| `max_recovery_restarts` | Owner | count | 3 | 1–10 | how long recovery chases a moving floor (each restart proven by a trim marker) before `HistoryTrimmed` |
 
 **Presets** (cost model §10). `LatencyFirst`: W = 10 ms on Standard, W = 0 with `max_put_rate` 140 on Express; K_max 1,000; 1 h; compactor memory = RAM/8; fallback 60 s; keep 2. `Balanced` is the defaults above. `CostFirst`: W = 500 ms; r = 1, K_max 50,000; 10 min; fallback 1 h; keep 1.
 
@@ -428,14 +555,16 @@ Kept fences can later be bounded by lease expiry once #15 exists.
   - **13:** kept fences and the newest checkpoint are never deleted;
   - **14:** every live entry of the final state, and of every eligible retained checkpoint at or above the highest floor any GC pass chose, resolves to a present object with matching CRC or SHA-256 (below that floor a checkpoint may lose history legitimately until the next pass deletes it: a pass cut short by a crash, or a racing compactor's checkpoint landing below a floor after that pass listed `ckpt/`; ruling R40, D3);
   - **15:** every deleted log slot is strictly below, and every deleted blob at or below, as many checkpoints as the deleting compactor keeps, each of which landed with its summary before the delete (it reads landing times from the store, not the floor the compactor reports; ruling R40, D2, extended to blobs);
-  - coverage expects T27 and the GC transitions; T28 (the break witness, ruling R39) is too rare for the sweeps and is reached by a corpus genome.
+  - **16** and **17** (revision 3, §3.6.10): every delete was covered by an earlier marker and removed nothing a read at or above the largest floor needs; and classification is exact: no `Corrupt` without injected damage, `Trimmed` and every recovery restart proven by a landed marker, and damage at or above the floor (the damage phase) surfacing as `Corrupt`, never `Trimmed` or `HistoryTrimmed`;
+  - reader actors run core's `reader` in the `trim` profile, which also adds a retention-off compactor in some runs;
+  - coverage expects T27 and the GC transitions; T28 (the failure witness, §3.6.7) and T29 are too rare for the sweeps and are reached by corpus genomes.
 - **The Stateright trim model is required:** two owners, the compactor as atomic `WriteCheckpoint`, `WriteSummary` and `PlanGc` (sweep, or steady-state by number from the previous floor) actions plus individual `Delete(key)` actions, keep 1, three slots, no faults. A single search with a crash and two checkpoints is too slow for every PR (over 55M states), so (rulings R43, R45):
   - every PR runs two searches: one crash and one checkpoint (`trim_ci`: junk replay and T28 need the crash), and no crash and two checkpoints (`trim_ci_two_checkpoints`: a rising floor);
   - the weekly workflow runs the combined bound (a crash and two checkpoints);
   - the mutation catches stop at the first counterexample, at four slots where needed, and each replays its counterexample with the mutation off to show the mutation is what breaks it.
-  - Properties: committed acks in history; resurrection only by an empty fence whose owner never acks definitively (`Committed` or `Conflict`) before restarting (ruling R44); kept fences never deleted; GC deletes log slots only strictly below its floor (`log/F` kept, ruling R36).
+  - Properties: committed acks in history; resurrection only by an empty fence whose owner never acks definitively (`Committed` or `Conflict`) before restarting (ruling R44); kept fences never deleted; GC deletes log slots only strictly below its floor (`log/F` kept, ruling R36); and from revision 3 every delete covered by a marker present when it ran, no `Corrupt` without damage, every restart proven by a marker, a bounded damage and read (§3.6.10).
   - Reachability: a delete happened; a junk fence lands in a hole; **a lower-epoch owner's segment put answered `AlreadyExists` at a kept fence after deletions below it**; T27 reached; with a crash, a recovering owner replays another owner's junk fence and T28 is reached; a checkpoint present without its summary.
-- Mutations: `GcDeletesFences`, `GcIgnoresPins`, `SkipFenceWitness`, `GcUsesUnsummarisedFloor`.
+- Mutations: `GcDeletesFences`, `GcIgnoresPins`, `SkipFenceWitness`, `GcUsesUnsummarisedFloor`; from revision 3 `SkipTrimMarker`, `DeleteBeforeMarker`, `ThinningSkipsMarker`, `ReaderIgnoresMarker`, `ReaderTrimmedAbove` (§3.6.10).
 
 ## Done when
 
@@ -457,6 +586,7 @@ Kept fences can later be bounded by lease expiry once #15 exists.
   - conformance 8–10 pass on SeaweedFS;
   - the 10,000-seed `--faults trim` sweep is gated in CI;
   - the trim model passes, with state counts in the README;
+  - (revision 3) trim markers: the `--faults trim` sweeps report no `Corrupt` outside the damage phase and invariants 16 and 17 hold; `docs/operations.md` has no "same `log_retention`" caveat;
   - ARCHITECTURE.md, the README roadmap and the operator docs are updated.
 
 ## Calls made without asking
