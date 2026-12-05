@@ -26,9 +26,12 @@ additional_cargo_test_args = [
 ]
 
 # A mutant that makes a loop spin or a run hang is cut off at this multiple of the unmutated
-# test time (and at least `minimum_test_timeout` seconds).
+# test time (and at least `minimum_test_timeout` seconds). The baseline cargo-mutants times
+# runs only cambiumdb-core's tests (about 2 s), so the multiple alone would cut off the ~33 s
+# core-and-sim run of every mutant; the floor is what binds, with room for a slow runner
+# (ruling R49).
 timeout_multiplier = 5
-minimum_test_timeout = 60
+minimum_test_timeout = 180
 
 # Whole files are excluded with `exclude_globs`, individual mutants with `exclude_re` (matched
 # against the names `cargo mutants --list` prints).
@@ -51,13 +54,6 @@ exclude_re = [
   # Anchored to the function, not the line: re-check it if the function gains another matching
   # operator.
   '^crates/core/src/owner/mod\.rs:\d+:\d+: replace \+= with -= in Owner::send$',
-  # The `s == slot` guards on a checkpoint response cannot be false: only one checkpoint
-  # request is outstanding at a time, a response is matched to its request by `ReqId` before
-  # it gets here, and the in-flight checkpoint is cleared only by that request's own answer or
-  # by closing (which drops every pending request). Defensive, so `true` is equivalent.
-  # Anchored to the function, not the line: re-check it if the function gains another matching
-  # operator.
-  '^crates/core/src/owner/checkpoint\.rs:\d+:\d+: replace match guard s == slot with true in Owner::on_checkpoint_response$',
   # `Owner::on_probe` handling a `None` at `slot`: `slot < n` (is this a lower end than the one
   # known?) and `retain(|&r| r < slot)` (keep only refetches below the end) differ from `<=`
   # only when `slot` equals the known end or a pending refetch. Neither can happen: a slot is

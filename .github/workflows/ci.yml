@@ -43,14 +43,23 @@ jobs:
       - name: Simulator genome-bound corners (ignored tests, sweep profile)
         timeout-minutes: 10
         run: cargo test -p cambiumdb-sim --profile sweep -j 4 --test genome_test -- --ignored --test-threads=4
-      - name: Simulator sweeps (invariants and coverage gate)
+      # Simulator sweeps (invariants and coverage gate), one step each: about 50 to 80 s each
+      # on an unloaded 4-core machine, so 10 minutes leaves room for a slow runner.
+      - name: Simulator sweep (plain)
         timeout-minutes: 10
-        run: |
-          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4
-          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --zombie
-          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults checkpoint-damage
-          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults trim
-          cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults trim --zombie
+        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4
+      - name: Simulator sweep (zombie)
+        timeout-minutes: 10
+        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --zombie
+      - name: Simulator sweep (checkpoint damage)
+        timeout-minutes: 10
+        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults checkpoint-damage
+      - name: Simulator sweep (trim)
+        timeout-minutes: 10
+        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults trim
+      - name: Simulator sweep (trim, zombie)
+        timeout-minutes: 10
+        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults trim --zombie
 
   # Exhaustive Stateright search of the real owner (crates/check/README.md), in its own job so
   # it runs beside the tests. Each test uses 4 checker threads, so the tests run one at a time.
