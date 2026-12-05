@@ -26,7 +26,9 @@
 //! An attempt lists `ckpt/`, walks down from the newest checkpoint with `last_seq <= seq` past
 //! missing or bad ones, and replays the log to `seq`. On failure it re-lists `ckpt/`: when the
 //! checkpoints with `last_seq <= seq` differ from those the attempt used, it retries with the
-//! new listing, at most [`READ_ATTEMPTS`] attempts in all. Then one `List trim/`, and the rule.
+//! new listing, at most [`READ_ATTEMPTS`] attempts in all. Then one `List trim/`, and the rule;
+//! when that gives clause 2, one more `List ckpt/` confirms the floor checkpoint is gone
+//! (see [`classify`]).
 //! This is recovery's re-list rule (ruling R54) with a cap, so a listing that keeps flapping
 //! ends `Busy` instead of looping.
 use crate::coverage::{Coverage, ReaderItem};
@@ -97,6 +99,13 @@ pub enum Classification {
 /// the read's last `ckpt/` listing, as `(segment, last_seq)`; `None` for a value read, to
 /// which clause 2 does not apply. `changed_every_attempt` is true when a `state_at` stopped
 /// because every re-list differed, not because one was stable.
+///
+/// Clause 2 is exact only when `last_listing` was taken after the `trim/` List (ruling R58):
+/// the history marker names a checkpoint that existed before the marker was put, so its
+/// absence from a later listing proves it was deleted. An earlier listing can lack it because
+/// it was not written yet (a lagging compactor's older checkpoint, then its GC floor).
+/// `StateReader` therefore classifies with its re-list first and, only when that gives
+/// clause 2, lists `ckpt/` once more and classifies again with the new listing.
 pub fn classify(
     seq: Seq,
     markers: Markers,
@@ -193,6 +202,13 @@ enum Phase {
     Trim {
         failure: String,
         busy: bool,
+    },
+    /// Clause 2 held against the re-list: listing `ckpt/` again, after the `trim/` List, to
+    /// confirm the floor checkpoint is gone (ruling R58).
+    Confirm {
+        failure: String,
+        busy: bool,
+        markers: Markers,
     },
     Done,
 }
@@ -313,8 +329,32 @@ impl StateReader {
     }
 
     fn on_trim(&mut self, failure: String, busy: bool, listed: &[Key]) {
-        let c = classify(self.seq, largest_markers(listed), Some(&self.listing), busy);
+        let markers = largest_markers(listed);
+        match classify(self.seq, markers, Some(&self.listing), busy) {
+            Classification::Trimmed {
+                by: MarkerKind::Checkpoint,
+                ..
+            } => {
+                self.phase = Phase::Confirm {
+                    failure,
+                    busy,
+                    markers,
+                }
+            }
+            c => self.classified(c, failure),
+        }
+    }
+
+    fn classified(&mut self, c: Classification, failure: String) {
         record(&mut self.coverage, c);
+        let failure = if self.skipped.is_empty() {
+            failure
+        } else {
+            format!(
+                "{failure}; skipped checkpoints: {}",
+                self.skipped.join("; ")
+            )
+        };
         self.finish(Err(match c {
             Classification::Trimmed { oldest, .. } => ReadFailure::Trimmed { oldest },
             Classification::Busy => ReadFailure::Busy {
@@ -331,7 +371,7 @@ impl Reader for StateReader {
 
     fn poll(&mut self) -> ReaderStep<Index> {
         let req = match &self.phase {
-            Phase::List | Phase::Relist { .. } => StorageRequest::List {
+            Phase::List | Phase::Relist { .. } | Phase::Confirm { .. } => StorageRequest::List {
                 prefix: keys::ckpt_prefix(&self.ns),
             },
             Phase::Checkpoint { remaining } => {
@@ -391,6 +431,18 @@ impl Reader for StateReader {
             (Phase::Trim { failure, busy }, StorageResponse::List(Ok(listed))) => {
                 self.on_trim(failure, busy, &listed)
             }
+            (
+                Phase::Confirm {
+                    failure,
+                    busy,
+                    markers,
+                },
+                StorageResponse::List(Ok(listed)),
+            ) => {
+                self.listing = parse_listing(&listed);
+                let c = classify(self.seq, markers, Some(&self.listing), busy);
+                self.classified(c, failure);
+            }
             _ => self.finish(Err(mismatched())),
         }
     }
@@ -442,6 +494,11 @@ impl ValueRead {
     /// The reader items this read reached.
     pub fn coverage(&self) -> &Coverage {
         &self.coverage
+    }
+
+    /// The object and byte range this read Gets (`index::fetch_for`); `None` for a tombstone.
+    pub fn fetch(&self) -> Option<&(Key, Option<Range<u64>>)> {
+        self.fetch.as_ref()
     }
 
     fn finish(&mut self, out: Result<Option<Bytes>, ReadFailure>) {

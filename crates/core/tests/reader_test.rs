@@ -9,39 +9,12 @@ use cambiumdb_core::keys;
 use cambiumdb_core::reader::{
     ReadFailure, Reader, ReaderStep, StateReader, ValueRead, READ_ATTEMPTS,
 };
-use cambiumdb_core::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
+use cambiumdb_core::storage::{Key, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use std::collections::BTreeMap;
-use support::{build_log, ns, path, Built, SegSpec};
-
-type Store = BTreeMap<Key, Bytes>;
+use support::{build_log, ns, path, store_exec, Built, SegSpec, Store};
 
 fn exec(store: &mut Store, req: &StorageRequest) -> StorageResponse {
-    match req {
-        StorageRequest::Get { key, range } => {
-            StorageResponse::Get(Ok(store.get(key).map(|b| match range {
-                Some(r) => b.slice(r.start as usize..r.end as usize),
-                None => b.clone(),
-            })))
-        }
-        StorageRequest::List { prefix } => StorageResponse::List(Ok(store
-            .keys()
-            .filter(|k| k.as_str().starts_with(prefix.as_str()))
-            .cloned()
-            .collect())),
-        StorageRequest::PutIfAbsent { key, bytes } => {
-            if store.contains_key(key) {
-                StorageResponse::Put(Ok(PutOutcome::AlreadyExists))
-            } else {
-                store.insert(key.clone(), bytes.clone());
-                StorageResponse::Put(Ok(PutOutcome::Created))
-            }
-        }
-        StorageRequest::Delete { key } => {
-            store.remove(key);
-            StorageResponse::Delete(Ok(()))
-        }
-    }
+    store_exec(store, req)
 }
 
 /// Drives `r` to completion; `hook` may change the store before each request runs. Returns
@@ -572,4 +545,89 @@ fn ignores_marker_mutation_reads_corrupt() {
     let got = state_at(&mut store, &log, q(&log, 2));
     mutation::set(None);
     assert!(matches!(got, Err(ReadFailure::Corrupt(_))), "{got:?}");
+}
+
+/// Ruling R58: clause 2 confirms with a `ckpt/` listing taken after the `trim/` List. Here a
+/// retention-off thinner's cut is at 5 (checkpoint marker); the read at seq q3 fails on
+/// damage (log/2 missing) with a stable listing of ckpt/5 alone. Before its `trim/` List a
+/// lagging compactor writes the older checkpoint C = ckpt/2 and floors its GC there. The
+/// re-list lacks C because C did not exist yet, not because it was deleted: the confirming
+/// List shows it, and the damage at or above the floor reads `Corrupt`.
+#[test]
+fn lagging_floor_written_after_relist_is_corrupt_not_trimmed() {
+    let log = log6();
+    let mut store = store_with(&log, &[5]);
+    ckpt_marker(&mut store, &log, 5);
+    drop_log(&mut store, [2]); // damage at the floor-to-be
+    let (out, issued) = drive(
+        StateReader::new(&ns(), q(&log, 3), last(&log)),
+        &mut store,
+        |req, store| {
+            if is_trim_list(req) {
+                put_ckpt(store, &log, 2);
+                history(store, &log, 2);
+            }
+        },
+    );
+    match out {
+        Err(ReadFailure::Corrupt(m)) => assert!(m.contains("log/"), "{m}"),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    // The first List, the re-list, and the confirming List after the `trim/` List.
+    assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 3);
+    assert!(is_ckpt_list(issued.last().unwrap()));
+}
+
+/// Clause 2's confirming List costs one `ckpt/` List, on that path only.
+#[test]
+fn clause_two_confirms_with_one_more_list() {
+    let (log, mut store) = thinned_floor(true);
+    let (out, issued) = drive(
+        StateReader::new(&ns(), q(&log, 3), last(&log)),
+        &mut store,
+        no_hook,
+    );
+    assert!(matches!(out, Err(ReadFailure::Trimmed { .. })));
+    assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 3);
+    assert_eq!(issued.iter().filter(|r| is_trim_list(r)).count(), 1);
+}
+
+/// Flips the last byte of `key`.
+fn flip(store: &mut Store, key: &Key) {
+    let mut bytes = store[key].to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    store.insert(key.clone(), Bytes::from(bytes));
+}
+
+#[test]
+fn flipped_log_slot_at_or_above_floor_is_corrupt() {
+    let log = log6();
+    let mut store = store_with(&log, &[2, 4]);
+    gc_at_4(&mut store, &log);
+    flip(&mut store, &keys::log(&ns(), SegNo(5)));
+    assert!(matches!(
+        state_at(&mut store, &log, last(&log)),
+        Err(ReadFailure::Corrupt(_))
+    ));
+}
+
+/// A damaged floor checkpoint: the walk falls below the floor into GC's hole, and the message
+/// names the skipped checkpoint too.
+#[test]
+fn flipped_floor_checkpoint_is_corrupt() {
+    let log = log6();
+    let mut store = store_with(&log, &[2, 4]);
+    gc_at_4(&mut store, &log);
+    let floor = ckpt_key(&log, 4);
+    flip(&mut store, &floor);
+    match state_at(&mut store, &log, q(&log, 5)) {
+        Err(ReadFailure::Corrupt(m)) => {
+            assert!(m.contains("log/"), "{m}");
+            assert!(
+                m.contains("skipped checkpoints") && m.contains(floor.as_str()),
+                "{m}"
+            );
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
 }

@@ -363,6 +363,41 @@ pub fn is_list_of(r: &StorageRequest, k: &Key) -> bool {
     matches!(r, StorageRequest::List { prefix } if prefix == k)
 }
 
+// ---- a plain store, for sans-IO readers ---------------------------------------------------
+
+/// A bare object store: key to bytes.
+pub type Store = BTreeMap<Key, Bytes>;
+
+/// Executes `req` against `store` as a strongly consistent object store would (ranged Gets,
+/// put-if-absent, deletes of missing keys are `Ok`).
+pub fn store_exec(store: &mut Store, req: &StorageRequest) -> StorageResponse {
+    match req {
+        StorageRequest::Get { key, range } => {
+            StorageResponse::Get(Ok(store.get(key).map(|b| match range {
+                Some(r) => b.slice(r.start as usize..r.end as usize),
+                None => b.clone(),
+            })))
+        }
+        StorageRequest::List { prefix } => StorageResponse::List(Ok(store
+            .keys()
+            .filter(|k| k.as_str().starts_with(prefix.as_str()))
+            .cloned()
+            .collect())),
+        StorageRequest::PutIfAbsent { key, bytes } => {
+            if store.contains_key(key) {
+                StorageResponse::Put(Ok(PutOutcome::AlreadyExists))
+            } else {
+                store.insert(key.clone(), bytes.clone());
+                StorageResponse::Put(Ok(PutOutcome::Created))
+            }
+        }
+        StorageRequest::Delete { key } => {
+            store.remove(key);
+            StorageResponse::Delete(Ok(()))
+        }
+    }
+}
+
 // ---- log building -------------------------------------------------------------------------
 
 pub fn ns() -> Namespace {

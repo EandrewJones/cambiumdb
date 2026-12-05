@@ -390,6 +390,7 @@ All reader classification moves into core, as a sans-IO `reader` module (the own
   - then one `List trim/`, and:
     1. `seq < q_g`: `ReadError::Trimmed { oldest: q_g }`;
     2. else, `ckpt/F_g-q_g` is not in the last listing and `seq < q_k` (thinning deliberately deleted the floor checkpoint, §3.6.5): `Trimmed { oldest: q_k }`;
+       The last listing here is one taken **after** the `trim/` List (ruling R58): when the re-list gives clause 2, the reader lists `ckpt/` once more and classifies with that listing. A history marker names a checkpoint that existed before the marker was put, so its absence from a later listing proves it was deleted; an earlier listing can lack it only because it was not written yet (a lagging compactor writing an older checkpoint C after the re-list and then flooring its GC at C), and damage at a seq in `[q_c, q_k)` then reads `Corrupt`, not `Trimmed`. The extra List is on the clause-2 path only;
     3. else, if every attempt's re-list differed: **`ReadError::Busy { seq, attempts }`** (retry; never damage);
     4. else (a stable listing): `ReadError::Corrupt`.
 - **Snapshot reads and live reads.** A value read that fails lists `trim/` once: `Trimmed { oldest: q_g }` when the read's seq is below `q_g`, else `Corrupt`. A snapshot's seq is its own; a live read (`NamespaceHandle::read`, `Txn::read`) uses the owner's index `last_seq`, so a stale serving owner whose view the floor has overtaken reads `Trimmed` instead of `Corrupt`. Thinning never deletes values, so clause 2 does not apply.

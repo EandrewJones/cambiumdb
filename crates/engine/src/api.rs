@@ -9,7 +9,7 @@
 use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
-use cambiumdb_core::index::{fetch_for, Index};
+use cambiumdb_core::index::Index;
 use cambiumdb_core::owner::{CloseReason, Owner};
 use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader, ValueRead};
 use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
@@ -324,16 +324,14 @@ impl Fetcher {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        let Some(ck) = fetch_for(&self.ns, &entry) else {
+        let mut reader = ValueRead::new(&self.ns, seq, &entry);
+        let Some(ck) = reader.fetch().cloned() else {
             return Ok(None);
         };
         let cached = self.cache.lock().unwrap().get(&ck);
         let content = match cached {
             Some(b) => b,
-            None => match self
-                .drive(&mut ValueRead::new(&self.ns, seq, &entry))
-                .await?
-            {
+            None => match self.drive(&mut reader).await? {
                 Some(b) => {
                     self.cache.lock().unwrap().insert(ck, b.clone());
                     b

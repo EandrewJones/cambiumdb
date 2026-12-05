@@ -16,8 +16,8 @@ use cambiumdb_core::storage::{Key, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
-use std::collections::{BTreeMap, VecDeque};
-use support::{build_log, ns, Built, SegSpec};
+use std::collections::VecDeque;
+use support::{build_log, ns, store_exec, Built, SegSpec, Store};
 
 // ---- classify against a transcription of the spec ------------------------------------------
 
@@ -115,18 +115,16 @@ proptest! {
 
 // ---- a reader interleaved with honest GC and thinning --------------------------------------
 
-type Store = BTreeMap<Key, Bytes>;
-
-fn exec(store: &Store, req: &StorageRequest) -> StorageResponse {
-    match req {
-        StorageRequest::Get { key, .. } => StorageResponse::Get(Ok(store.get(key).cloned())),
-        StorageRequest::List { prefix } => StorageResponse::List(Ok(store
-            .keys()
-            .filter(|k| k.as_str().starts_with(prefix.as_str()))
-            .cloned()
-            .collect())),
-        other => panic!("a reader sent {other:?}"),
-    }
+/// A reader only reads.
+fn exec(store: &mut Store, req: &StorageRequest) -> StorageResponse {
+    assert!(
+        matches!(
+            req,
+            StorageRequest::Get { .. } | StorageRequest::List { .. }
+        ),
+        "a reader sent {req:?}"
+    );
+    store_exec(store, req)
 }
 
 /// One store mutation of an honest compactor.
@@ -143,8 +141,12 @@ enum Pass {
     Checkpoint(u8),
     /// GC with its floor at the `n`-th listed checkpoint (mod count) at or above the largest
     /// history marker's floor: the marker, then the log below the floor except the floor's
-    /// pins and slot 1 (the epoch start), then the checkpoints below it.
+    /// pins and slot 1 (the epoch start), then the checkpoints below it, then the markers of
+    /// the checkpoints it deleted (spec section 3.6.4).
     Gc(u8),
+    /// A lagging compactor's GC: like `Gc`, with its floor at a listed checkpoint strictly
+    /// below the largest history marker's, so it writes a lower marker (spec section 3.6.3).
+    LaggingGc(u8),
     /// Retention-off thinning cut at the `n`-th listed checkpoint (mod count) that is not the
     /// newest: the checkpoint marker, then the checkpoints below the cut.
     Thin(u8),
@@ -154,6 +156,7 @@ fn pass() -> impl Strategy<Value = Pass> {
     prop_oneof![
         (1u8..4).prop_map(Pass::Checkpoint),
         any::<u8>().prop_map(Pass::Gc),
+        any::<u8>().prop_map(Pass::LaggingGc),
         any::<u8>().prop_map(Pass::Thin),
     ]
 }
@@ -239,9 +242,19 @@ impl World {
                 }
                 vec![Step::Put(keys::ckpt(&ns(), SegNo(s), self.q(s)))]
             }
-            Pass::Gc(pick) => {
+            Pass::Gc(pick) | Pass::LaggingGc(pick) => {
                 let g = self.markers().history;
-                let candidates: Vec<_> = ckpts.iter().filter(|c| Some(**c) >= g).collect();
+                let lagging = matches!(pass, Pass::LaggingGc(_));
+                let candidates: Vec<_> = ckpts
+                    .iter()
+                    .filter(|c| {
+                        if lagging {
+                            Some(**c) < g
+                        } else {
+                            Some(**c) >= g
+                        }
+                    })
+                    .collect();
                 if candidates.is_empty() {
                     return vec![];
                 }
@@ -253,8 +266,13 @@ impl World {
                         steps.push(Step::Delete(keys::log(&ns(), SegNo(s))));
                     }
                 }
-                for &(s, cq) in ckpts.iter().filter(|c| **c < (f, q)) {
+                let deleted: Vec<_> = ckpts.iter().filter(|c| **c < (f, q)).copied().collect();
+                for &(s, cq) in &deleted {
                     steps.push(Step::Delete(keys::ckpt(&ns(), s, cq)));
+                }
+                for &(s, cq) in &deleted {
+                    steps.push(Step::Delete(keys::trim(&ns(), s, cq)));
+                    steps.push(Step::Delete(keys::trim_ckpt(&ns(), s, cq)));
                 }
                 steps
             }
@@ -265,8 +283,12 @@ impl World {
                 let below_newest = &ckpts[..ckpts.len() - 1];
                 let (f, q) = below_newest[pick as usize % below_newest.len()];
                 let mut steps = vec![Step::Put(keys::trim_ckpt(&ns(), f, q))];
-                for &(s, cq) in ckpts.iter().filter(|c| **c < (f, q)) {
+                let deleted: Vec<_> = ckpts.iter().filter(|c| **c < (f, q)).copied().collect();
+                for &(s, cq) in &deleted {
                     steps.push(Step::Delete(keys::ckpt(&ns(), s, cq)));
+                }
+                for &(s, cq) in &deleted {
+                    steps.push(Step::Delete(keys::trim_ckpt(&ns(), s, cq)));
                 }
                 steps
             }
@@ -294,18 +316,28 @@ fn segments() -> impl Strategy<Value = Vec<Vec<u8>>> {
     proptest::collection::vec(proptest::collection::vec(0u8..3, 0..3), 3..10)
 }
 
-/// One interleaving: a log, its first checkpoints, the compactor passes, how many compactor
-/// steps run before the read starts, which of the reader and the compactors steps next, and
-/// the read's seq.
-type Case = (Vec<Vec<u8>>, Vec<usize>, Vec<Pass>, usize, Vec<bool>, u64);
+/// One interleaving: a log, its first checkpoints, two compactors' passes (their steps
+/// interleave), how many compactor steps run before the read starts, which of the reader
+/// (0) and the two compactors (1, 2) steps next, and the read's seq.
+type Case = (
+    Vec<Vec<u8>>,
+    Vec<usize>,
+    [Vec<Pass>; 2],
+    usize,
+    Vec<u8>,
+    u64,
+);
 
 fn case() -> impl Strategy<Value = Case> {
     (
         segments(),
         proptest::collection::vec(any::<usize>(), 0..4),
-        proptest::collection::vec(pass(), 0..12),
+        [
+            proptest::collection::vec(pass(), 0..8),
+            proptest::collection::vec(pass(), 0..8),
+        ],
         0usize..40,
-        proptest::collection::vec(any::<bool>(), 0..80),
+        proptest::collection::vec(0u8..3, 0..100),
         any::<u64>(),
     )
 }
@@ -322,15 +354,19 @@ fn interleave(
     let want = drive_alone(&w.store, seq, last);
 
     let mut reader = StateReader::new(&ns(), seq, last);
-    let mut passes: VecDeque<Pass> = passes.into();
-    let mut steps: VecDeque<Step> = VecDeque::new();
-    let mut schedule = std::iter::repeat_n(true, head).chain(schedule);
+    // Each compactor: its passes to come, and the steps of the one under way.
+    let mut compactors: Vec<(VecDeque<Pass>, VecDeque<Step>)> = passes
+        .into_iter()
+        .map(|p| (p.into(), VecDeque::new()))
+        .collect();
+    let mut schedule = (0..head).map(|i| 1 + (i % 2) as u8).chain(schedule);
     let out = loop {
-        // `true`: one compactor step; `false` (or the schedule ran out): one reader step.
-        if schedule.next() == Some(true) {
+        // 1 or 2: one step of that compactor; 0 (or the schedule ran out): one reader step.
+        if let Some(c @ 1..=2) = schedule.next() {
+            let (passes, steps) = &mut compactors[usize::from(c - 1)];
             if steps.is_empty() {
                 if let Some(p) = passes.pop_front() {
-                    steps = w.plan(p).into();
+                    *steps = w.plan(p).into();
                 }
             }
             if let Some(s) = steps.pop_front() {
@@ -340,7 +376,7 @@ fn interleave(
         }
         match reader.poll() {
             ReaderStep::Request(req) => {
-                let resp = exec(&w.store, &req);
+                let resp = exec(&mut w.store, &req);
                 reader.answer(resp);
             }
             ReaderStep::Done(out) => break out,
@@ -432,10 +468,11 @@ fn ignoring_markers_is_caught() {
 }
 
 fn drive_alone(store: &Store, seq: Seq, last: Seq) -> Index {
+    let mut store = store.clone();
     let mut r = StateReader::new(&ns(), seq, last);
     loop {
         match r.poll() {
-            ReaderStep::Request(req) => r.answer(exec(store, &req)),
+            ReaderStep::Request(req) => r.answer(exec(&mut store, &req)),
             ReaderStep::Done(out) => return out.expect("the untouched store reads"),
         }
     }
