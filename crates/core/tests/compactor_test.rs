@@ -547,6 +547,15 @@ fn readback_mismatch_writes_no_summary() {
     assert_eq!(c.phase_name(), "idle");
     assert!(c.index().is_some(), "the index stays resident");
     assert!(h.closed.is_none());
+    // Visible to operators: the checkpoint stays unsummarised, so never eligible.
+    match &h.notices[..] {
+        [Notice::CheckpointSkipped {
+            segment: SegNo(4),
+            kind: SkipKind::Damaged,
+            reason,
+        }] => assert!(reason.contains("read-back"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
 
     // Not tried again until the tail passes it.
     h.input(&mut c, CompactorInput::Tick);
@@ -973,8 +982,9 @@ fn grant_evict_and_notice_during_build() {
     let is_ckpt_io = |r: &StorageRequest| !matches!(r, StorageRequest::Get { key, .. } if key.as_str().contains("/log/"));
     h.answer_where(&mut c, is_ckpt_io); // the listing
     h.answer_where(&mut c, is_ckpt_io); // ckpt/4
-                                        // Only slot 5 is read until a segment's size is known; then the tail read finds the end
-                                        // at 7 while slot 6 is still unanswered.
+
+    // Only slot 5 is read until a segment's size is known; then the tail read finds the end at
+    // 7 while slot 6 is still unanswered.
     let slot_is = |want: fn(u64) -> bool| {
         move |r: &StorageRequest| {
             matches!(r, StorageRequest::Get { key, .. }

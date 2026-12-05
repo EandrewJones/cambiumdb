@@ -41,12 +41,12 @@
 //! tail passes the one given up on. Storage errors retry with backoff and `Permanent` closes,
 //! as everywhere in the compactor.
 use super::state::{DeleteJob, Phase, Purpose, Write};
-use super::Compactor;
+use super::{Compactor, CompactorOutput};
 use crate::coverage::CompactorTransition::*;
 use crate::encoding::{classify_checkpoint, decode_checkpoint, encode_checkpoint, encode_summary};
 use crate::index::Index;
 use crate::keys;
-use crate::owner::CloseReason;
+use crate::owner::{CloseReason, Notice, SkipKind};
 use crate::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
 use crate::types::*;
 use bytes::Bytes;
@@ -252,6 +252,15 @@ impl Compactor {
             w.read_back = true;
             self.next_step();
         } else {
+            // Never summarised, so never eligible: tell the operator, who otherwise cannot
+            // see why this checkpoint is never used.
+            let segment = w.segment;
+            self.outbox
+                .push_back(CompactorOutput::Notice(Notice::CheckpointSkipped {
+                    segment,
+                    kind: SkipKind::Damaged,
+                    reason: "read-back differs from the bytes put".into(),
+                }));
             self.give_up();
         }
     }
