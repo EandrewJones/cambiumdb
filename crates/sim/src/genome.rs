@@ -7,10 +7,13 @@
 //! The knobs are the ones the simulator has: the seed, the latency profile, five of the fault rates
 //! (notice loss is always the standard [`NOTICE_LOSS`]), the owner config (via the fault profile,
 //! which sets the checkpoint interval), the workload's client, op and path counts, the zombie
-//! owner, and the crash and pause rates. The workload's op mix (deletes, blob-sized content,
+//! owner, the crash and pause rates, and, under the trim profile, the damage phase and the
+//! mixed compactor. The workload's op mix (deletes, blob-sized content,
 //! duplicates, ...) is fixed in [`crate::workload`], so it is not a knob here.
 use crate::faults::{unit, FaultRates};
-use crate::real::{sim_config, simulate, FaultProfile, RealRun, CLOCK_SKEW_MS, NOTICE_LOSS};
+use crate::real::{
+    mixed_compactor_config, sim_config, simulate, FaultProfile, RealRun, CLOCK_SKEW_MS, NOTICE_LOSS,
+};
 use crate::scheduler::SimConfig;
 use crate::storage_model::LatencyProfile;
 use cambiumdb_core::types::OwnerConfig;
@@ -69,6 +72,10 @@ pub struct Genome {
     pub zombie: bool,
     pub crash_rate: f64,
     pub pause_rate: f64,
+    /// Under the trim profile, the run ends with the damage phase.
+    pub damage: bool,
+    /// Under the trim profile, a compactor with log retention off joins at a random time.
+    pub mixed_compactor: bool,
 }
 
 /// Upper bounds of the drawn values: twice the standard run's counts (4 clients, 200 ops, 16
@@ -100,7 +107,7 @@ pub const MAX_PAUSE_RATE: f64 = 0.02;
 pub const MAX_STEPS: u64 = 50_000;
 
 /// The genome's fields, in text order.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 16] = [
     "seed",
     "latency",
     "profile",
@@ -115,6 +122,8 @@ const KEYS: [&str; 14] = [
     "transient",
     "stall",
     "corrupt_checkpoint",
+    "damage",
+    "mixed_compactor",
 ];
 
 /// Uniform in `1..=max`.
@@ -144,11 +153,15 @@ impl Genome {
             zombie: false,
             crash_rate: 0.0,
             pause_rate: 0.0,
+            damage: false,
+            mixed_compactor: false,
         };
         for field in 0..KEYS.len() {
             g.redraw(field, rng);
         }
         g.zombie = rng.next_u64().is_multiple_of(2);
+        g.damage = rng.next_u64().is_multiple_of(2);
+        g.mixed_compactor = rng.next_u64().is_multiple_of(4);
         g
     }
 
@@ -184,22 +197,31 @@ impl Genome {
             10 => self.faults.put_ambiguous_not_landed = rate(rng, MAX_FAULT_RATE),
             11 => self.faults.transient = rate(rng, MAX_FAULT_RATE),
             12 => self.faults.stall = rate(rng, MAX_FAULT_RATE),
-            _ => self.faults.corrupt_checkpoint = rate(rng, MAX_FAULT_RATE),
+            13 => self.faults.corrupt_checkpoint = rate(rng, MAX_FAULT_RATE),
+            14 => self.damage = !self.damage,
+            _ => self.mixed_compactor = !self.mixed_compactor,
         }
     }
 
     /// The run this genome describes: the standard run's retry limit, [`MAX_STEPS`], and
     /// everything else from the genome.
     pub fn to_config(&self) -> (SimConfig, OwnerConfig) {
+        let trim = self.profile == FaultProfile::Trim;
+        let base = sim_config(self.seed, self.latency.profile(), self.zombie, self.profile);
         let cfg = SimConfig {
             max_steps: MAX_STEPS,
+            damage: trim && self.damage,
+            compactors: crate::scheduler::CompactorSetup {
+                mixed: (trim && self.mixed_compactor).then(mixed_compactor_config),
+                ..base.compactors.clone()
+            },
             faults: self.faults,
             clients: self.clients,
             ops: self.ops,
             paths: self.paths,
             crash_rate: self.crash_rate,
             pause_rate: self.pause_rate,
-            ..sim_config(self.seed, self.latency.profile(), self.zombie, self.profile)
+            ..base
         };
         (cfg, self.profile.owner_config())
     }
@@ -228,6 +250,8 @@ impl Genome {
             f.transient.to_string(),
             f.stall.to_string(),
             f.corrupt_checkpoint.to_string(),
+            self.damage.to_string(),
+            self.mixed_compactor.to_string(),
         ];
         KEYS.iter()
             .zip(values)
@@ -282,8 +306,10 @@ impl Genome {
         let latency = Latency::parse(v).ok_or_else(|| bad(1, n, v))?;
         let (n, v) = get(2)?;
         let profile = FaultProfile::parse(v).ok_or_else(|| bad(2, n, v))?;
-        let (n, v) = get(6)?;
-        let zombie = v.parse().map_err(|_| bad(6, n, v))?;
+        let flag = |field: usize| -> Result<bool, String> {
+            let (n, v) = get(field)?;
+            v.parse().map_err(|_| bad(field, n, v))
+        };
         Ok(Genome {
             seed: num(0)?,
             latency,
@@ -291,7 +317,9 @@ impl Genome {
             clients: small(3)?,
             ops: small(4)?,
             paths: small(5)?,
-            zombie,
+            zombie: flag(6)?,
+            damage: flag(14)?,
+            mixed_compactor: flag(15)?,
             crash_rate: real(7)?,
             pause_rate: real(8)?,
             faults: FaultRates {

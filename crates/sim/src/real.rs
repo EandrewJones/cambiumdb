@@ -12,8 +12,9 @@ use crate::storage_model::LatencyProfile;
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::compactor::CompactorConfig;
 use cambiumdb_core::cost::{BucketKind, Preset};
-use cambiumdb_core::coverage::Coverage;
-use cambiumdb_core::owner::{Notice, Owner};
+use cambiumdb_core::coverage::{Coverage, DamageItem};
+use cambiumdb_core::owner::{CloseReason, Notice, Owner};
+use cambiumdb_core::reader::ReadFailure;
 use cambiumdb_core::retention::LogRetention;
 use cambiumdb_core::types::{ClientTag, InstanceId, Instant, Namespace, Op, Outcome, OwnerConfig};
 use std::collections::BTreeMap;
@@ -179,6 +180,25 @@ fn trim_compactor_config(config: CompactorConfig, keep: u32) -> CompactorConfig 
     }
 }
 
+/// The reader actors of a trim run (see `scheduler::readers`).
+pub const TRIM_READERS: u32 = 8;
+
+/// A trim run's draws of the damage phase (half the runs) and the mixed compactor (a quarter),
+/// from a stream of their own seeded by the run's seed, so they move no other draw. A genome
+/// sets both itself.
+pub fn trim_draws(seed: u64) -> (bool, bool) {
+    use rand_chacha::rand_core::{RngCore, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed ^ 0x6461_6d61_6765_2d6d);
+    let pick = rng.next_u64();
+    (pick % 2 == 0, (pick >> 1) % 4 == 0)
+}
+
+/// The mixed compactor of a trim run: log retention off, so it thins under checkpoint markers
+/// (spec section 3.6.5), racing the run's retention-on compactors (row 8, clause 2).
+pub fn mixed_compactor_config() -> CompactorConfig {
+    compactor_config(FaultProfile::CheckpointDamage)
+}
+
 /// The late compactor of a run under `profile`: under [`FaultProfile::Trim`], one keeping 2
 /// eligible checkpoints, so two floors race; none otherwise.
 pub fn late_compactor_config(profile: FaultProfile) -> Option<CompactorConfig> {
@@ -199,13 +219,17 @@ pub fn late_compactor_config(profile: FaultProfile) -> Option<CompactorConfig> {
 /// (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
 ///
 /// One compactor runs ([`compactor_config`], [`SIM_COMPACTOR_MEMORY_BYTES`]); with `zombie`,
-/// two race on the namespace, as the second owner races the first.
+/// two race on the namespace, as the second owner races the first. Under
+/// [`FaultProfile::Trim`], [`TRIM_READERS`] readers run, and [`trim_draws`] decides the damage
+/// phase and the mixed compactor ([`mixed_compactor_config`]).
 pub fn sim_config(
     seed: u64,
     latency: LatencyProfile,
     zombie: bool,
     profile: FaultProfile,
 ) -> SimConfig {
+    let trim = profile == FaultProfile::Trim;
+    let (damage, mixed) = trim_draws(seed);
     SimConfig {
         seed,
         latency,
@@ -224,8 +248,11 @@ pub fn sim_config(
             config: compactor_config(profile),
             memory_bytes: SIM_COMPACTOR_MEMORY_BYTES,
             late: late_compactor_config(profile),
+            mixed: (trim && mixed).then(mixed_compactor_config),
         },
         idle_tail_us: 0,
+        readers: if trim { TRIM_READERS } else { 0 },
+        damage: trim && damage,
     }
 }
 
@@ -316,6 +343,17 @@ impl RealRun {
                 total.merge(m.coverage());
             }
         }
+        for r in self.sim.reads() {
+            total.merge(&r.coverage);
+            if r.probe && matches!(r.result, Err(ReadFailure::Corrupt(_))) {
+                total.record_damage(DamageItem::Reader);
+            }
+        }
+        if self.sim.damage().is_some()
+            && matches!(self.report.closed.last(), Some(CloseReason::Corrupt(_)))
+        {
+            total.record_damage(DamageItem::Open);
+        }
         total
     }
 
@@ -355,13 +393,23 @@ pub(crate) fn check_parts(
     final_owner: usize,
     final_start: Instant,
 ) -> Result<(), InvariantViolation> {
+    // The checks that read the store as it landed read it with the damage phase's damage
+    // undone and its keys counted as corrupted, so they skip them (invariants 5, 10, 14 and
+    // the log checker); 16 and 17 judge the damage phase itself.
+    let undamaged;
+    let storage = if sim.storage().damaged().is_empty() {
+        sim.storage()
+    } else {
+        undamaged = sim.storage().undamaged();
+        &undamaged
+    };
     // Invariant 5 compares every owner's index with the log, except an owner that replayed a
     // stale owner's junk fence in a GC hole and never served: its recovery was cut short
-    // (a crash, or a pause until the end) before the break witness restarted it. The excuse
+    // (a crash, or a pause until the end) before the failure witness restarted it. The excuse
     // is per incarnation: an owner slot holds one machine for its whole life (a crash or
     // pause replacement starts in a new slot, `Sim::start_owner`), and the trace's
     // `Actor::Owner(slot)` and `ack_owners` name that slot, stale requests included.
-    let junk = junk_readers(sim.storage(), sim.trace(), sim.trace_actors(), &namespace());
+    let junk = junk_readers(storage, sim.trace(), sim.trace_actors(), &namespace());
     let excused = |slot: usize, m: &Owner| {
         junk.contains(&slot)
             && m.phase_name() != "serving"
@@ -432,16 +480,13 @@ pub(crate) fn check_parts(
         slot_outcome: &slot_outcome,
         per_step: report.violation.as_ref(),
         notices: &report.notices,
+        notice_times: sim.notice_times(),
+        reads: sim.reads(),
+        damage: sim.damage(),
         final_slot: final_owner,
         final_start,
     };
-    check_invariants(
-        sim.storage(),
-        &report.acks,
-        &report.closed,
-        sim.trace(),
-        &ctx,
-    )
+    check_invariants(storage, &report.acks, &report.closed, sim.trace(), &ctx)
 }
 
 /// Runs the configured simulation to quiescence under the per-step
@@ -504,7 +549,11 @@ impl GcLists {
             StorageRequest::List { prefix } => Some(prefix.clone()),
             _ => None,
         };
-        let (sum, ckpt) = (keys::sum_prefix(ns), keys::ckpt_prefix(ns));
+        let (sum, ckpt, trim) = (
+            keys::sum_prefix(ns),
+            keys::ckpt_prefix(ns),
+            keys::trim_prefix(ns),
+        );
         // Requests other than Gets, which a pass interleaves with the resident index's reads.
         let steps: Vec<_> = events
             .iter()
@@ -544,6 +593,9 @@ impl GcLists {
                     *n += 1;
                     *sweep |= p != ckpt;
                 }
+                // A pass's trim marker put is part of it; any other put ends it.
+                (StorageRequest::PutIfAbsent { key, .. }, _)
+                    if key.as_str().starts_with(trim.as_str()) => {}
                 (StorageRequest::PutIfAbsent { .. }, _) => close(&mut pass, &mut out),
                 _ => {}
             }
@@ -621,8 +673,11 @@ fn measure_budget_run(preset: Preset, seed: u64, compactor: CompactorConfig) -> 
             config: compactor,
             memory_bytes: preset.compactor_memory_bytes(8 << 30),
             late: None,
+            mixed: None,
         },
         idle_tail_us: BUDGET_IDLE_US,
+        readers: 0,
+        damage: false,
     };
     let run = simulate(cfg, preset.owner_config(BucketKind::Standard));
     if let Err(v) = run.check() {

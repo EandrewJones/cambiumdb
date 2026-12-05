@@ -157,6 +157,12 @@
 //! `TrimmedByHistory` (clause 1), `TrimmedByCheckpoint` (clause 2), `Busy` (clause 3) or
 //! `Corrupt` (clause 4) per failed read that listed `trim/` (a `state_at` or a value read). A
 //! read that ends on a storage error records nothing.
+//!
+//! # Damage items
+//!
+//! Counted by a harness that injects damage into the store on purpose (the simulator's damage
+//! phase, spec section 3.6.10), never by core itself: `Reader` when a read after the damage
+//! surfaced it as `Corrupt`, `Open` when an owner opened after the damage closed `Corrupt`.
 use crate::types::Outcome;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -392,6 +398,19 @@ impl ReaderItem {
     ];
 }
 
+/// Injected damage surfaced as `Corrupt` (module docs, "Damage items").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DamageItem {
+    /// A read after the damage returned `Corrupt`.
+    Reader,
+    /// An owner that opened after the damage closed `Corrupt`.
+    Open,
+}
+
+impl DamageItem {
+    pub const ALL: [DamageItem; 2] = [DamageItem::Reader, DamageItem::Open];
+}
+
 /// Anything counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Item {
@@ -400,11 +419,12 @@ pub enum Item {
     Outcome(OutcomeKind),
     Compactor(CompactorTransition),
     Reader(ReaderItem),
+    Damage(DamageItem),
 }
 
 impl Item {
-    /// Every item: transitions, then slot cases, outcome kinds, compactor transitions, then
-    /// reader items.
+    /// Every item: transitions, then slot cases, outcome kinds, compactor transitions, reader
+    /// items, then damage items.
     pub fn all() -> Vec<Item> {
         Transition::ALL
             .into_iter()
@@ -413,6 +433,7 @@ impl Item {
             .chain(OutcomeKind::ALL.into_iter().map(Item::Outcome))
             .chain(CompactorTransition::ALL.into_iter().map(Item::Compactor))
             .chain(ReaderItem::ALL.into_iter().map(Item::Reader))
+            .chain(DamageItem::ALL.into_iter().map(Item::Damage))
             .collect()
     }
 }
@@ -425,6 +446,7 @@ impl fmt::Display for Item {
             Item::Outcome(o) => write!(f, "outcome:{o:?}"),
             Item::Compactor(c) => write!(f, "{c:?}"),
             Item::Reader(r) => write!(f, "reader:{r:?}"),
+            Item::Damage(d) => write!(f, "damage:{d:?}"),
         }
     }
 }
@@ -538,6 +560,18 @@ impl Coverage {
         }
         #[cfg(not(feature = "coverage"))]
         let _ = r;
+    }
+
+    /// Counts injected damage surfaced as `Corrupt`; for a harness that injects it (module
+    /// docs, "Damage items").
+    #[inline]
+    pub fn record_damage(&mut self, d: DamageItem) {
+        #[cfg(feature = "coverage")]
+        {
+            *self.counts.entry(Item::Damage(d)).or_default() += 1;
+        }
+        #[cfg(not(feature = "coverage"))]
+        let _ = d;
     }
 
     #[inline]

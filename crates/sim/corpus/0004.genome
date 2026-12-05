@@ -12,3 +12,5 @@ put_ambiguous_not_landed = 0.017162705956273717
 transient = 0.0451630836439474
 stall = 0.06554512778484972
 corrupt_checkpoint = 0.053171278906168844
+damage = false
+mixed_compactor = false

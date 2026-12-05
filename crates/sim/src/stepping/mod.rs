@@ -235,6 +235,10 @@ impl Run {
                     }
                     self.sim.set_crash_rate(0.0);
                     self.sim.set_pause_rate(0.0);
+                    // On a quiet run only: a violation or a cap leaves nothing to judge.
+                    if reason == QuiesceReason::Drained && self.sim.damage_planned() {
+                        self.sim.damage_phase();
+                    }
                     self.final_start = self.sim.now();
                     self.final_owner = self.sim.start_owner_as(self.final_start, StartCause::Final);
                     events.extend(self.sim.take_events());

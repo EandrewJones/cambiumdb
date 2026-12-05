@@ -116,6 +116,20 @@ pub struct StorageModel {
     counts: FaultCounts,
     /// Keys whose stored bytes the `CorruptCheckpoint` fault damaged.
     corrupted: BTreeSet<Key>,
+    /// When a `Delete` removed each key, in order.
+    deleted_at: BTreeMap<Key, Vec<Instant>>,
+    /// Damage injected by [`StorageModel::damage`], kept apart from `corrupted`: the bytes
+    /// each key held before.
+    damaged: BTreeMap<Key, Bytes>,
+}
+
+/// What [`StorageModel::damage`] does to an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamageKind {
+    /// Flips (XOR 0xFF) the byte at this offset, modulo the object's length.
+    Flip(u64),
+    /// Removes the object, as a backend that lost it.
+    Remove,
 }
 
 impl StorageModel {
@@ -132,6 +146,8 @@ impl StorageModel {
             faults,
             counts: FaultCounts::default(),
             corrupted: BTreeSet::new(),
+            deleted_at: BTreeMap::new(),
+            damaged: BTreeMap::new(),
         }
     }
 
@@ -203,6 +219,67 @@ impl StorageModel {
     /// Only for tests that plant a bug in the store to prove the invariant checker notices.
     pub fn remove_planted(&mut self, key: &Key) {
         self.objects.remove(key);
+    }
+
+    /// Damages a stored object outside any request (the simulator's damage phase), leaving no
+    /// trace event and no `history`: the store now holds bytes that never landed, or nothing.
+    /// Recorded in [`damaged`](Self::damaged), apart from [`corrupted`](Self::corrupted).
+    /// Returns false, changing nothing, when `key` is not stored or a flip meets an empty
+    /// object.
+    pub fn damage(&mut self, key: &Key, kind: DamageKind) -> bool {
+        let Some(before) = self.objects.get(key).cloned() else {
+            return false;
+        };
+        match kind {
+            DamageKind::Flip(_) if before.is_empty() => return false,
+            DamageKind::Flip(at) => {
+                let mut flipped = before.to_vec();
+                let i = (at % flipped.len() as u64) as usize;
+                flipped[i] ^= 0xFF;
+                self.objects.insert(key.clone(), Bytes::from(flipped));
+            }
+            DamageKind::Remove => {
+                self.objects.remove(key);
+            }
+        }
+        self.damaged.insert(key.clone(), before);
+        true
+    }
+
+    /// Keys [`damage`](Self::damage) touched, with the bytes each held before.
+    pub fn damaged(&self) -> &BTreeMap<Key, Bytes> {
+        &self.damaged
+    }
+
+    /// A copy with every injected damage undone and its keys counted as
+    /// [`corrupted`](Self::corrupted), so the checks that read the store as it landed skip
+    /// them as they skip checkpoint damage; [`damaged`](Self::damaged) still names them.
+    pub fn undamaged(&self) -> StorageModel {
+        let mut s = self.clone();
+        for (key, bytes) in &self.damaged {
+            s.objects.insert(key.clone(), bytes.clone());
+            s.corrupted.insert(key.clone());
+        }
+        s
+    }
+
+    /// When a `Delete` removed each key, in order (an ambiguous one that took effect too).
+    pub fn deleted_at(&self) -> &BTreeMap<Key, Vec<Instant>> {
+        &self.deleted_at
+    }
+
+    /// Whether `key` was stored at `t`: by the last landing or delete at or before `t`.
+    /// Injected damage is not counted.
+    pub fn stored_at(&self, key: &Key, t: Instant) -> bool {
+        let last = |m: &BTreeMap<Key, Vec<Instant>>| {
+            m.get(key)
+                .and_then(|v| v.iter().rev().find(|x| **x <= t).copied())
+        };
+        match (last(&self.landed_at), last(&self.deleted_at)) {
+            (Some(l), Some(d)) => l > d,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
     }
 
     pub fn fault_counts(&self) -> FaultCounts {
@@ -353,6 +430,10 @@ impl StorageModel {
             StorageRequest::Delete { key } => {
                 if self.objects.remove(key).is_some() {
                     self.ever_deleted.insert(key.clone());
+                    self.deleted_at
+                        .entry(key.clone())
+                        .or_default()
+                        .push(self.now);
                 }
                 StorageResponse::Delete(Ok(()))
             }
@@ -412,6 +493,9 @@ fn request_op(request: &StorageRequest) -> ReqOp {
 fn prefix_kind(key: &Key) -> &'static str {
     if key.as_str().contains("/sum/") {
         return "sum";
+    }
+    if key.as_str().contains("/trim/") {
+        return "trim";
     }
     match classify(key).0 {
         KeyClass::Epoch => "epoch",

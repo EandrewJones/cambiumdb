@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput, CompactorOutput};
 use cambiumdb_core::coverage::{
-    CompactorTransition, Coverage, Item, OutcomeKind, ReaderItem, SlotCase, Transition,
+    CompactorTransition, Coverage, DamageItem, Item, OutcomeKind, ReaderItem, SlotCase, Transition,
 };
 use cambiumdb_core::encoding::encode_checkpoint;
 use cambiumdb_core::keys;
@@ -246,9 +246,11 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 29 + 7 + 5 + 14 + 5);
+    assert_eq!(all.len(), 29 + 7 + 5 + 14 + 5 + 2);
     assert_eq!(all[55], Item::Reader(ReaderItem::Retried));
     assert_eq!(Item::Reader(ReaderItem::Busy).to_string(), "reader:Busy");
+    assert_eq!(all[60], Item::Damage(DamageItem::Reader));
+    assert_eq!(Item::Damage(DamageItem::Open).to_string(), "damage:Open");
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::Transition(T27));
     assert_eq!(all[27], Item::Transition(T28));

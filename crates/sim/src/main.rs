@@ -468,6 +468,7 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
             let who = match actor {
                 Actor::Owner(o) => format!("owner {o}"),
                 Actor::Compactor(c) => format!("compactor {c}"),
+                Actor::Reader(r) => format!("reader {r}"),
             };
             println!(
                 "{i:>6} {:>10}..{:>10}us {who:<12} {} -> {}",

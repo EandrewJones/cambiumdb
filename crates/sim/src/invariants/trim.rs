@@ -302,7 +302,7 @@ pub(super) fn check_deletes_witnessed(
         };
         let keep = match actor {
             Actor::Compactor(c) => ctx.compactor_keep.get(*c).copied().unwrap_or(0),
-            Actor::Owner(o) => return fail(15, format!("owner slot {o} deleted {}", key.as_str())),
+            other => return fail(15, format!("{other:?} deleted {}", key.as_str())),
         };
         if keep == 0 {
             return fail(
@@ -512,6 +512,9 @@ mod tests {
             hit_step_cap: false,
             per_step: None,
             notices: &[],
+            notice_times: &[],
+            reads: &[],
+            damage: None,
             final_slot: 0,
             final_start: Instant(0),
         };

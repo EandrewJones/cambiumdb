@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, VecDeque};
 ///   in flight still take effect) and a replacement with the same config starts.
 /// - **A late one.** With `late`, one more compactor with that config starts at a time drawn
 ///   uniformly from the first half of the workload, as a zombie run's second owner does.
+/// - **A mixed one.** With `mixed`, one more (the trim profile's: log retention off, so it
+///   thins under checkpoint markers) starts at a time drawn uniformly over the workload from
+///   the run's second random stream.
 #[derive(Debug, Clone)]
 pub struct CompactorSetup {
     /// The namespace they serve: the run's one namespace.
@@ -34,6 +37,8 @@ pub struct CompactorSetup {
     pub memory_bytes: u64,
     /// The config of one more compactor that starts at a random time, if any.
     pub late: Option<CompactorConfig>,
+    /// The config of one more that starts at a random time drawn from the second stream.
+    pub mixed: Option<CompactorConfig>,
 }
 
 impl CompactorSetup {
@@ -45,6 +50,7 @@ impl CompactorSetup {
             config: CompactorConfig::default(),
             memory_bytes: 0,
             late: None,
+            mixed: None,
         }
     }
 }
@@ -232,6 +238,18 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         let config = self.compactors[victim].config;
         self.start_compactor(StartCause::Restart, config);
         self.grant_next();
+    }
+
+    /// Stops every compactor for good, as the damage phase does: each machine is dropped
+    /// (kept with the crashed ones) without a replacement, and the pool forgets it. Called on
+    /// a quiet run, so none has a request in flight.
+    pub(super) fn stop_compactors(&mut self) {
+        for c in 0..self.compactors.len() {
+            if let Some(machine) = self.compactors[c].machine.take() {
+                self.dead_compactors.push(machine);
+                self.pool.forget(c);
+            }
+        }
     }
 
     fn compactor_live(&self, c: usize) -> bool {

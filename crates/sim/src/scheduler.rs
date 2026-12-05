@@ -13,16 +13,20 @@ use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput};
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
-use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId};
+use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId, Seq};
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 mod compactors;
+mod damage;
+mod readers;
 
 pub use compactors::CompactorSetup;
 use compactors::{CompactorSlot, Pool};
+use readers::ReaderSlot;
+pub use readers::{ReadRecord, ReadValue, ReadWhat};
 
 #[derive(Debug, Clone)]
 pub struct SimConfig {
@@ -54,7 +58,15 @@ pub struct SimConfig {
     /// Once the run is quiet (see [`Sim::advance`]) for the first time, it stays idle this much
     /// longer before it stops, firing only the compactors' timers. 0 stops at once.
     pub idle_tail_us: u64,
+    /// Reader actors started at random times over the workload (see `scheduler::readers`).
+    pub readers: u32,
+    /// After the run quiesces, the damage phase (see [`Sim::damage_phase`]) runs before the
+    /// final owner opens.
+    pub damage: bool,
 }
+
+/// Salt for [`Sim`]'s second random stream (`extra_rng`), seeded from the run's seed.
+const EXTRA_RNG_SALT: u64 = 0x7472_696d_2d65_7874;
 
 /// Who issued a storage request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +75,8 @@ pub enum Actor {
     Owner(usize),
     /// Compactor slot `n`.
     Compactor(usize),
+    /// Reader `n` (see `scheduler::readers`).
+    Reader(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +181,23 @@ enum EventKind {
         compactor: usize,
         input: CompactorInput,
     },
+    /// Starts a reader at a seq it draws.
+    StartReader,
+    /// A reader's storage request completes.
+    ReaderStorageDone {
+        reader: usize,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+    },
+}
+
+/// Who a scheduler step was for: what follows it draws crashes and pauses accordingly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Addressee {
+    Owner,
+    Compactor,
+    Reader,
 }
 
 impl EventKind {
@@ -175,14 +206,15 @@ impl EventKind {
         matches!(self, EventKind::CompactorTick { .. })
     }
 
-    fn is_for_compactor(&self) -> bool {
-        matches!(
-            self,
+    fn addressee(&self) -> Addressee {
+        match self {
             EventKind::CompactorStorageDone { .. }
-                | EventKind::CompactorTick { .. }
-                | EventKind::ToCompactor { .. }
-                | EventKind::StartCompactor { .. }
-        )
+            | EventKind::CompactorTick { .. }
+            | EventKind::ToCompactor { .. }
+            | EventKind::StartCompactor { .. } => Addressee::Compactor,
+            EventKind::StartReader | EventKind::ReaderStorageDone { .. } => Addressee::Reader,
+            _ => Addressee::Owner,
+        }
     }
 }
 
@@ -329,6 +361,29 @@ pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     idle_tail_us: u64,
     idle_from: Option<Instant>,
     idle_until: Option<Instant>,
+    /// The second random stream: readers, the mixed compactor's start and the damage phase
+    /// draw from it, so they never move the main stream's draws.
+    extra_rng: ChaCha8Rng,
+    readers: Vec<ReaderSlot>,
+    reads: Vec<ReadRecord>,
+    /// When each entry of `notices` was emitted, parallel to it.
+    notice_times: Vec<Instant>,
+    /// What the damage phase did, if it ran.
+    damage: Option<Damage>,
+    /// `SimConfig::damage`.
+    damage_planned: bool,
+}
+
+/// What the damage phase did (see [`Sim::damage_phase`]).
+#[derive(Debug, Clone)]
+pub struct Damage {
+    /// When it happened: the run was quiescent, the compactors stopped.
+    pub at: Instant,
+    /// The object damaged and how; `None` when nothing in `Needed(G)` could be damaged.
+    pub target: Option<(Key, crate::storage_model::DamageKind)>,
+    /// Reads at or above this seq that fail must read `Corrupt`: `q_g`, or `q_k` when the
+    /// floor checkpoint was thinned under a checkpoint marker above it (ruling R61).
+    pub boundary: Seq,
 }
 
 /// Client retry delay: uniform in [1 ms, 50 ms).
@@ -428,6 +483,12 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             idle_tail_us: cfg.idle_tail_us,
             idle_from: None,
             idle_until: None,
+            extra_rng: ChaCha8Rng::seed_from_u64(cfg.seed ^ EXTRA_RNG_SALT),
+            readers: Vec::new(),
+            reads: Vec::new(),
+            notice_times: Vec::new(),
+            damage: None,
+            damage_planned: cfg.damage,
         };
         sim.request_overrides = request_overrides
             .into_iter()
@@ -469,6 +530,14 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             // Drawn only with a late compactor, so other runs keep their random stream.
             let at = sim.rng.next_u64() % (last_at / 2 + 1);
             sim.schedule_compactor(Instant(at), EventKind::StartCompactor { config });
+        }
+        if let Some(config) = cfg.compactors.mixed {
+            let at = sim.extra_rng.next_u64() % (last_at + 1);
+            sim.schedule_compactor(Instant(at), EventKind::StartCompactor { config });
+        }
+        for _ in 0..cfg.readers {
+            let at = sim.extra_rng.next_u64() % (last_at + 1);
+            sim.push(0, 0, Instant(at), EventKind::StartReader);
         }
         sim
     }
@@ -608,6 +677,11 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         self.steps
     }
 
+    /// `SimConfig::damage`: the run ends with the damage phase.
+    pub(crate) fn damage_planned(&self) -> bool {
+        self.damage_planned
+    }
+
     /// True when the run is quiet (see [`Sim::advance`]).
     pub(crate) fn is_drained(&self) -> bool {
         self.quiet()
@@ -735,7 +809,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         let op = request_op(request);
         let owner = match actor {
             Actor::Owner(o) => Some(o),
-            Actor::Compactor(_) => None,
+            Actor::Compactor(_) | Actor::Reader(_) => None,
         };
         let nth_slot = owner.map(|o| {
             let by_slot = self.issued_by_slot.entry((o, class, op)).or_insert(0);
@@ -864,23 +938,28 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
 
     /// The only way an event is recorded; does nothing, and builds nothing, when off.
     fn emit(&mut self, e: impl FnOnce() -> Event) {
-        if self.recording {
+        self.emit_if(e, true);
+    }
+
+    /// [`Self::emit`], only when `on`.
+    fn emit_if(&mut self, e: impl FnOnce() -> Event, on: bool) {
+        if self.recording && on {
             self.events.push(e());
         }
     }
 
     /// Processes the earliest event. Returns `None` when the queue is empty, else whether
     /// the event was addressed to a compactor.
-    fn step(&mut self) -> Option<bool> {
+    fn step(&mut self) -> Option<Addressee> {
         let Reverse(ev) = self.queue.pop()?;
         if !ev.kind.is_compactor_tick() {
             self.busy_events -= 1;
         }
-        let compactor = ev.kind.is_for_compactor();
+        let addressee = ev.kind.addressee();
         self.now = self.now.max(ev.time);
         self.steps += 1;
         self.dispatch(ev);
-        Some(compactor)
+        Some(addressee)
     }
 
     /// Takes one step, then, after a step of an owner (or a client), crashes and pauses owners at
@@ -908,7 +987,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                 None => return false,
             }
         }
-        let Some(compactor_step) = self.step() else {
+        let Some(addressee) = self.step() else {
             return false;
         };
         if self.machines.len() > MAX_OWNER_SLOTS
@@ -924,11 +1003,16 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             self.observe(Err(InvariantViolation { id: 9, detail }));
             return false;
         }
-        if compactor_step {
-            if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
-                self.crash_and_restart_compactor();
+        match addressee {
+            Addressee::Compactor => {
+                if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
+                    self.crash_and_restart_compactor();
+                }
+                return true;
             }
-            return true;
+            // Readers draw nothing from the main stream.
+            Addressee::Reader => return true,
+            Addressee::Owner => {}
         }
         // No draw when a fault is off, so runs without it keep their random stream.
         if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
@@ -1191,6 +1275,19 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                 self.feed_compactor(compactor, input);
                 return;
             }
+            EventKind::StartReader => {
+                self.start_reader(None);
+                return;
+            }
+            EventKind::ReaderStorageDone {
+                reader,
+                request,
+                fault,
+                start,
+            } => {
+                self.reader_storage_done(reader, request, fault, start);
+                return;
+            }
             EventKind::Tick => {
                 let delivered = current(self);
                 self.emit(|| Event::TimerFired { owner, delivered });
@@ -1300,31 +1397,38 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         self.trace_actors.push(actor);
         let created = created.filter(|k| self.storage.contains(k));
         let damaged = self.storage.fault_counts().corrupt_checkpoint > damaged_before;
-        self.emit(|| {
-            let (key, result, created) = (
-                reply_key.unwrap_or_default(),
-                reply_result(&resp, fault),
-                created.is_some(),
-            );
-            match actor {
-                Actor::Owner(owner) => Event::Reply {
-                    owner,
-                    req: req.0,
-                    key,
-                    result,
-                    created,
-                    delivered,
-                },
-                Actor::Compactor(compactor) => Event::CompactorReply {
-                    compactor,
-                    req: req.0,
-                    key,
-                    result,
-                    created,
-                    delivered,
-                },
-            }
-        });
+        // Readers are not on the page: no event.
+        let on_page = !matches!(actor, Actor::Reader(_));
+        self.emit_if(
+            || {
+                let (key, result, created) = (
+                    reply_key.unwrap_or_default(),
+                    reply_result(&resp, fault),
+                    created.is_some(),
+                );
+                match actor {
+                    Actor::Owner(owner) => Event::Reply {
+                        owner,
+                        req: req.0,
+                        key,
+                        result,
+                        created,
+                        delivered,
+                    },
+                    Actor::Compactor(compactor) | Actor::Reader(compactor) => {
+                        Event::CompactorReply {
+                            compactor,
+                            req: req.0,
+                            key,
+                            result,
+                            created,
+                            delivered,
+                        }
+                    }
+                }
+            },
+            on_page,
+        );
         if let Some(key) = created {
             if let Some(m) = self.monitor.as_mut() {
                 let r = m.on_landed(&key, &self.storage, start, now);
@@ -1439,6 +1543,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                         });
                     }
                     self.notices.push((owner, n));
+                    self.notice_times.push(self.now);
                 }
             }
         }

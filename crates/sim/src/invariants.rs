@@ -27,7 +27,7 @@
 //!
 //! Compactors write every checkpoint and summary and do all thinning. A compactor that closes
 //! fails the run like an owner closing `Corrupt` (2) or `StoragePermanent` (10).
-use crate::scheduler::{Actor, Monitor};
+use crate::scheduler::{Actor, Damage, Monitor, ReadRecord};
 use crate::storage_model::StorageModel;
 use bytes::Bytes;
 use cambiumdb_core::conformance::{self, TraceEvent};
@@ -44,6 +44,7 @@ use cambiumdb_core::types::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoints;
+mod markers;
 mod trim;
 
 pub use checkpoints::checkpoints_at_start;
@@ -51,6 +52,7 @@ use checkpoints::{
     check_checkpoints_match_log, check_list_before_checkpoint_put, check_newest_checkpoint_present,
     check_skip_notices,
 };
+pub use markers::{damage_boundary, damage_candidates, markers_landed, Needed};
 pub use trim::junk_readers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,11 +106,31 @@ pub struct RunContext<'a> {
     pub per_step: Option<&'a InvariantViolation>,
     /// Every notice, with the owner slot that emitted it, in order.
     pub notices: &'a [(usize, Notice)],
+    /// When each of `notices` was emitted, parallel to it.
+    pub notice_times: &'a [Instant],
+    /// Every read the run's reader actors finished.
+    pub reads: &'a [ReadRecord],
+    /// What the damage phase did, if it ran. The final owner then opened on a damaged store.
+    pub damage: Option<&'a Damage>,
     /// The slot of the owner started on the finished log.
     pub final_slot: usize,
     /// When that owner started. The run was quiescent then, so every trace event starting at
     /// or after it is the final owner's.
     pub final_start: Instant,
+}
+
+impl RunContext<'_> {
+    /// The damage phase ran and `f`, the final owner, closed after it.
+    fn final_closed_by_damage(&self, f: &FinalOwner) -> bool {
+        self.damage.is_some() && f.phase == "closed"
+    }
+
+    /// Whether the final owner closed after the damage phase.
+    fn final_closed(&self) -> bool {
+        self.final_owner
+            .as_ref()
+            .is_some_and(|f| self.final_closed_by_damage(f))
+    }
 }
 
 pub struct FinalOwner<'a> {
@@ -193,6 +215,8 @@ pub struct Model {
     /// The largest `expiry_cutoff_ms` of any header so far. `outcomes` holds only ids at or
     /// above it.
     pub expiry_cutoff_ms: u64,
+    /// Every entry each path ever had, in log order, for [`Model::entries_at`].
+    pub versions: BTreeMap<Path, Vec<Entry>>,
 }
 
 impl Model {
@@ -205,7 +229,21 @@ impl Model {
             last_hash: [0; 32],
             max_epoch: Epoch(0),
             expiry_cutoff_ms: 0,
+            versions: BTreeMap::new(),
         }
+    }
+
+    /// The committed state at `seq`: each path's newest entry with a version at or below it.
+    pub fn entries_at(&self, seq: Seq) -> BTreeMap<Path, Entry> {
+        self.versions
+            .iter()
+            .filter_map(|(p, v)| {
+                v.iter()
+                    .rev()
+                    .find(|e| e.version <= seq)
+                    .map(|e| (p.clone(), e.clone()))
+            })
+            .collect()
     }
 
     fn state(&self, p: &Path) -> (Seq, bool) {
@@ -554,6 +592,11 @@ impl LogChecker {
                                 ),
                             );
                         }
+                        self.model
+                            .versions
+                            .entry(p.clone())
+                            .or_default()
+                            .push(entry.clone());
                         self.model.entries.insert(p, entry);
                     }
                     self.model
@@ -833,6 +876,27 @@ pub(crate) fn check_conformance(
     }
 }
 
+/// `trace` without what the damage phase changed: from its time on, every request for a
+/// damaged key and every List whose prefix covers one. (Their earlier requests are checked;
+/// a damaged key is also exempt from the Get check, as a corrupted one is.)
+fn without_damage(trace: &[TraceEvent], storage: &StorageModel, d: &Damage) -> Vec<TraceEvent> {
+    use cambiumdb_core::storage::StorageRequest;
+    let damaged = storage.damaged();
+    let touches = |e: &TraceEvent| match &e.req {
+        StorageRequest::List { prefix } => damaged
+            .keys()
+            .any(|k| k.as_str().starts_with(prefix.as_str())),
+        StorageRequest::PutIfAbsent { key, .. }
+        | StorageRequest::Get { key, .. }
+        | StorageRequest::Delete { key } => damaged.contains_key(key),
+    };
+    trace
+        .iter()
+        .filter(|e| e.start < d.at || !touches(e))
+        .cloned()
+        .collect()
+}
+
 /// Checks invariants 1-11 on a finished run (11 was judged per step; see [`LogChecker`]). See
 /// the module doc for the order.
 pub fn check_invariants(
@@ -852,35 +916,47 @@ pub fn check_invariants(
     }
     // 10: the storage model honoured the conformance properties, except on the keys its
     // checkpoint-damage fault corrupted on purpose.
-    check_conformance(trace, storage.corrupted())?;
+    match ctx.damage {
+        None => check_conformance(trace, storage.corrupted())?,
+        Some(d) => check_conformance(&without_damage(trace, storage, d), storage.corrupted())?,
+    }
     // 12, 13 and 15: what log retention deleted, and what owners put in the holes. Before the
     // closes: an owner that served on a fence in a hole may then close for another reason.
     trim::check_refills(storage, acks, trace, ctx)?;
     trim::check_kept_fences(storage, trace, ctx.ns)?;
     trim::check_deletes_witnessed(storage, trace, ctx)?;
-    // Honest storage never corrupts the log and never fails permanently.
-    for c in closed {
+    markers::check_deletes_covered(storage, trace, ctx)?;
+    if let Some(d) = ctx.damage {
+        markers::check_damage_target(storage, ctx.ns, d)?;
+    }
+    // 17: every restart, and every `HistoryTrimmed` close's evidence, is proven by a marker.
+    markers::check_restarts_proven(storage, ctx)?;
+    let capped = ctx
+        .notices
+        .iter()
+        .filter(|(_, n)| matches!(n, Notice::RestartCapReached { .. }))
+        .count();
+    // Honest storage never corrupts the log and never fails permanently. Only the final owner
+    // of a run whose damage phase ran, the last to close, may close `Corrupt`.
+    let mut trimmed = 0;
+    for (i, c) in closed.iter().enumerate() {
         match c {
             CloseReason::Fenced => {}
+            CloseReason::Corrupt(_) if ctx.damage.is_some() && i + 1 == closed.len() => {}
             CloseReason::Corrupt(m) => return fail(2, format!("an owner closed Corrupt: {m}")),
             CloseReason::StoragePermanent(m) => {
                 return fail(10, format!("an owner closed StoragePermanent: {m}"))
             }
-            // Only once log retention deleted a slot can recovery find history trimmed.
-            CloseReason::HistoryTrimmed => {
-                let ns_log = keys::log_prefix(ctx.ns);
-                if !storage
-                    .ever_deleted()
-                    .iter()
-                    .any(|k| k.as_str().starts_with(ns_log.as_str()))
-                {
-                    return fail(
-                        2,
-                        "an owner closed HistoryTrimmed, but no log slot was deleted".into(),
-                    );
-                }
-            }
+            CloseReason::HistoryTrimmed => trimmed += 1,
         }
+    }
+    if trimmed > capped {
+        return fail(
+            17,
+            format!(
+                "{trimmed} owner(s) closed HistoryTrimmed, {capped} with a RestartCapReached                  notice"
+            ),
+        );
     }
     // A compactor is never fenced: any close is a bug or a permanent storage error.
     if let Some(c) = ctx.compactor_closed.first() {
@@ -931,6 +1007,7 @@ pub fn check_invariants(
     if let Some(v) = checker.model_violation.take() {
         return Err(v);
     }
+    markers::check_reads(storage, ctx, checker.model())?;
     trim::check_live_resolves(storage, ctx, checker.model())?;
     check_resolution(acks, ctx, &checker)?;
     check_skip_notices(storage, trace, ctx)?;
@@ -1011,6 +1088,8 @@ fn recovery_targets(
                 .or_default()
                 .push(("the final owner".into(), f.index.to_checkpoint(ns)));
         }
+        // After the damage phase the final owner may close (2 allows it only `Corrupt`).
+        Some(f) if ctx.final_closed_by_damage(f) => {}
         Some(f) => {
             return fail(
                 5,
@@ -1134,6 +1213,10 @@ fn check_resolution(
     let Some(f) = &ctx.final_owner else {
         return fail(9, "no final owner to resolve outcomes".into());
     };
+    // A final owner that the damage closed has nothing to say.
+    if ctx.final_closed_by_damage(f) {
+        return Ok(());
+    }
     for op_id in &doubtful {
         // A final owner that has pruned the outcome has nothing to say about it.
         if op_id.unix_ms() < f.index.expiry_cutoff_ms() {

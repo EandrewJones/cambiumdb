@@ -23,6 +23,8 @@ fn cfg(seed: u64, ops: u32) -> SimConfig {
         max_steps: 1_000_000,
         compactors: CompactorSetup::none(),
         idle_tail_us: 0,
+        readers: 0,
+        damage: false,
     }
 }
 

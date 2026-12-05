@@ -22,6 +22,8 @@ fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
         max_steps: 1_000_000,
         compactors: CompactorSetup::none(),
         idle_tail_us: 0,
+        readers: 0,
+        damage: false,
     }
 }
 
@@ -333,8 +335,11 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     // its latency draw moved the shared random stream, and this seed now starts 2 owners,
     // not 4, and ends at 31 s, not 71 s. With the witness skipped (`SkipFenceWitness`) the
     // run is the one before.
-    assert_eq!(run.report.steps, 353);
-    assert_eq!(run.report.trace_len, 99);
+    // Trim markers then made retention-off thinning put its checkpoint marker before its
+    // deletes and delete it after (spec section 3.6.5), and the witness lists `trim/` instead
+    // of `ckpt/` ("steps 356, trace 101"): the two marker requests, and their draws.
+    assert_eq!(run.report.steps, 356);
+    assert_eq!(run.report.trace_len, 101);
 }
 
 mod storage_model_delete {

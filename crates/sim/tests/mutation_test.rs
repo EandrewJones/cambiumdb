@@ -270,7 +270,8 @@ fn landed_two_checkpoints(run: &real::RealRun) -> bool {
 fn catches_thinning_deletes_newest() {
     // Invariant 13a (id 13): a delete of a checkpoint with no higher one put before it, and the
     // newest that ever landed missing at the end. With the bug a pass deletes every listed
-    // checkpoint, the newest included.
+    // checkpoint, the newest included. Invariant 16 sees it first: the newest checkpoint is in
+    // `Needed(G)` (measured: 95/95, all 16).
     let c = run_mutated(
         Mutation::ThinningDeletesNewest,
         0..100,
@@ -280,7 +281,7 @@ fn catches_thinning_deletes_newest() {
     );
     assert!(c.eligible >= 60, "eligible {}", c.eligible);
     assert_eq!(c.caught, c.eligible);
-    assert_eq!(c.ids, vec![13]);
+    assert!(c.ids.iter().all(|id| [13, 16].contains(id)), "{:?}", c.ids);
 }
 
 /// Some checkpoint put by a compactor answered `Created` in the clean run.
@@ -438,15 +439,17 @@ fn trim_catches_gc_deletes_fences() {
 
 #[test]
 fn trim_catches_gc_ignores_pins() {
-    // A pass that forgets the floor's pins deletes a slot or blob holding a live value (14).
-    caught_by(Mutation::GcIgnoresPins, &[14]);
+    // A pass that forgets the floor's pins deletes a slot or blob holding a live value (14),
+    // which is in `Needed(G)` (16, which runs first).
+    caught_by(Mutation::GcIgnoresPins, &[14, 16]);
 }
 
 #[test]
 fn trim_catches_skip_fence_witness() {
     // An owner whose fence landed in a hole serves on it instead of restarting: its next
-    // segment is a batch put in or above the hole (12).
-    caught_by(Mutation::SkipFenceWitness, &[12]);
+    // segment is a batch put in or above the hole (12), or, with no batch after it, it serves
+    // a stale state below the log's end (5).
+    caught_by(Mutation::SkipFenceWitness, &[5, 12]);
 }
 
 #[test]
@@ -458,21 +461,62 @@ fn trim_catches_gc_uses_unsummarised_floor() {
     caught_by(Mutation::GcUsesUnsummarisedFloor, &[15]);
 }
 
-/// The genome the search found (finding F1), kept in the corpus for T28: a stale owner absorbs
-/// another stale owner's junk fence in a GC hole while fencing, and the next real slot does not
-/// chain onto it.
+#[test]
+fn trim_catches_skip_trim_marker() {
+    // A GC pass that deletes with no marker: the delete is uncovered (16), or a read or an
+    // open that met the deleted history finds no marker and reads `Corrupt` (17).
+    caught_by(Mutation::SkipTrimMarker, &[16, 17]);
+}
+
+#[test]
+fn trim_catches_delete_before_marker() {
+    // Deletes sent with the marker put start before the marker lands (16).
+    caught_by(Mutation::DeleteBeforeMarker, &[16]);
+}
+
+#[test]
+fn trim_catches_thinning_skips_marker() {
+    // The retention-off compactor of a mixed run thins without its checkpoint marker (16).
+    caught_by(Mutation::ThinningSkipsMarker, &[16]);
+}
+
+#[test]
+fn trim_catches_reader_ignores_marker() {
+    // A reader below the floor reads `Corrupt` on an honest store (17).
+    caught_by(Mutation::ReaderIgnoresMarker, &[17]);
+}
+
+#[test]
+fn trim_catches_reader_trimmed_above() {
+    // After the damage phase, a probe at a seq in [q_g, F_g) reads `Trimmed` (17).
+    caught_by(Mutation::ReaderTrimmedAbove, &[17]);
+}
+
+/// A corpus genome whose run reaches T28: a stale owner's replay reads another stale owner's
+/// junk fence in a GC hole, and the failure witness's `trim/` List restarts it.
 const JUNK_BREAK_GENOME: &str = include_str!("../corpus/0015.genome");
 
 #[test]
 fn trim_catches_break_closes_corrupt() {
-    // With the break witness the owner restarts and the run passes; without it the owner
-    // closes Corrupt on an honest store (2).
+    // With the failure witness the owner restarts on a marker above its suspect and the run
+    // passes; without it the owner closes Corrupt on an honest store (2), or, where the
+    // witness had restarted it, the marker witness is missing (17).
     let genome = cambiumdb_sim::genome::Genome::parse(JUNK_BREAK_GENOME).expect("parses");
     mutation::set(None);
-    genome.run().check().expect("the clean run passes");
+    let clean = genome.run();
+    clean.check().expect("the clean run passes");
+    assert!(
+        clean
+            .coverage()
+            .count(cambiumdb_core::coverage::Item::Transition(
+                cambiumdb_core::coverage::Transition::T28
+            ))
+            > 0,
+        "the genome no longer reaches T28"
+    );
     mutation::set(Some(Mutation::BreakClosesCorrupt));
     let mutated = genome.run();
     mutation::set(None);
     let v = mutated.check().expect_err("caught");
-    assert_eq!(v.id, 2, "{}", v.detail);
+    assert!([2, 17].contains(&v.id), "{}: {}", v.id, v.detail);
 }

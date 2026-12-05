@@ -5,7 +5,9 @@
 //! it cannot occur there. A sweep of at least [`GATE_MIN_SEEDS`] seeds fails when an expected
 //! item was never reached.
 use crate::real::FaultProfile;
-use cambiumdb_core::coverage::{CompactorTransition, Coverage, Item, SlotCase, Transition};
+use cambiumdb_core::coverage::{
+    CompactorTransition, Coverage, DamageItem, Item, ReaderItem, SlotCase, Transition,
+};
 use std::fmt::Write;
 
 /// The fewest seeds for which `run` applies the gate. Smaller sweeps print the table only.
@@ -26,7 +28,9 @@ use std::fmt::Write;
 /// witness List runs) is reached 19, 64 and 26 times, and T24 19, 109 and 29 (2026-12-04).
 /// The trim profile (`--faults trim`) reaches T27 77 times and T24 52, and the rarest GC item,
 /// C14, 9938 times; the other three configurations count as before it, seed for seed
-/// (2026-12-04).
+/// (2026-12-04). With trim markers (spec revision 3) T27 needs a history marker, so only the
+/// trim profile reaches it: 203 times, and 566 with `--zombie`; the rarest gated reader item,
+/// `reader:TrimmedByCheckpoint`, 15 and 15 (2026-12-05).
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.
@@ -55,10 +59,10 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
         ),
         (
             Item::Transition(Transition::T28),
-            "too rare to gate: the break witness restarts an owner whose replay read another \
+            "too rare to gate: the failure witness restarts an owner whose replay read another \
              stale owner's junk fence in a GC hole; no sweep configuration reaches it in \
-             seeds 0..10000 (only longer stalls do, as in corpus/0015.genome, which the corpus \
-             replay and the BreakClosesCorrupt mutation test run)",
+             seeds 0..10000 (only corpus genomes do, which the corpus replay and the \
+             BreakClosesCorrupt mutation test run)",
         ),
         (
             Item::Compactor(CompactorTransition::C11),
@@ -67,6 +71,18 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
         ),
     ];
     if faults == FaultProfile::Trim {
+        out.push((
+            Item::Transition(Transition::T29),
+            "too rare to gate: after a restart, every checkpoint at or above the restart floor \
+             fails to load while a GC pass raises the floor past them; seeds 0..10000 reach it \
+             0 times (corpus genomes do)",
+        ));
+        out.push((
+            Item::Reader(ReaderItem::Busy),
+            "too rare to gate: a state_at whose qualifying checkpoints change under all 3 \
+             attempts; seeds 0..10000 reach it 0 times (Retried, one changed re-list, is \
+             gated; corpus genomes reach Busy)",
+        ));
         out.push((
             Item::Compactor(CompactorTransition::C9),
             "too rare to gate: a lagging compactor notified of a slot that the other \
@@ -88,6 +104,23 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
             out.push((
                 Item::Compactor(c),
                 "only the trim profile turns log retention on, so no garbage collection runs",
+            ));
+        }
+        for r in ReaderItem::ALL {
+            out.push((Item::Reader(r), "only the trim profile runs reader actors"));
+        }
+        for d in DamageItem::ALL {
+            out.push((
+                Item::Damage(d),
+                "only the trim profile runs the damage phase",
+            ));
+        }
+        for t in [Transition::T27, Transition::T29] {
+            out.push((
+                Item::Transition(t),
+                "a restart needs a history marker above the suspect slot, and only the trim \
+                 profile turns on log retention, whose GC passes write them (spec section \
+                 3.6.7: without one the fence witness never restarts)",
             ));
         }
     }

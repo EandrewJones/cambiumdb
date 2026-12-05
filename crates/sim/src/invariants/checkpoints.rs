@@ -4,7 +4,7 @@
 //! never deleted.
 use super::{fail, landed_bytes, read_log, violation, InvariantViolation, RunContext};
 use crate::scheduler::Actor;
-use crate::storage_model::StorageModel;
+use crate::storage_model::{DamageKind, StorageModel};
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_summary, segment_hash};
 use cambiumdb_core::index::Index;
@@ -159,6 +159,13 @@ pub(super) fn check_skip_notices(
                 })
         })
     };
+    // The damage phase may remove a checkpoint: the final owner finds it missing.
+    let removed_by_damage = |s: SegNo| {
+        storage
+            .damaged()
+            .keys()
+            .any(|k| ckpt_segment(k) == Some(s.0))
+    };
     let mut final_skips = Vec::new();
     for (slot, notice) in ctx.notices {
         let Notice::CheckpointSkipped {
@@ -171,7 +178,10 @@ pub(super) fn check_skip_notices(
         };
         let excused = match kind {
             SkipKind::Damaged => damaged(*segment),
-            SkipKind::Missing => *slot != ctx.final_slot && deleted_before_empty_get(*segment),
+            SkipKind::Missing => {
+                (*slot != ctx.final_slot && deleted_before_empty_get(*segment))
+                    || removed_by_damage(*segment)
+            }
         };
         if !excused {
             return fail(
@@ -206,11 +216,19 @@ pub(super) fn check_skip_notices(
             );
         }
     }
+    // A checkpoint the damage phase removed is not listed, so the final owner never meets it.
+    let removed = |s: &SegNo| {
+        ctx.damage.is_some_and(
+            |d| matches!(&d.target, Some((k, DamageKind::Remove)) if ckpt_segment(k) == Some(s.0)),
+        )
+    };
     let expected: Vec<SegNo> = checkpoints_at_start(storage, trace, ctx.ns, ctx.final_start)
         .into_iter()
+        .filter(|s| !removed(s))
         .take_while(|s| damaged(*s))
         .collect();
-    if final_skips != expected {
+    // A final owner the damage closed may have stopped anywhere.
+    if final_skips != expected && !ctx.final_closed() {
         return fail(
             5,
             format!(
@@ -450,6 +468,9 @@ mod tests {
             hit_step_cap: false,
             per_step: None,
             notices: &notices,
+            notice_times: &[],
+            reads: &[],
+            damage: None,
             final_slot: 0,
             final_start: Instant(0),
         };
@@ -493,6 +514,9 @@ mod tests {
             hit_step_cap: false,
             per_step: None,
             notices: &notices,
+            notice_times: &[],
+            reads: &[],
+            damage: None,
             final_slot: 1,
             final_start: Instant(1_000),
         };
@@ -534,6 +558,9 @@ mod tests {
             hit_step_cap: false,
             per_step: None,
             notices: &[],
+            notice_times: &[],
+            reads: &[],
+            damage: None,
             final_slot: 1,
             final_start: Instant(1_000),
         };
@@ -593,6 +620,9 @@ mod tests {
             hit_step_cap: false,
             per_step: None,
             notices: &[],
+            notice_times: &[],
+            reads: &[],
+            damage: None,
             final_slot: 0,
             final_start: Instant(0),
         };

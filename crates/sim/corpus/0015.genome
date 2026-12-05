@@ -1,16 +1,18 @@
-# Kept by hand, not by the trim: the genome whose search found the break witness's case
-# (T28, ruling R39), a stale owner absorbing another's junk fence in a GC hole.
-seed = 15212468561087560978
-latency = seaweedfs-local
+# T28: a stale owner's replay reads another stale owner's junk fence in a GC hole, and the
+# failure witness's trim/ List restarts it (found by a random trim-genome search, Task 32).
+seed = 9857831396839976686
+latency = s3-express
 profile = trim
-clients = 5
-ops = 292
-paths = 22
+clients = 8
+ops = 83
+paths = 18
 zombie = true
-crash_rate = 0.0001775642359431733
-pause_rate = 0.004676824769334476
-put_lands_but_ambiguous = 0.028241917632550087
-put_ambiguous_not_landed = 0.029560353576478227
-transient = 0.06434727503928737
-stall = 0.08617490244285347
-corrupt_checkpoint = 0.08395915402538516
+crash_rate = 0.0014191043398375932
+pause_rate = 0.018084797738870936
+put_lands_but_ambiguous = 0.0440195191265924
+put_ambiguous_not_landed = 0.057366738099329254
+transient = 0.04201641793130374
+stall = 0.09249985984307346
+corrupt_checkpoint = 0.0542784246176814
+damage = false
+mixed_compactor = false
