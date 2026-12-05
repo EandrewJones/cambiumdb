@@ -105,7 +105,9 @@ pub enum Classification {
 /// absence from a later listing proves it was deleted. An earlier listing can lack it because
 /// it was not written yet (a lagging compactor's older checkpoint, then its GC floor).
 /// `StateReader` therefore classifies with its re-list first and, only when that gives
-/// clause 2, lists `ckpt/` once more and classifies again with the new listing.
+/// clause 2, lists `ckpt/` once more and classifies again with the new listing; if that
+/// listing's qualifying checkpoints differ from the re-list's, it retries instead (or is
+/// `Busy` once its attempts are spent: ruling R60).
 pub fn classify(
     seq: Seq,
     markers: Markers,
@@ -345,6 +347,31 @@ impl StateReader {
         }
     }
 
+    /// The confirming listing (ruling R58). When its qualifying checkpoints differ from the
+    /// re-list's, the read had other checkpoints to try (a lagging compactor wrote an older
+    /// one after the re-list): that counts as a changed listing, so the read retries while
+    /// attempts remain and is otherwise `Busy`, never classified on it (ruling R60).
+    fn on_confirm(
+        &mut self,
+        failure: String,
+        busy: bool,
+        markers: Markers,
+        confirmed: Vec<(SegNo, Seq)>,
+    ) {
+        let changed = qualifying(&confirmed, self.seq) != qualifying(&self.listing, self.seq);
+        self.listing = confirmed;
+        if changed && self.attempts < READ_ATTEMPTS {
+            self.coverage.record_reader(ReaderItem::Retried);
+            return self.start_attempt();
+        }
+        let c = if changed {
+            Classification::Busy
+        } else {
+            classify(self.seq, markers, Some(&self.listing), busy)
+        };
+        self.classified(c, failure);
+    }
+
     fn classified(&mut self, c: Classification, failure: String) {
         record(&mut self.coverage, c);
         let failure = if self.skipped.is_empty() {
@@ -438,11 +465,7 @@ impl Reader for StateReader {
                     markers,
                 },
                 StorageResponse::List(Ok(listed)),
-            ) => {
-                self.listing = parse_listing(&listed);
-                let c = classify(self.seq, markers, Some(&self.listing), busy);
-                self.classified(c, failure);
-            }
+            ) => self.on_confirm(failure, busy, markers, parse_listing(&listed)),
             _ => self.finish(Err(mismatched())),
         }
     }

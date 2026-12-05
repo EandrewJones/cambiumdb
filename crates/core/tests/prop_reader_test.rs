@@ -147,6 +147,9 @@ enum Pass {
     /// A lagging compactor's GC: like `Gc`, with its floor at a listed checkpoint strictly
     /// below the largest history marker's, so it writes a lower marker (spec section 3.6.3).
     LaggingGc(u8),
+    /// A lagging compactor writes a checkpoint at the `n`-th slot (mod count) below the newest
+    /// listed checkpoint that has none, then floors its GC there, marker first (re-review N1).
+    LaggingCheckpoint(u8),
     /// Retention-off thinning cut at the `n`-th listed checkpoint (mod count) that is not the
     /// newest: the checkpoint marker, then the checkpoints below the cut.
     Thin(u8),
@@ -157,6 +160,7 @@ fn pass() -> impl Strategy<Value = Pass> {
         (1u8..4).prop_map(Pass::Checkpoint),
         any::<u8>().prop_map(Pass::Gc),
         any::<u8>().prop_map(Pass::LaggingGc),
+        any::<u8>().prop_map(Pass::LaggingCheckpoint),
         any::<u8>().prop_map(Pass::Thin),
     ]
 }
@@ -258,22 +262,25 @@ impl World {
                 if candidates.is_empty() {
                     return vec![];
                 }
-                let (f, q) = *candidates[pick as usize % candidates.len()];
-                let pins: Vec<SegNo> = self.index_through(f.0).pinned_segments().collect();
-                let mut steps = vec![Step::Put(keys::trim(&ns(), f, q))];
-                for s in 2..f.0 {
-                    if !pins.contains(&SegNo(s)) {
-                        steps.push(Step::Delete(keys::log(&ns(), SegNo(s))));
-                    }
+                let floor = *candidates[pick as usize % candidates.len()];
+                self.gc_steps(&ckpts, floor)
+            }
+            Pass::LaggingCheckpoint(pick) => {
+                // A slot below the newest checkpoint that has none: a lagging compactor
+                // writes it there, then floors its GC at it.
+                let Some(&(newest, _)) = ckpts.last() else {
+                    return vec![];
+                };
+                let free: Vec<u64> = (1..newest.0)
+                    .filter(|s| !ckpts.iter().any(|c| c.0 .0 == *s))
+                    .collect();
+                if free.is_empty() {
+                    return vec![];
                 }
-                let deleted: Vec<_> = ckpts.iter().filter(|c| **c < (f, q)).copied().collect();
-                for &(s, cq) in &deleted {
-                    steps.push(Step::Delete(keys::ckpt(&ns(), s, cq)));
-                }
-                for &(s, cq) in &deleted {
-                    steps.push(Step::Delete(keys::trim(&ns(), s, cq)));
-                    steps.push(Step::Delete(keys::trim_ckpt(&ns(), s, cq)));
-                }
+                let s = free[pick as usize % free.len()];
+                let floor = (SegNo(s), self.q(s));
+                let mut steps = vec![Step::Put(keys::ckpt(&ns(), floor.0, floor.1))];
+                steps.extend(self.gc_steps(&ckpts, floor));
                 steps
             }
             Pass::Thin(pick) => {
@@ -293,6 +300,28 @@ impl World {
                 steps
             }
         }
+    }
+
+    /// A GC pass at `floor` given the listing `ckpts`: the marker, then the log below the
+    /// floor except its pins and slot 1 (the epoch start), the checkpoints below it, and last
+    /// those checkpoints' markers (spec section 3.6.4).
+    fn gc_steps(&self, ckpts: &[(SegNo, Seq)], (f, q): (SegNo, Seq)) -> Vec<Step> {
+        let pins: Vec<SegNo> = self.index_through(f.0).pinned_segments().collect();
+        let mut steps = vec![Step::Put(keys::trim(&ns(), f, q))];
+        for s in 2..f.0 {
+            if !pins.contains(&SegNo(s)) {
+                steps.push(Step::Delete(keys::log(&ns(), SegNo(s))));
+            }
+        }
+        let deleted: Vec<_> = ckpts.iter().filter(|c| **c < (f, q)).copied().collect();
+        for &(s, cq) in &deleted {
+            steps.push(Step::Delete(keys::ckpt(&ns(), s, cq)));
+        }
+        for &(s, cq) in &deleted {
+            steps.push(Step::Delete(keys::trim(&ns(), s, cq)));
+            steps.push(Step::Delete(keys::trim_ckpt(&ns(), s, cq)));
+        }
+        steps
     }
 
     fn apply(&mut self, step: Step) {
@@ -318,7 +347,8 @@ fn segments() -> impl Strategy<Value = Vec<Vec<u8>>> {
 
 /// One interleaving: a log, its first checkpoints, two compactors' passes (their steps
 /// interleave), how many compactor steps run before the read starts, which of the reader
-/// (0) and the two compactors (1, 2) steps next, and the read's seq.
+/// (0) and the two compactors (1, 2: one step; 3, 4: a whole pass) steps next, and the read's
+/// seq.
 type Case = (
     Vec<Vec<u8>>,
     Vec<usize>,
@@ -337,7 +367,7 @@ fn case() -> impl Strategy<Value = Case> {
             proptest::collection::vec(pass(), 0..8),
         ],
         0usize..40,
-        proptest::collection::vec(0u8..3, 0..100),
+        proptest::collection::vec(0u8..5, 0..100),
         any::<u64>(),
     )
 }
@@ -361,15 +391,21 @@ fn interleave(
         .collect();
     let mut schedule = (0..head).map(|i| 1 + (i % 2) as u8).chain(schedule);
     let out = loop {
-        // 1 or 2: one step of that compactor; 0 (or the schedule ran out): one reader step.
-        if let Some(c @ 1..=2) = schedule.next() {
-            let (passes, steps) = &mut compactors[usize::from(c - 1)];
+        // 1 or 2: one step of that compactor; 3 or 4: the rest of its pass (or the next whole
+        // pass), between two reader requests; 0 (or the schedule ran out): one reader step.
+        if let Some(c @ 1..=4) = schedule.next() {
+            let (passes, steps) = &mut compactors[usize::from((c - 1) % 2)];
             if steps.is_empty() {
                 if let Some(p) = passes.pop_front() {
                     *steps = w.plan(p).into();
                 }
             }
-            if let Some(s) = steps.pop_front() {
+            let n = if c <= 2 {
+                steps.len().min(1)
+            } else {
+                steps.len()
+            };
+            for s in steps.drain(..n) {
                 w.apply(s);
             }
             continue;
@@ -404,6 +440,84 @@ proptest! {
     fn reader_never_corrupt_on_honest_store(c in case()) {
         let (out, _) = interleave(c)?;
         if let Err(e) = out {
+            prop_assert!(
+                matches!(e, ReadFailure::Trimmed { .. } | ReadFailure::Busy { .. }),
+                "honest store read {:?}",
+                e
+            );
+        }
+    }
+}
+
+/// Re-review N1 (ruling R60), aimed: GC and thinning run first, the read starts, and just
+/// before its `trim/` List a lagging compactor writes a checkpoint below the newest and floors
+/// its GC there. Returns the read's result; fails when an `Ok` differs from the untouched
+/// store's state.
+fn lagging_race(
+    segments: &[Vec<u8>],
+    ckpts: &[usize],
+    (gc, thin, lag): (u8, u8, u8),
+    seq_pick: u64,
+) -> Result<Result<(), ReadFailure>, TestCaseError> {
+    let mut w = World::new(segments, ckpts);
+    let last = w.q(w.log.len() as u64);
+    let seq = Seq(seq_pick % (last.0 + 1));
+    let want = drive_alone(&w.store, seq, last);
+    for pass in [Pass::Gc(gc), Pass::Thin(thin)] {
+        for step in w.plan(pass) {
+            w.apply(step);
+        }
+    }
+    let mut reader = StateReader::new(&ns(), seq, last);
+    let mut raced = false;
+    let out = loop {
+        match reader.poll() {
+            ReaderStep::Request(req) => {
+                if !raced
+                    && matches!(&req, StorageRequest::List { prefix } if *prefix == keys::trim_prefix(&ns()))
+                {
+                    raced = true;
+                    for step in w.plan(Pass::LaggingCheckpoint(lag)) {
+                        w.apply(step);
+                    }
+                }
+                let resp = exec(&mut w.store, &req);
+                reader.answer(resp);
+            }
+            ReaderStep::Done(out) => break out,
+        }
+    };
+    Ok(match out {
+        Ok(index) => {
+            prop_assert_eq!(index.last_seq(), want.last_seq());
+            prop_assert_eq!(
+                index.to_checkpoint(&ns()).entries,
+                want.to_checkpoint(&ns()).entries
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    })
+}
+
+/// A log, its first checkpoints, the picks of the GC, thinning and lagging passes, and the
+/// read's seq.
+type RaceCase = (Vec<Vec<u8>>, Vec<usize>, (u8, u8, u8), u64);
+
+fn race_case() -> impl Strategy<Value = RaceCase> {
+    (
+        segments(),
+        proptest::collection::vec(any::<usize>(), 2..6),
+        (any::<u8>(), any::<u8>(), any::<u8>()),
+        any::<u64>(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+    #[test]
+    fn lagging_checkpoint_race_never_corrupt((segments, ckpts, picks, seq) in race_case()) {
+        if let Err(e) = lagging_race(&segments, &ckpts, picks, seq)? {
             prop_assert!(
                 matches!(e, ReadFailure::Trimmed { .. } | ReadFailure::Busy { .. }),
                 "honest store read {:?}",
