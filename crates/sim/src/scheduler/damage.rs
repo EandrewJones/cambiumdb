@@ -33,7 +33,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         self.stop_compactors();
         let ns = self.compactor_setup.namespace.clone();
         let now = self.now;
-        let boundary = damage_boundary(&self.storage, &ns, now);
+        let boundary = damage_boundary(&self.storage, now);
         let candidates = damage_candidates(&self.storage, &ns, now);
         let target = (!candidates.is_empty()).then(|| {
             let (key, removable) = self.pick_target(&ns, &candidates);

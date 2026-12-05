@@ -86,7 +86,10 @@ pub enum OpenError {
     #[error("no readable checkpoint covers the trimmed history")]
     HistoryTrimmed,
     /// The engine's configuration is invalid (`EngineConfig::validate`, checked when the
-    /// engine was built).
+    /// engine was built), or disagrees with the namespace's: its compactor runs log retention
+    /// where the namespace was created without it, or the reverse (an engine with no
+    /// compactor counts as off). Whether a namespace runs log retention is fixed at its first
+    /// open (spec section 3.6.11); nothing was written.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     /// The driver stopped before recovery finished (a panic in the owner or the backend).
@@ -130,7 +133,7 @@ pub enum ReadError {
     BeyondLastSeq { requested: Seq, last: Seq },
     /// Log retention deliberately deleted history this read needed. `oldest` is the
     /// `last_seq` of the largest trim marker that proves it: reads at or above it do not meet
-    /// that trim. Exact for any reader, whatever its own `log_retention`: the marker is put
+    /// that trim. Exact for any reader, whatever its own `keep_checkpoints`: the marker is put
     /// before anything below it is deleted, and the reader lists markers only after its read
     /// failed. A snapshot the floor overtook, or a stale owner's live read, gets it too.
     #[error("history before seq {oldest:?} was trimmed by log retention")]
@@ -379,7 +382,8 @@ pub struct EngineConfig {
     pub owner: OwnerConfig,
     /// The per-namespace compactor knobs: the checkpoint trigger and thinning, the fallback
     /// poll. Documented on [`CompactorConfig`]. `None` runs no compactor, so nothing writes
-    /// checkpoints and every open replays the whole log.
+    /// checkpoints and every open replays the whole log; it counts as log retention off, which
+    /// must match the namespace's (fixed at its creation, spec section 3.6.11).
     ///
     /// Default: `Some(CompactorConfig::default())`.
     pub compactor: Option<CompactorConfig>,

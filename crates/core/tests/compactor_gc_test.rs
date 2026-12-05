@@ -276,9 +276,8 @@ fn gc_trims_below_floor_keeps_fences_and_pins() {
     );
     assert_eq!(live_bytes, 1 + (1 << 20), "\"a\" and blob 2");
     let deleted: u64 = passes.iter().map(|p| p.1).sum();
-    // The absent keys, plus the checkpoint markers of ckpt/2, 4 and 6, which never existed
-    // (deleting a missing key counts too).
-    assert_eq!(deleted, absent.len() as u64 + 3);
+    // The absent keys: the markers of the deleted checkpoints were previous floors' markers.
+    assert_eq!(deleted, absent.len() as u64);
 }
 
 #[test]
@@ -464,13 +463,18 @@ fn no_log_retention_no_log_deletes() {
         .collect();
     assert!(!deletes.is_empty(), "thinning still deletes checkpoints");
     for k in deletes {
-        let checkpoint_marker =
-            keys::parse_trim(k).is_some_and(|(_, _, kind)| kind == keys::MarkerKind::Checkpoint);
         assert!(
-            k.as_str().contains("/ckpt/") || k.as_str().contains("/sum/") || checkpoint_marker,
+            k.as_str().contains("/ckpt/") || k.as_str().contains("/sum/"),
             "{k:?}"
         );
     }
+    assert!(
+        !h.issued
+            .iter()
+            .any(|r| matches!(r, StorageRequest::PutIfAbsent { key, .. }
+                if key.as_str().contains("/trim/"))),
+        "no marker without log retention"
+    );
     assert!(gc_passes(&h.notices).is_empty());
     assert!(!h.issued.iter().any(is_log_list));
     for s in 1..=8 {
@@ -503,18 +507,17 @@ fn witnessed(objects: &BTreeMap<Key, Bytes>, s: u64) -> bool {
         .any(|(c, q)| c.0 > s && objects.contains_key(&keys::sum(&ns(), c, q)))
 }
 
-/// Whether a stored history marker covers `key` (spec section 3.6.1): log slots below its
-/// floor, blobs at or below it, checkpoints, summaries and markers below its pair. A marker is
-/// deleted only after a higher one is confirmed, so the largest stored one covers the most.
+/// Whether a stored marker covers `key` (spec section 3.6.1): log slots below its floor, blobs
+/// at or below it, checkpoints, summaries and markers below its pair. A marker is deleted only
+/// after a higher one is confirmed, so the largest stored one covers the most.
 fn covered(objects: &BTreeMap<Key, Bytes>, key: &Key) -> bool {
     let Some((f, q)) =
-        cambiumdb_core::retention::largest_markers(&objects.keys().cloned().collect::<Vec<_>>())
-            .history
+        cambiumdb_core::retention::largest_marker(&objects.keys().cloned().collect::<Vec<_>>())
     else {
         return false;
     };
-    if let Some((s, sq, _)) = keys::parse_trim(key) {
-        (s, sq) < (f, q)
+    if let Some(m) = keys::parse_trim(key) {
+        m < (f, q)
     } else if let Some(c) = keys::parse_ckpt(key).or_else(|| keys::parse_sum(key)) {
         c < (f, q)
     } else if let Some((s, _)) = keys::parse_blob(key) {
@@ -754,8 +757,7 @@ fn race(seed: u64) -> bool {
 // ---- trim markers (spec section 3.6) -------------------------------------------------------
 
 fn is_marker_put(r: &StorageRequest) -> bool {
-    matches!(r, StorageRequest::PutIfAbsent { key, .. }
-        if keys::parse_trim(key).is_some_and(|(_, _, k)| k == keys::MarkerKind::History))
+    matches!(r, StorageRequest::PutIfAbsent { key, .. } if keys::parse_trim(key).is_some())
 }
 
 fn is_delete(r: &StorageRequest) -> bool {
@@ -951,8 +953,8 @@ fn gc_deletes_old_markers_last() {
             .iter()
             .map(|&i| deletes[i].clone())
             .collect::<Vec<_>>(),
-        vec![marker(2), keys::trim_ckpt(&ns(), SegNo(2), Seq(2))],
-        "the previous floor's markers, with no listing"
+        vec![marker(2)],
+        "the previous floor's marker, with no listing"
     );
     assert!(markers.iter().all(|&i| i > last_sum), "{deletes:?}");
     assert_eq!(
@@ -969,11 +971,8 @@ fn gc_sweep_lists_trim_and_deletes_markers_below_floor() {
     let log = log_of(4);
     // Left by earlier passes (a crash between a pass's deletes and its marker deletes), and a
     // racing compactor's higher marker.
-    let low = [
-        keys::trim(&ns(), SegNo(1), Seq(1)),
-        keys::trim_ckpt(&ns(), SegNo(1), Seq(1)),
-    ];
-    let high = [marker(40), keys::trim_ckpt(&ns(), SegNo(40), Seq(40))];
+    let low = [keys::trim(&ns(), SegNo(1), Seq(1))];
+    let high = [marker(40)];
     for k in low.iter().chain(&high) {
         h.objects.insert(k.clone(), Bytes::new());
     }
@@ -1016,11 +1015,6 @@ fn thinning_skipped_with_log_retention() {
             _ => {}
         }
     }
-    assert!(!h
-        .issued
-        .iter()
-        .any(|r| matches!(r, StorageRequest::PutIfAbsent { key, .. }
-        if keys::parse_trim(key).is_some_and(|(_, _, k)| k == keys::MarkerKind::Checkpoint))));
     // The same checkpoints are gone, by GC.
     assert_eq!(ckpts_left(&h), vec![8]);
     assert_eq!(summaries_left(&h), vec![8]);

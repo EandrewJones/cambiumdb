@@ -306,19 +306,13 @@ impl Harness {
     }
 
     /// The checkpoint numbers deleted, ascending; panics on a delete of anything but a
-    /// checkpoint, a summary or a checkpoint marker.
+    /// checkpoint or a summary.
     pub fn deleted(&self) -> Vec<u64> {
         let mut out: Vec<u64> = self
             .issued
             .iter()
             .filter_map(|r| match r {
                 StorageRequest::Delete { key } if key.as_str().contains("/sum/") => None,
-                StorageRequest::Delete { key }
-                    if keys::parse_trim(key)
-                        .is_some_and(|(_, _, k)| k == keys::MarkerKind::Checkpoint) =>
-                {
-                    None
-                }
                 StorageRequest::Delete { key } => {
                     assert!(key.as_str().contains("/ckpt/"), "deleted {key:?}");
                     keys::parse_ckpt(key).map(|(s, _)| s.0)
@@ -358,11 +352,6 @@ pub fn sha(b: &[u8]) -> [u8; 32] {
 /// `last_seq` is `s`.
 pub fn ckpt_key(s: u64) -> Key {
     keys::ckpt(&ns(), SegNo(s), Seq(s))
-}
-
-/// The checkpoint marker of `ckpt_key(s)`.
-pub fn ckpt_marker(s: u64) -> Key {
-    keys::trim_ckpt(&ns(), SegNo(s), Seq(s))
 }
 
 pub fn sum_key(log: &[Built], s: u64) -> Key {

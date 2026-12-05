@@ -475,12 +475,6 @@ fn trim_catches_delete_before_marker() {
 }
 
 #[test]
-fn trim_catches_thinning_skips_marker() {
-    // The retention-off compactor of a mixed run thins without its checkpoint marker (16).
-    caught_by(Mutation::ThinningSkipsMarker, &[16]);
-}
-
-#[test]
 fn trim_catches_reader_ignores_marker() {
     // A reader below the floor reads `Corrupt` on an honest store (17).
     caught_by(Mutation::ReaderIgnoresMarker, &[17]);

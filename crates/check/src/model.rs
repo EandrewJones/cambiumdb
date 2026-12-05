@@ -24,7 +24,7 @@ use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMachine};
 use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader};
 use cambiumdb_core::retention::{
-    choose_floor, eligible_newest_first, largest_markers, plan_range, plan_sweep,
+    choose_floor, eligible_newest_first, largest_marker, plan_range, plan_sweep,
     prefixes_at_or_below, LogRetention,
 };
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
@@ -659,7 +659,7 @@ impl State {
 
     /// G: the largest stored history marker, as a `trim/` List would show it.
     pub(crate) fn history_marker(&self) -> Option<(SegNo, Seq)> {
-        largest_markers(&self.list(&keys::trim_prefix(&namespace()))).history
+        largest_marker(&self.list(&keys::trim_prefix(&namespace())))
     }
 
     /// The history marker of the last planned GC pass: `trim/F-q` for its floor.
@@ -679,7 +679,7 @@ impl State {
     /// The stored keys of `Needed(G)` for history marker `g` (spec section 3.6.1): log slots at
     /// or above `F_g`, the floor's pinned segments and epoch starts below it, the floor
     /// checkpoint and its summary, the newest checkpoint, the marker, and every `epoch/`
-    /// object (the model has no blobs and no checkpoint markers). `None` if the floor
+    /// object (the model has no blobs). `None` if the floor
     /// checkpoint is not stored, so its pins are unknown.
     pub(crate) fn needed(&self, g: (SegNo, Seq)) -> Option<BTreeSet<Key>> {
         let ns = namespace();
@@ -770,8 +770,7 @@ impl State {
     /// A `Read` at `seq` (spec section 3.6.10): with G the largest stored history marker, at or
     /// above `q_g` the read is the history's state or, after a damage, `Corrupt`; below it,
     /// the history's state or `Trimmed { oldest: q_g }`. No `Busy`: the read is atomic, so
-    /// its listings never change under it. The model has no checkpoint markers (no
-    /// retention-off thinner beside GC), so clause 2 never applies and the boundary is `q_g`.
+    /// its listings never change under it.
     fn judge_read(&mut self, seq: Seq) {
         let Some(g) = self.history_marker() else {
             return;
@@ -973,8 +972,8 @@ thread_local! {
     static LOG_PREFIX: Key = keys::log_prefix(&namespace());
 }
 
-/// History marker `g = (F, q)` covers `key` (spec section 3.6.1): log slots below `F`, blobs at
-/// slots up to `F`, and checkpoints, summaries and markers of either kind below `(F, q)`.
+/// Marker `g = (F, q)` covers `key` (spec section 3.6.1): log slots below `F`, blobs at slots up
+/// to `F`, and checkpoints, summaries and markers below `(F, q)`.
 fn covered_by(key: &Key, g: (SegNo, Seq)) -> bool {
     if is_log(key) {
         return keys::parse_number(key).is_some_and(|n| n < g.0 .0);
@@ -984,7 +983,7 @@ fn covered_by(key: &Key, g: (SegNo, Seq)) -> bool {
     }
     keys::parse_ckpt(key)
         .or_else(|| keys::parse_sum(key))
-        .or_else(|| keys::parse_trim(key).map(|(s, q, _)| (s, q)))
+        .or_else(|| keys::parse_trim(key))
         .is_some_and(|c| c < g)
 }
 

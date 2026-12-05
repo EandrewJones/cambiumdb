@@ -9,8 +9,8 @@
 //!   value of it at the same seq (a snapshot read).
 //! - **Faults.** Requests draw latency and faults like any other; a `Transient` answer is sent
 //!   again (the caller's own retry) and never reaches the reader.
-//! - **Their own random stream.** Readers, the mixed compactor's start and the damage phase draw
-//!   from `Sim::extra_rng`, never from the main stream, and a reader's step draws no crash or
+//! - **Their own random stream.** Readers and the damage phase draw from `Sim::extra_rng`, never
+//!   from the main stream, and a reader's step draws no crash or
 //!   pause: a run's owners, compactors and faults draw the same numbers with or without them.
 use super::{Actor, EventKind, Sim};
 use crate::faults::Fault;
@@ -54,8 +54,6 @@ pub struct ReadRecord {
     pub result: Result<ReadValue, ReadFailure>,
     /// When its last `trim/` List was answered, if it listed one.
     pub trim_listed: Option<Instant>,
-    /// When its last `ckpt/` List was answered, if it listed one.
-    pub ckpt_listed: Option<Instant>,
     pub coverage: Coverage,
 }
 
@@ -77,7 +75,6 @@ pub(super) struct ReaderSlot {
     /// After a `state_at` that succeeds, read one of its values.
     snapshot: bool,
     trim_listed: Option<Instant>,
-    ckpt_listed: Option<Instant>,
 }
 
 /// Readers choose a seq among the newest this many half the time.
@@ -127,7 +124,6 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             started: self.now,
             snapshot,
             trim_listed: None,
-            ckpt_listed: None,
         });
         self.drive_reader(reader);
     }
@@ -208,8 +204,6 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         if let Some(p) = listed {
             if p == keys::trim_prefix(ns) {
                 slot.trim_listed = Some(self.now);
-            } else if p == keys::ckpt_prefix(ns) {
-                slot.ckpt_listed = Some(self.now);
             }
         }
         match slot.active.as_mut() {
@@ -268,14 +262,12 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             finished: self.now,
             result,
             trim_listed: slot.trim_listed,
-            ckpt_listed: slot.ckpt_listed,
             coverage,
         });
         let more = next.is_some();
         if more {
             slot.started = self.now;
             slot.trim_listed = None;
-            slot.ckpt_listed = None;
         }
         slot.active = next;
         more

@@ -22,8 +22,7 @@
 //!   idle, and the tail reaches past every checkpoint known to exist, it emits `WantGrant`.
 //! - **Writing** (module `write`) follows a build that finds the trigger due: encode, verify
 //!   the encoding, List `ckpt/` (reload instead if one at or above ours exists), put, read
-//!   back, put the summary, thin (log retention off only, after a checkpoint marker), then
-//!   `Released`.
+//!   back, put the summary, thin (log retention off only), then `Released`.
 //! - **Garbage collection** (module `gc`) follows a finished write when `log_retention` is
 //!   set: choose a summary-witnessed floor, confirm its trim marker, and delete what is below
 //!   it.
@@ -124,6 +123,12 @@ pub struct CompactorConfig {
     /// Log retention: delete history below a summary-witnessed floor, keeping at least
     /// `keep_checkpoints` eligible checkpoints (spec section 3.1). `None` deletes no log
     /// segment and no blob; only thinning deletes checkpoints.
+    ///
+    /// **Fixed at the namespace's creation** (spec section 3.6.11): whether it is on is
+    /// recorded at a namespace's first open, and an open (so a compactor) with it the other
+    /// way fails `InvalidConfig`. `keep_checkpoints` may differ between engines; the smallest
+    /// decides how much history is kept. Switching a namespace on or off is not supported
+    /// yet (a migration is a follow-up).
     ///
     /// Default: `None`. Safe range: `keep_checkpoints` 2 to 10; 0 is rejected by
     /// [`CompactorConfig::validate`].

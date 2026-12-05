@@ -7,35 +7,32 @@
 //! # The rule
 //!
 //! A read that fails (a missing object, a failed check, a broken hash chain) lists `trim/` once
-//! and classifies by the largest history marker `G = (F_g, q_g)` and the largest checkpoint
-//! marker `K = (F_k, q_k)` of that one listing ([`classify`]):
+//! and classifies by the largest marker `G = (F_g, q_g)` of that one listing ([`classify`]):
 //!
 //! 1. `seq < q_g`: `Trimmed { oldest: q_g }`: history below the floor was deliberately deleted;
-//! 2. else, the floor checkpoint `ckpt/F_g-q_g` is not in the reader's last `ckpt/` listing
-//!    and `seq < q_k`: thinning deliberately deleted it (spec section 3.6.5),
-//!    `Trimmed { oldest: q_k }` (`state_at` only; thinning never deletes values);
-//! 3. else, if every re-list of a `state_at` differed from the listing its attempt used:
+//! 2. else, if every re-list of a `state_at` differed from the listing its attempt used:
 //!    `Busy` (checkpoints changed faster than the read could fetch; retry, never damage);
-//! 4. else: `Corrupt`, the store is damaged.
+//! 3. else: `Corrupt`, the store is damaged.
 //!
-//! Nothing here depends on the reader's own configuration: a reader with log retention off,
-//! or with another `keep_checkpoints`, classifies exactly as the trimmer's own engine does.
+//! Nothing here depends on the reader's own configuration: whether a namespace runs log
+//! retention is fixed at its creation (spec section 3.6.11), and a reader with another
+//! `keep_checkpoints` classifies exactly as the trimmer's own engine does. With log retention
+//! off no marker exists and only thinning deletes, redundant checkpoints only: a read walks
+//! past a thinned one, down to `log/1` at worst, so it never fails on an honest store.
 //!
 //! # `state_at`
 //!
 //! An attempt lists `ckpt/`, walks down from the newest checkpoint with `last_seq <= seq` past
 //! missing or bad ones, and replays the log to `seq`. On failure it re-lists `ckpt/`: when the
 //! checkpoints with `last_seq <= seq` differ from those the attempt used, it retries with the
-//! new listing, at most [`READ_ATTEMPTS`] attempts in all. Then one `List trim/`, and the rule;
-//! when that gives clause 2, one more `List ckpt/` confirms the floor checkpoint is gone
-//! (see [`classify`]).
+//! new listing, at most [`READ_ATTEMPTS`] attempts in all. Then one `List trim/`, and the rule.
 //! This is recovery's re-list rule (ruling R54) with a cap, so a listing that keeps flapping
 //! ends `Busy` instead of looping.
 use crate::coverage::{Coverage, ReaderItem};
 use crate::encoding::{classify_checkpoint, decode_segment_at, segment_hash};
 use crate::index::{fetch_for, Index};
-use crate::keys::{self, MarkerKind};
-use crate::retention::{largest_markers, Markers};
+use crate::keys;
+use crate::retention::largest_marker;
 use crate::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use crate::types::{Entry, Location, LogStatus, Namespace, SegNo, Seq};
 use bytes::Bytes;
@@ -47,9 +44,8 @@ pub const READ_ATTEMPTS: u32 = 3;
 /// Why a read failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFailure {
-    /// History this read needed was deliberately deleted: by garbage collection below the
-    /// largest history marker's `last_seq` (`oldest`), or by thinning below the largest
-    /// checkpoint marker's (rule clauses 1 and 2).
+    /// History this read needed was deliberately deleted, by garbage collection below the
+    /// largest marker's `last_seq` (`oldest`; rule clause 1).
     Trimmed { oldest: Seq },
     /// The checkpoints a `state_at` at `seq` depends on changed under every one of its
     /// `attempts`. Retry; never damage.
@@ -84,61 +80,39 @@ pub trait Reader {
 /// What the rule makes of one failed read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classification {
-    /// Deliberately deleted: `by` names the kind of the marker that proves it (clause 1 for
-    /// `History`, clause 2 for `Checkpoint`).
-    Trimmed { oldest: Seq, by: MarkerKind },
-    /// Clause 3: the listing changed under every attempt.
+    /// Clause 1: deliberately deleted below the largest marker's `last_seq`, `oldest`.
+    Trimmed { oldest: Seq },
+    /// Clause 2: the listing changed under every attempt.
     Busy,
-    /// Clause 4: damage.
+    /// Clause 3: damage.
     Corrupt,
 }
 
 /// The rule (module docs; spec section 3.6.6) for a read at `seq` that failed.
 ///
-/// `markers` are the largest of one `trim/` listing made after the failure. `last_listing` is
-/// the read's last `ckpt/` listing, as `(segment, last_seq)`; `None` for a value read, to
-/// which clause 2 does not apply. `changed_every_attempt` is true when a `state_at` stopped
-/// because every re-list differed, not because one was stable.
-///
-/// Clause 2 is exact only when `last_listing` was taken after the `trim/` List (ruling R58):
-/// the history marker names a checkpoint that existed before the marker was put, so its
-/// absence from a later listing proves it was deleted. An earlier listing can lack it because
-/// it was not written yet (a lagging compactor's older checkpoint, then its GC floor).
-/// `StateReader` therefore classifies with its re-list first and, only when that gives
-/// clause 2, lists `ckpt/` once more and classifies again with the new listing; if that
-/// listing's qualifying checkpoints differ from the re-list's, it retries instead (or is
-/// `Busy` once its attempts are spent: ruling R60).
+/// `marker` is the largest of one `trim/` listing made after the failure.
+/// `changed_every_attempt` is true when a `state_at` stopped because every re-list differed,
+/// not because one was stable.
 pub fn classify(
     seq: Seq,
-    markers: Markers,
-    last_listing: Option<&[(SegNo, Seq)]>,
+    marker: Option<(SegNo, Seq)>,
     changed_every_attempt: bool,
 ) -> Classification {
     #[cfg(feature = "mutation-testing")]
     if crate::mutation::on(crate::mutation::Mutation::ReaderIgnoresMarker) {
         return Classification::Corrupt;
     }
-    if let Some((f_g, q_g)) = markers.history {
+    if let Some(g) = marker {
+        let q_g = g.1;
         let bound = q_g;
         #[cfg(feature = "mutation-testing")]
         let bound = if crate::mutation::on(crate::mutation::Mutation::ReaderTrimmedAbove) {
-            Seq(f_g.0)
+            Seq(g.0 .0)
         } else {
             bound
         };
         if seq < bound {
-            return Classification::Trimmed {
-                oldest: q_g,
-                by: MarkerKind::History,
-            };
-        }
-        if let (Some(listing), Some((_, q_k))) = (last_listing, markers.checkpoint) {
-            if !listing.contains(&(f_g, q_g)) && seq < q_k {
-                return Classification::Trimmed {
-                    oldest: q_k,
-                    by: MarkerKind::Checkpoint,
-                };
-            }
+            return Classification::Trimmed { oldest: q_g };
         }
     }
     if changed_every_attempt {
@@ -170,14 +144,7 @@ fn qualifying(listing: &[(SegNo, Seq)], seq: Seq) -> &[(SegNo, Seq)] {
 /// Records the outcome of a classification.
 fn record(coverage: &mut Coverage, c: Classification) {
     coverage.record_reader(match c {
-        Classification::Trimmed {
-            by: MarkerKind::History,
-            ..
-        } => ReaderItem::TrimmedByHistory,
-        Classification::Trimmed {
-            by: MarkerKind::Checkpoint,
-            ..
-        } => ReaderItem::TrimmedByCheckpoint,
+        Classification::Trimmed { .. } => ReaderItem::Trimmed,
         Classification::Busy => ReaderItem::Busy,
         Classification::Corrupt => ReaderItem::Corrupt,
     });
@@ -204,13 +171,6 @@ enum Phase {
     Trim {
         failure: String,
         busy: bool,
-    },
-    /// Clause 2 held against the re-list: listing `ckpt/` again, after the `trim/` List, to
-    /// confirm the floor checkpoint is gone (ruling R58).
-    Confirm {
-        failure: String,
-        busy: bool,
-        markers: Markers,
     },
     Done,
 }
@@ -331,44 +291,7 @@ impl StateReader {
     }
 
     fn on_trim(&mut self, failure: String, busy: bool, listed: &[Key]) {
-        let markers = largest_markers(listed);
-        match classify(self.seq, markers, Some(&self.listing), busy) {
-            Classification::Trimmed {
-                by: MarkerKind::Checkpoint,
-                ..
-            } => {
-                self.phase = Phase::Confirm {
-                    failure,
-                    busy,
-                    markers,
-                }
-            }
-            c => self.classified(c, failure),
-        }
-    }
-
-    /// The confirming listing (ruling R58). When its qualifying checkpoints differ from the
-    /// re-list's, the read had other checkpoints to try (a lagging compactor wrote an older
-    /// one after the re-list): that counts as a changed listing, so the read retries while
-    /// attempts remain and is otherwise `Busy`, never classified on it (ruling R60).
-    fn on_confirm(
-        &mut self,
-        failure: String,
-        busy: bool,
-        markers: Markers,
-        confirmed: Vec<(SegNo, Seq)>,
-    ) {
-        let changed = qualifying(&confirmed, self.seq) != qualifying(&self.listing, self.seq);
-        self.listing = confirmed;
-        if changed && self.attempts < READ_ATTEMPTS {
-            self.coverage.record_reader(ReaderItem::Retried);
-            return self.start_attempt();
-        }
-        let c = if changed {
-            Classification::Busy
-        } else {
-            classify(self.seq, markers, Some(&self.listing), busy)
-        };
+        let c = classify(self.seq, largest_marker(listed), busy);
         self.classified(c, failure);
     }
 
@@ -398,7 +321,7 @@ impl Reader for StateReader {
 
     fn poll(&mut self) -> ReaderStep<Index> {
         let req = match &self.phase {
-            Phase::List | Phase::Relist { .. } | Phase::Confirm { .. } => StorageRequest::List {
+            Phase::List | Phase::Relist { .. } => StorageRequest::List {
                 prefix: keys::ckpt_prefix(&self.ns),
             },
             Phase::Checkpoint { remaining } => {
@@ -458,14 +381,6 @@ impl Reader for StateReader {
             (Phase::Trim { failure, busy }, StorageResponse::List(Ok(listed))) => {
                 self.on_trim(failure, busy, &listed)
             }
-            (
-                Phase::Confirm {
-                    failure,
-                    busy,
-                    markers,
-                },
-                StorageResponse::List(Ok(listed)),
-            ) => self.on_confirm(failure, busy, markers, parse_listing(&listed)),
             _ => self.finish(Err(mismatched())),
         }
     }
@@ -481,8 +396,7 @@ enum ValuePhase {
 
 /// One entry's bytes, checked, as of a seq: a snapshot's own seq, or for a live read the
 /// owner's index `last_seq`. A failure lists `trim/` once: `Trimmed` when `seq` is below the
-/// largest history marker's `last_seq`, else `Corrupt` (clause 2 does not apply: thinning
-/// never deletes values).
+/// largest marker's `last_seq`, else `Corrupt`.
 pub struct ValueRead {
     seq: Seq,
     entry: Entry,
@@ -595,7 +509,7 @@ impl Reader for ValueRead {
                 }
             }
             (ValuePhase::Trim { failure }, StorageResponse::List(Ok(listed))) => {
-                let c = classify(self.seq, largest_markers(&listed), None, false);
+                let c = classify(self.seq, largest_marker(&listed), false);
                 record(&mut self.coverage, c);
                 self.finish(Err(match c {
                     Classification::Trimmed { oldest, .. } => ReadFailure::Trimmed { oldest },

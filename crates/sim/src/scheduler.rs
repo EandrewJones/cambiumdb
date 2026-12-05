@@ -363,8 +363,8 @@ pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     idle_tail_us: u64,
     idle_from: Option<Instant>,
     idle_until: Option<Instant>,
-    /// The second random stream: readers, the mixed compactor's start and the damage phase
-    /// draw from it, so they never move the main stream's draws.
+    /// The second random stream: readers and the damage phase draw from it, so they never
+    /// move the main stream's draws.
     extra_rng: ChaCha8Rng,
     readers: Vec<ReaderSlot>,
     reads: Vec<ReadRecord>,
@@ -383,8 +383,7 @@ pub struct Damage {
     pub at: Instant,
     /// The object damaged and how; `None` when nothing in `Needed(G)` could be damaged.
     pub target: Option<(Key, crate::storage_model::DamageKind)>,
-    /// Reads at or above this seq that fail must read `Corrupt`: `q_g`, or `q_k` when the
-    /// floor checkpoint was thinned under a checkpoint marker above it (ruling R61).
+    /// Reads at or above this seq that fail must read `Corrupt`: `q_g` of the largest marker.
     pub boundary: Seq,
 }
 
@@ -532,10 +531,6 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         if let Some(config) = cfg.compactors.late {
             // Drawn only with a late compactor, so other runs keep their random stream.
             let at = sim.rng.next_u64() % (last_at / 2 + 1);
-            sim.schedule_compactor(Instant(at), EventKind::StartCompactor { config });
-        }
-        if let Some(config) = cfg.compactors.mixed {
-            let at = sim.extra_rng.next_u64() % (last_at + 1);
             sim.schedule_compactor(Instant(at), EventKind::StartCompactor { config });
         }
         for _ in 0..cfg.readers {

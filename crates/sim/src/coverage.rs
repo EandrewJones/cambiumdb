@@ -29,8 +29,7 @@ use std::fmt::Write;
 /// The trim profile (`--faults trim`) reaches T27 77 times and T24 52, and the rarest GC item,
 /// C14, 9938 times; the other three configurations count as before it, seed for seed
 /// (2026-12-04). With trim markers (spec revision 3) T27 needs a history marker, so only the
-/// trim profile reaches it: 203 times, and 566 with `--zombie`; the rarest gated reader item,
-/// `reader:TrimmedByCheckpoint`, 15 and 15 (2026-12-05).
+/// trim profile reaches it: 203 times, and 566 with `--zombie` (2026-12-05).
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.

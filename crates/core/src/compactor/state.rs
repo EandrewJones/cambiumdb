@@ -85,10 +85,8 @@ pub(crate) struct Write {
     pub(crate) summarised: bool,
     /// The checkpoints step 3 listed, ascending; `None` if it did not list.
     pub(crate) listed: Option<Vec<(SegNo, Seq)>>,
-    /// Thinning: the checkpoints to delete, ascending, and the checkpoint below which they
-    /// are, whose marker `trim/<cut>-ckpt` is confirmed before the first delete.
+    /// Thinning: the checkpoints to delete, ascending.
     pub(crate) doomed: Vec<(SegNo, Seq)>,
-    pub(crate) cut: (SegNo, Seq),
     /// Thinning's deletes not yet sent, in reverse order (so `pop` sends the next), and the
     /// number sent and not yet answered.
     pub(crate) to_delete: Vec<DeleteJob>,
@@ -137,8 +135,6 @@ pub(crate) struct Gc {
 pub(crate) enum DeleteJob {
     Checkpoint(SegNo, Seq),
     Summary(SegNo, Seq),
-    /// The checkpoint marker `trim/<s>-<q>-ckpt` of a deleted checkpoint.
-    Marker(SegNo, Seq),
 }
 
 /// What an outstanding storage request is for.
@@ -162,13 +158,10 @@ pub(crate) enum Purpose {
     /// Step 6: the summary's put.
     PutSummary,
     /// Step 7: thinning's listing of `sum/` (only when a doomed checkpoint's summary key is
-    /// not known), the put of its checkpoint marker `trim/<cut>-ckpt`, and its deletes of one
-    /// checkpoint, one summary or one checkpoint marker.
+    /// not known), and its deletes of one checkpoint or one summary.
     ThinSummaries,
-    ThinPutMarker,
     DeleteCheckpoint(SegNo, Seq),
     DeleteSummary(SegNo, Seq),
-    DeleteMarker(SegNo, Seq),
     /// Garbage collection: its Lists of `sum/` and `ckpt/`, a summary's Get, the put of its
     /// history marker `trim/<F>-<q>`, a sweep's List of one prefix of `log/` or `blob/` or of
     /// `trim/`, and one delete of its plan.

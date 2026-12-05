@@ -1259,15 +1259,14 @@ async fn trimmed_by_keep_1(storage: &Arc<TestStorage>, name: &str) -> Vec<Seq> {
     seqs
 }
 
-/// The largest history marker's `last_seq`, from the store.
+/// The largest marker's `last_seq`, from the store.
 async fn history_floor(storage: &TestStorage, name: &str) -> Seq {
     let ns = Namespace::new(name).unwrap();
     list(&storage.inner, keys::trim_prefix(&ns))
         .await
         .iter()
         .filter_map(|k| keys::parse_trim(&cambiumdb_core::storage::Key::new(k.clone()).unwrap()))
-        .filter(|(_, _, kind)| *kind == keys::MarkerKind::History)
-        .map(|(_, q, _)| q)
+        .map(|(_, q)| q)
         .max()
         .expect("a history marker")
 }

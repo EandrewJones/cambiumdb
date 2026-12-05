@@ -13,4 +13,3 @@ transient = 0.07400677171693612
 stall = 0.07061052779900509
 corrupt_checkpoint = 0.08196453694816784
 damage = false
-mixed_compactor = false

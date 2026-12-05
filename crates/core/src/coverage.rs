@@ -154,9 +154,8 @@
 //!
 //! Counted by core's `reader` (spec section 3.6.6), each reader in its own `Coverage`:
 //! `Retried` once per `state_at` attempt started after a re-list that differed; one of
-//! `TrimmedByHistory` (clause 1), `TrimmedByCheckpoint` (clause 2), `Busy` (clause 3) or
-//! `Corrupt` (clause 4) per failed read that listed `trim/` (a `state_at` or a value read). A
-//! read that ends on a storage error records nothing.
+//! `Trimmed` (clause 1), `Busy` (clause 2) or `Corrupt` (clause 3) per failed read that listed
+//! `trim/` (a `state_at` or a value read). A read that ends on a storage error records nothing.
 //!
 //! # Damage items
 //!
@@ -377,22 +376,18 @@ impl OutcomeKind {
 pub enum ReaderItem {
     /// A `state_at` attempt started after a re-list showed other qualifying checkpoints.
     Retried,
-    /// A failed read below the largest history marker's `last_seq`: `Trimmed` (clause 1).
-    TrimmedByHistory,
-    /// A failed `state_at` whose floor checkpoint thinning deleted under a checkpoint marker
-    /// above the read: `Trimmed` (clause 2).
-    TrimmedByCheckpoint,
-    /// A `state_at` whose re-list differed after every attempt: `Busy` (clause 3).
+    /// A failed read below the largest marker's `last_seq`: `Trimmed` (clause 1).
+    Trimmed,
+    /// A `state_at` whose re-list differed after every attempt: `Busy` (clause 2).
     Busy,
-    /// A failed read no marker explains: `Corrupt` (clause 4).
+    /// A failed read no marker explains: `Corrupt` (clause 3).
     Corrupt,
 }
 
 impl ReaderItem {
-    pub const ALL: [ReaderItem; 5] = [
+    pub const ALL: [ReaderItem; 4] = [
         ReaderItem::Retried,
-        ReaderItem::TrimmedByHistory,
-        ReaderItem::TrimmedByCheckpoint,
+        ReaderItem::Trimmed,
         ReaderItem::Busy,
         ReaderItem::Corrupt,
     ];

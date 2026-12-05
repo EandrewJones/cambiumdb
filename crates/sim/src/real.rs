@@ -183,20 +183,12 @@ fn trim_compactor_config(config: CompactorConfig, keep: u32) -> CompactorConfig 
 /// The reader actors of a trim run (see `scheduler::readers`).
 pub const TRIM_READERS: u32 = 8;
 
-/// A trim run's draws of the damage phase (half the runs) and the mixed compactor (a quarter),
-/// from a stream of their own seeded by the run's seed, so they move no other draw. A genome
-/// sets both itself.
-pub fn trim_draws(seed: u64) -> (bool, bool) {
+/// A trim run's draw of the damage phase (half the runs), from a stream of its own seeded by
+/// the run's seed, so it moves no other draw. A genome sets it itself.
+pub fn damage_draw(seed: u64) -> bool {
     use rand_chacha::rand_core::{RngCore, SeedableRng};
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed ^ 0x6461_6d61_6765_2d6d);
-    let pick = rng.next_u64();
-    (pick % 2 == 0, (pick >> 1) % 4 == 0)
-}
-
-/// The mixed compactor of a trim run: log retention off, so it thins under checkpoint markers
-/// (spec section 3.6.5), racing the run's retention-on compactors (row 8, clause 2).
-pub fn mixed_compactor_config() -> CompactorConfig {
-    compactor_config(FaultProfile::CheckpointDamage)
+    rng.next_u64() % 2 == 0
 }
 
 /// The late compactor of a run under `profile`: under [`FaultProfile::Trim`], one keeping 2
@@ -220,8 +212,8 @@ pub fn late_compactor_config(profile: FaultProfile) -> Option<CompactorConfig> {
 ///
 /// One compactor runs ([`compactor_config`], [`SIM_COMPACTOR_MEMORY_BYTES`]); with `zombie`,
 /// two race on the namespace, as the second owner races the first. Under
-/// [`FaultProfile::Trim`], [`TRIM_READERS`] readers run, and [`trim_draws`] decides the damage
-/// phase and the mixed compactor ([`mixed_compactor_config`]).
+/// [`FaultProfile::Trim`], [`TRIM_READERS`] readers run, and [`damage_draw`] decides the
+/// damage phase.
 pub fn sim_config(
     seed: u64,
     latency: LatencyProfile,
@@ -229,7 +221,7 @@ pub fn sim_config(
     profile: FaultProfile,
 ) -> SimConfig {
     let trim = profile == FaultProfile::Trim;
-    let (damage, mixed) = trim_draws(seed);
+    let damage = damage_draw(seed);
     SimConfig {
         seed,
         latency,
@@ -248,7 +240,6 @@ pub fn sim_config(
             config: compactor_config(profile),
             memory_bytes: SIM_COMPACTOR_MEMORY_BYTES,
             late: late_compactor_config(profile),
-            mixed: (trim && mixed).then(mixed_compactor_config),
         },
         idle_tail_us: 0,
         readers: if trim { TRIM_READERS } else { 0 },
@@ -680,7 +671,6 @@ fn measure_budget_run(preset: Preset, seed: u64, compactor: CompactorConfig) -> 
             config: compactor,
             memory_bytes: preset.compactor_memory_bytes(8 << 30),
             late: None,
-            mixed: None,
         },
         idle_tail_us: BUDGET_IDLE_US,
         readers: 0,

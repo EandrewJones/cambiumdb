@@ -709,57 +709,23 @@ fn thinning_in_compactor_keeps_newest_eligible() {
         order,
         vec![
             ckpt_key(1).as_str(),
-            ckpt_marker(1).as_str(),
             ckpt_key(3).as_str(),
             sum_key(&log, 3).as_str(),
-            ckpt_marker(3).as_str(),
         ],
-        "checkpoint first, then its summary and its marker"
+        "checkpoint first, then its summary"
     );
-    // The marker of the last cut stays.
-    assert!(h.objects.contains_key(&ckpt_marker(5)));
     assert!(h.closed.is_none());
 }
 
-fn is_ckpt_marker_put(r: &StorageRequest) -> bool {
-    matches!(r, StorageRequest::PutIfAbsent { key, .. }
-        if keys::parse_trim(key).is_some_and(|(_, _, k)| k == keys::MarkerKind::Checkpoint))
-}
-
+/// Thinning with log retention off puts no marker (spec section 3.6.5): the namespace runs no
+/// log retention, so every checkpoint it deletes is redundant. Log retention off, keeping 1:
+/// ckpt/4 cuts at 4 and deletes ckpt/2 and its summary, and nothing under `trim/` is touched.
 #[test]
-fn thinning_puts_checkpoint_marker_first() {
-    // Log retention off, keeping 1: ckpt/4 cuts at 4 and deletes ckpt/2. The marker
-    // `trim/4-4-ckpt` is put first, and two Transient answers hold every delete back until
-    // it is confirmed.
+fn thinning_puts_no_marker() {
     let mut h = Harness::new();
     let log = log_of(4);
-    let mut failures = 2;
-    h.hooks.push(Box::new(move |_, r| {
-        if is_ckpt_marker_put(r) && failures > 0 {
-            failures -= 1;
-            return Some(StorageResponse::Put(Err(StorageError::Transient)));
-        }
-        None
-    }));
     let mut c = h.start(with_keep(2, 1));
     land(&mut h, &mut c, &log, 1..=4);
-    assert!(
-        !h.issued
-            .iter()
-            .any(|r| matches!(r, StorageRequest::Delete { .. })),
-        "nothing deleted before the marker is confirmed"
-    );
-    assert!(h.objects.contains_key(&ckpt_key(2)));
-    h.advance_to(&mut c, 10 * config().backoff_max_us);
-    let puts: Vec<&StorageRequest> = h.issued.iter().filter(|r| is_ckpt_marker_put(r)).collect();
-    assert_eq!(puts.len(), 3);
-    assert_eq!(
-        puts[0],
-        &StorageRequest::PutIfAbsent {
-            key: ckpt_marker(4),
-            bytes: Bytes::new(),
-        }
-    );
     let deletes: Vec<&str> = h
         .issued
         .iter()
@@ -770,47 +736,20 @@ fn thinning_puts_checkpoint_marker_first() {
         .collect();
     assert_eq!(
         deletes,
-        vec![
-            ckpt_key(2).as_str(),
-            sum_key(&log, 2).as_str(),
-            ckpt_marker(2).as_str()
-        ]
+        vec![ckpt_key(2).as_str(), sum_key(&log, 2).as_str()]
     );
     assert_eq!(ckpts_left(&h), vec![4]);
-    assert!(h.objects.contains_key(&ckpt_marker(4)));
+    let trim = keys::trim_prefix(&ns());
+    assert!(
+        !h.issued.iter().any(|r| match r {
+            StorageRequest::PutIfAbsent { key, .. } | StorageRequest::Delete { key } =>
+                key.as_str().starts_with(trim.as_str()),
+            _ => false,
+        }),
+        "{:?}",
+        h.issued
+    );
     assert!(h.closed.is_none());
-
-    // A thinning that deletes nothing puts no marker: ckpt/2 alone cut nothing.
-    let mut h = Harness::new();
-    let mut c = h.start(with_keep(2, 1));
-    land(&mut h, &mut c, &log, 1..=2);
-    assert!(!h.issued.iter().any(is_ckpt_marker_put));
-}
-
-/// Non-vacuity: `ThinningSkipsMarker` deletes with no checkpoint marker put.
-#[cfg(feature = "mutation-testing")]
-#[test]
-fn thinning_skips_marker() {
-    use cambiumdb_core::mutation::{self, Mutation};
-    let run = |m: Option<Mutation>| {
-        mutation::set(m);
-        let mut h = Harness::new();
-        let log = log_of(4);
-        let mut c = h.start(with_keep(2, 1));
-        land(&mut h, &mut c, &log, 1..=4);
-        mutation::set(None);
-        let first_put = h.issued.iter().position(is_ckpt_marker_put);
-        let first_delete = h
-            .issued
-            .iter()
-            .position(|r| matches!(r, StorageRequest::Delete { .. }));
-        (first_put, first_delete)
-    };
-    let (put, delete) = run(None);
-    assert!(put.expect("a marker") < delete.expect("a delete"));
-    let (put, delete) = run(Some(Mutation::ThinningSkipsMarker));
-    assert_eq!(put, None);
-    assert!(delete.is_some());
 }
 
 #[test]

@@ -246,10 +246,10 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 29 + 7 + 5 + 14 + 5 + 2);
+    assert_eq!(all.len(), 29 + 7 + 5 + 14 + 4 + 2);
     assert_eq!(all[55], Item::Reader(ReaderItem::Retried));
     assert_eq!(Item::Reader(ReaderItem::Busy).to_string(), "reader:Busy");
-    assert_eq!(all[60], Item::Damage(DamageItem::Reader));
+    assert_eq!(all[59], Item::Damage(DamageItem::Reader));
     assert_eq!(Item::Damage(DamageItem::Open).to_string(), "damage:Open");
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::Transition(T27));

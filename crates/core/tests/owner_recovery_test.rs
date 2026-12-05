@@ -2015,22 +2015,20 @@ fn no_checkpoint_above_marker_loads_closes_corrupt() {
 }
 
 #[test]
-fn thinning_after_restart_relists_and_serves() {
-    // Mixed configurations (audit row 8): after the restart proven by trim/3, a retention-off
-    // thinner writes ckpt/4 and ckpt/5 and, under its marker trim/5-7-ckpt, deletes ckpt/3
-    // between the owner's List and its Get. Every listed checkpoint at or above the floor is
-    // then missing, but nothing was damaged: the re-list differs, and recovery loads ckpt/5.
+fn checkpoint_deleted_after_restart_relists_and_serves() {
+    // After the restart proven by trim/3, a compactor writes ckpt/5 and a GC pass with its
+    // floor there deletes ckpt/3 under its marker trim/5-7, between the owner's List and its
+    // Get. Every listed checkpoint at or above the restart floor is then missing, but nothing
+    // was damaged: the re-list differs, and recovery loads ckpt/5.
     let (log, mut s) = hole_under_marker(false);
-    let b4 = encode_checkpoint(&replay_all(&log[..4]).to_checkpoint(&ns()));
     let b5 = encode_checkpoint(&replay_all(&log).to_checkpoint(&ns()));
     let k3 = ckpt_key(3);
     s.on(
         move |r| is_get_of(r, &k3),
         Action::Before(Box::new(move |objs| {
-            objs.insert(ckpt_key(4), b4);
             objs.insert(ckpt_key(5), b5);
             let (c, q) = pair(5);
-            objs.insert(keys::trim_ckpt(&ns(), c, q), Bytes::new());
+            objs.insert(keys::trim(&ns(), c, q), Bytes::new());
             objs.remove(&ckpt_key(3));
         })),
     );
@@ -2040,7 +2038,7 @@ fn thinning_after_restart_relists_and_serves() {
     assert_eq!(owner.compactor_seed().checkpoint, SegNo(5));
     assert_eq!(restarts(&s), vec![(Transition::T27, SegNo(2), pair(3))]);
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
-    assert_eq!(ckpt_lists(&s), 3, "the re-list found the newer checkpoints");
+    assert_eq!(ckpt_lists(&s), 3, "the re-list found the newer checkpoint");
     assert_eq!(trim_lists(&s), 2, "two fence witnesses; no floor check");
 }
 

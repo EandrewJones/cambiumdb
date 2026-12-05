@@ -16,8 +16,8 @@
 //! GC pass confirms its history marker `trim/<F>-<q>`, and nothing at or above the largest
 //! marker's floor `F_g` is ever deleted (`log/F_g` included). So recovery decides by one exact
 //! rule, with no inference from configuration or summaries: **a failure that suspects slot `s`
-//! restarts recovery iff `s < F_g`** for the largest history marker listed after the failure;
-//! otherwise it is damage. Checkpoint markers (thinning's) never make recovery restart.
+//! restarts recovery iff `s < F_g`** for the largest marker listed after the failure;
+//! otherwise it is damage.
 //!
 //! - **The fence witness (T27).** After the fence lands at slot P, the owner lists `trim/`.
 //!   `P < F_g`: P lies below a floor, so it was written once and is empty only because it was
@@ -55,7 +55,7 @@ use crate::encoding::{
 };
 use crate::index::Index;
 use crate::keys;
-use crate::retention::largest_markers;
+use crate::retention::largest_marker;
 use crate::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use crate::tail::TailReader;
 use crate::types::*;
@@ -597,7 +597,7 @@ impl Owner {
             return;
         };
         let slot = f.slot;
-        match largest_markers(listed).history {
+        match largest_marker(listed) {
             Some(marker) if slot < marker.0 => self.restart(Transition::T27, slot, marker),
             _ => self.serve_on_fence(),
         }
@@ -671,7 +671,7 @@ impl Owner {
             return;
         };
         let (suspect, restart_as, close_as) = (c.suspect, c.restart_as, c.close_as);
-        match largest_markers(listed).history {
+        match largest_marker(listed) {
             Some(marker) if suspect < marker.0 => self.restart(restart_as, suspect, marker),
             _ => {
                 let reason = c.reason.clone();

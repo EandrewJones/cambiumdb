@@ -56,8 +56,6 @@ pub const RESTARTS_PROVEN: &str =
 /// Spec section 3.6.6, with G the largest stored history marker when the read ran: at or above
 /// `q_g` a read is the history's state, or `Corrupt` after a damage; below `q_g` it is the
 /// history's state or `Trimmed { oldest: q_g }`. Never `Busy` (the model's read is atomic).
-/// No checkpoint markers exist in the model, so the boundary is `q_g` (ruling R61's band is
-/// empty).
 pub const READ_EXACT: &str = "a read at or above q_g is the history's state or, after damage, \
     Corrupt; Trimmed only below q_g";
 /// Spec section 3.6.7: damage costs at most a restart, never `HistoryTrimmed`.

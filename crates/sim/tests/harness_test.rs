@@ -337,12 +337,14 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     // run is the one before.
     // Trim markers then made retention-off thinning put its checkpoint marker before its
     // deletes and delete it after (spec section 3.6.5), and the witness lists `trim/` instead
-    // of `ckpt/` ("steps 356, trace 101"): the two marker requests, and their draws.
+    // of `ckpt/` ("steps 356, trace 101"): the two marker requests, and their draws. (Ruling
+    // R68 later removed the checkpoint marker again.)
     // The namespace's log retention setting then made every open after the first Get the
     // newest epoch record before claiming (spec section 3.6.11; "steps 357, trace 102"): the
-    // one Get, and its draw.
-    assert_eq!(run.report.steps, 357);
-    assert_eq!(run.report.trace_len, 102);
+    // one Get, and its draw. Ruling R68 then removed retention-off thinning's checkpoint
+    // marker ("steps 355, trace 100"): its put and delete, and their draws.
+    assert_eq!(run.report.steps, 355);
+    assert_eq!(run.report.trace_len, 100);
 }
 
 mod storage_model_delete {

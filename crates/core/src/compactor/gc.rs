@@ -15,7 +15,7 @@
 //!    floor is `retention::choose_floor` over `retention::eligible_newest_first` of those.
 //!    Fewer eligible than `keep_checkpoints`: nothing to trim (C14). The floor's summary not
 //!    held: abort (C14).
-//! 4. **The marker** (spec section 3.6.3). `PutIfAbsent` of the history marker
+//! 4. **The marker** (spec section 3.6.3). `PutIfAbsent` of the marker
 //!    `trim/<F>-<q>` for the floor checkpoint `(F, q)`, with an empty body. `Created` or
 //!    `AlreadyExists` confirms it (an equal marker from an earlier attempt, a crashed pass or
 //!    a racing compactor with the same floor is as good as ours); `Transient` and `Ambiguous`
@@ -33,11 +33,11 @@
 //!    marker.
 //! 6. Delete, at most `probe_window` at once: log slots, blobs and checkpoints first, then
 //!    the summaries once all of those have landed (so each checkpoint goes before its
-//!    summary), then the old markers once the summaries have (spec section 3.6.4): both
-//!    markers of every checkpoint the pass deleted (the previous floor's among them, with no
+//!    summary), then the old markers once the summaries have (spec section 3.6.4): the
+//!    marker of every checkpoint the pass deleted (the previous floor's among them, with no
 //!    listing), and in a sweep every listed marker below the floor. Nothing at or above this
-//!    pass's own marker is deleted, so the largest marker of each kind stays. `Transient` and
-//!    `Ambiguous` retry, `Permanent` closes.
+//!    pass's own marker is deleted, so the largest marker stays. `Transient` and `Ambiguous`
+//!    retry, `Permanent` closes.
 //! 7. `Notice::GcPass`, the floor becomes the previous floor, and back to idle (C13).
 //!
 //! A pass with a lower floor than another compactor's (a lagging one) still puts its own,

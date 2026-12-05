@@ -2,25 +2,21 @@
 //! delete deliberate and every classification exact. Both read landing times from the
 //! storage model's history, never a marker a compactor or reader reports.
 //!
-//! - **16 (deletes are covered).** Every delete that may have landed started after a marker
-//!   covering its key had landed: a history marker for a compactor with log retention (GC), a
-//!   checkpoint marker for one without (thinning). And no delete removed an object stored then
-//!   in `Needed(G)` for the largest history marker `G` landed when it started, except the
-//!   floor checkpoint and its summary, which thinning may delete under a landed checkpoint
-//!   marker above them (audit row 8).
+//! - **16 (deletes are covered).** Every delete by a compactor with log retention (GC) that
+//!   may have landed started after a marker covering its key had landed, and removed no object
+//!   stored then in `Needed(G)` for the largest marker `G` landed when it started. A compactor
+//!   without log retention (thinning; a run never mixes the two, spec section 3.6.11) deletes
+//!   only checkpoints and summaries strictly below the newest checkpoint landed then.
 //! - **17 (exact classification).**
 //!   - No reader reads `Corrupt` outside the damage phase (owners: invariant 2).
 //!   - A reader's `Ok` equals the model: a state at its seq, a value as its entry says.
-//!   - `Trimmed` only when the seq is below the largest history marker landed when its
-//!     `trim/` List was answered, or when, by the store, that marker's floor checkpoint was
-//!     gone when its last `ckpt/` List was answered and the seq is below the largest
-//!     checkpoint marker landed by then (clause 2). `Busy` is allowed outside the damage
-//!     phase (the compactors are stopped there, so nothing can change under a read).
+//!   - `Trimmed` only when the seq is below the largest marker landed when its `trim/` List
+//!     was answered. `Busy` is allowed outside the damage phase (the compactors are stopped
+//!     there, so nothing can change under a read).
 //!   - Every recovery restart, and the evidence of every `HistoryTrimmed` close, is proven: the
 //!     notice's history marker had landed when the notice was emitted (its `trim/` List was
 //!     answered then) and lies above the suspect slot.
-//!   - The damage phase: every probe that fails at a seq at or above the boundary (`q_g`, or
-//!     `q_k` when the floor checkpoint was thinned under a checkpoint marker, ruling R61) reads
+//!   - The damage phase: every probe that fails at a seq at or above the boundary `q_g` reads
 //!     `Corrupt`; the final owner never closes `HistoryTrimmed` (invariant 2 allows it
 //!     `Corrupt`, 5 checks the state it serves).
 use super::{fail, InvariantViolation, Model, RunContext};
@@ -28,31 +24,21 @@ use crate::scheduler::{Actor, Damage, ReadRecord, ReadValue, ReadWhat};
 use crate::storage_model::StorageModel;
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::encoding::{decode_summary, segment_hash};
-use cambiumdb_core::keys::{self, MarkerKind};
+use cambiumdb_core::keys;
 use cambiumdb_core::owner::Notice;
 use cambiumdb_core::reader::ReadFailure;
-use cambiumdb_core::retention::Markers;
 use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{CheckpointSummary, Instant, Location, Namespace, SegNo, Seq};
 use std::collections::BTreeSet;
 
-/// The largest marker of each kind that had landed at or before `t` (`None`: ever).
-pub fn markers_landed(storage: &StorageModel, t: Option<Instant>) -> Markers {
-    let mut out = Markers::default();
-    for (key, times) in storage.landed_at() {
-        let Some((s, q, kind)) = keys::parse_trim(key) else {
-            continue;
-        };
-        if t.is_some_and(|t| times.first().is_none_or(|first| *first > t)) {
-            continue;
-        }
-        let slot = match kind {
-            MarkerKind::History => &mut out.history,
-            MarkerKind::Checkpoint => &mut out.checkpoint,
-        };
-        *slot = (*slot).max(Some((s, q)));
-    }
-    out
+/// The largest marker that had landed at or before `t` (`None`: ever).
+pub fn marker_landed(storage: &StorageModel, t: Option<Instant>) -> Option<(SegNo, Seq)> {
+    storage
+        .landed_at()
+        .iter()
+        .filter(|(_, times)| t.is_none_or(|t| times.first().is_some_and(|first| *first <= t)))
+        .filter_map(|(key, _)| keys::parse_trim(key))
+        .max()
 }
 
 /// `Needed(G)` (spec section 3.6.1) at one time: what a read at a seq `>= q_g`, or a recovery
@@ -60,34 +46,26 @@ pub fn markers_landed(storage: &StorageModel, t: Option<Instant>) -> Markers {
 /// every log slot and blob.
 pub struct Needed {
     g: Option<(SegNo, Seq)>,
-    k: Option<(SegNo, Seq)>,
     floor: Option<CheckpointSummary>,
     newest: Option<(SegNo, Seq)>,
 }
 
 impl Needed {
-    /// `Needed(G)` for the largest markers landed at or before `t`, the floor summary as it
+    /// `Needed(G)` for the largest marker landed at or before `t`, the floor summary as it
     /// first landed, and the newest checkpoint landed by then.
     pub fn at(storage: &StorageModel, ns: &Namespace, t: Instant) -> Needed {
-        let m = markers_landed(storage, Some(t));
-        let floor = m.history.and_then(|(s, q)| {
+        let g = marker_landed(storage, Some(t));
+        let floor = g.and_then(|(s, q)| {
             storage
                 .history()
                 .get(&keys::sum(ns, s, q))
                 .and_then(|v| v.first())
                 .and_then(|b| decode_summary(b).ok())
         });
-        let newest = storage
-            .landed_at()
-            .iter()
-            .filter(|(_, times)| times.first().is_some_and(|f| *f <= t))
-            .filter_map(|(k, _)| keys::parse_ckpt(k))
-            .max();
         Needed {
-            g: m.history,
-            k: m.checkpoint,
+            g,
             floor,
-            newest,
+            newest: newest_checkpoint(storage, t),
         }
     }
 
@@ -123,36 +101,30 @@ impl Needed {
         if let Some(id) = keys::parse_sum(key) {
             return Some(id) == self.g;
         }
-        if let Some((s, q, kind)) = keys::parse_trim(key) {
-            // K counts only above G: a checkpoint marker below the largest history marker is
-            // covered by it, so GC deletes it with its checkpoint (spec section 3.6.4), and
-            // clause 2 cannot use it (it needs a seq at or above q_g and below q_k).
-            return match kind {
-                MarkerKind::History => Some((s, q)) == self.g,
-                MarkerKind::Checkpoint => Some((s, q)) == self.k && self.k > self.g,
-            };
+        if let Some(m) = keys::parse_trim(key) {
+            return Some(m) == self.g;
         }
         false
     }
-
-    /// The floor checkpoint, or its summary, which thinning may delete under a checkpoint
-    /// marker above it (audit row 8).
-    fn thinnable_floor(&self, key: &Key) -> bool {
-        let id = keys::parse_ckpt(key).or_else(|| keys::parse_sum(key));
-        id.is_some() && id == self.g && self.k > self.g
-    }
 }
 
-/// Whether marker `(F, q)` of `kind` covers `key` (spec section 3.6.1, "Coverage").
-fn covers(marker: (SegNo, Seq), kind: MarkerKind, ns: &Namespace, key: &Key) -> bool {
-    if let Some(id) = keys::parse_ckpt(key).or_else(|| keys::parse_sum(key)) {
+/// The newest checkpoint that had landed at or before `t`.
+fn newest_checkpoint(storage: &StorageModel, t: Instant) -> Option<(SegNo, Seq)> {
+    storage
+        .landed_at()
+        .iter()
+        .filter(|(_, times)| times.first().is_some_and(|f| *f <= t))
+        .filter_map(|(k, _)| keys::parse_ckpt(k))
+        .max()
+}
+
+/// Whether marker `(F, q)` covers `key` (spec section 3.6.1, "Coverage").
+fn covers(marker: (SegNo, Seq), ns: &Namespace, key: &Key) -> bool {
+    if let Some(id) = keys::parse_ckpt(key)
+        .or_else(|| keys::parse_sum(key))
+        .or_else(|| keys::parse_trim(key))
+    {
         return id < marker;
-    }
-    if let Some((s, q, k)) = keys::parse_trim(key) {
-        return (s, q) < marker && (kind == MarkerKind::History || k == MarkerKind::Checkpoint);
-    }
-    if kind == MarkerKind::Checkpoint {
-        return false;
     }
     if key.as_str().starts_with(keys::log_prefix(ns).as_str()) {
         return keys::parse_number(key).is_some_and(|s| s < marker.0 .0);
@@ -168,13 +140,10 @@ pub(super) fn check_deletes_covered(
 ) -> Result<(), InvariantViolation> {
     let ns = ctx.ns;
     // Every marker that ever landed, with its first landing.
-    let landed: Vec<((SegNo, Seq), MarkerKind, Instant)> = storage
+    let landed: Vec<((SegNo, Seq), Instant)> = storage
         .landed_at()
         .iter()
-        .filter_map(|(k, times)| {
-            let (s, q, kind) = keys::parse_trim(k)?;
-            Some(((s, q), kind, *times.first()?))
-        })
+        .filter_map(|(k, times)| Some((keys::parse_trim(k)?, *times.first()?)))
         .collect();
     for (e, actor) in trace.iter().zip(ctx.trace_actors) {
         let key = match (&e.req, &e.resp) {
@@ -188,20 +157,31 @@ pub(super) fn check_deletes_covered(
             Actor::Compactor(c) => *c,
             other => return fail(16, format!("{other:?} deleted {}", key.as_str())),
         };
-        let kind = if ctx.compactor_keep.get(c).copied().unwrap_or(0) > 0 {
-            MarkerKind::History
-        } else {
-            MarkerKind::Checkpoint
-        };
+        if ctx.compactor_keep.get(c).copied().unwrap_or(0) == 0 {
+            // Thinning: a checkpoint or summary below the newest checkpoint landed then.
+            let id = keys::parse_ckpt(key).or_else(|| keys::parse_sum(key));
+            let newest = newest_checkpoint(storage, e.start);
+            if id.is_none() || id >= newest {
+                return fail(
+                    16,
+                    format!(
+                        "compactor slot {c} (no log retention) deleted {} at {}us; the newest \
+                         checkpoint landed then is {newest:?}",
+                        key.as_str(),
+                        e.start.0
+                    ),
+                );
+            }
+            continue;
+        }
         let covered = landed
             .iter()
-            .any(|(m, k, at)| *k == kind && *at <= e.start && covers(*m, kind, ns, key));
+            .any(|(m, at)| *at <= e.start && covers(*m, ns, key));
         if !covered {
             return fail(
                 16,
                 format!(
-                    "compactor slot {c} deleted {} at {}us with no {kind:?} marker covering \
-                     it landed",
+                    "compactor slot {c} deleted {} at {}us with no marker covering it landed",
                     key.as_str(),
                     e.start.0
                 ),
@@ -211,14 +191,12 @@ pub(super) fn check_deletes_covered(
             continue;
         }
         let needed = Needed::at(storage, ns, e.start);
-        if needed.contains(ns, key)
-            && !(kind == MarkerKind::Checkpoint && needed.thinnable_floor(key))
-        {
+        if needed.contains(ns, key) {
             return fail(
                 16,
                 format!(
                     "compactor slot {c} deleted {} at {}us, which Needed(G) holds for the \
-                     largest history marker {:?} landed then",
+                     largest marker {:?} landed then",
                     key.as_str(),
                     e.start.0,
                     needed.g
@@ -230,23 +208,15 @@ pub(super) fn check_deletes_covered(
 }
 
 /// The seq below which a failed read may read `Trimmed` at `t` by the store: `q_g` of the
-/// largest history marker landed by `t`, or `q_k` of the largest checkpoint marker when the
-/// floor checkpoint was gone at `ckpt_t` (clause 2, ruling R61).
-fn trimmed_below(storage: &StorageModel, ns: &Namespace, t: Instant, ckpt_t: Instant) -> Seq {
-    let m = markers_landed(storage, Some(t));
-    let Some((f_g, q_g)) = m.history else {
-        return Seq(0);
-    };
-    match m.checkpoint {
-        Some((_, q_k)) if q_k > q_g && !storage.stored_at(&keys::ckpt(ns, f_g, q_g), ckpt_t) => q_k,
-        _ => q_g,
-    }
+/// largest marker landed by `t`.
+fn trimmed_below(storage: &StorageModel, t: Instant) -> Seq {
+    marker_landed(storage, Some(t)).map_or(Seq(0), |(_, q_g)| q_g)
 }
 
 /// The damage phase's boundary at `t` for the store as it stands: reads at or above it that
 /// fail must read `Corrupt`.
-pub fn damage_boundary(storage: &StorageModel, ns: &Namespace, t: Instant) -> Seq {
-    trimmed_below(storage, ns, t, t)
+pub fn damage_boundary(storage: &StorageModel, t: Instant) -> Seq {
+    trimmed_below(storage, t)
 }
 
 /// The objects the damage phase may damage at `t`: those stored in `Needed(G)` with a body,
@@ -351,10 +321,10 @@ pub(super) fn check_reads(
                 return Err(fail_17(&who, format!("Corrupt without damage: {why}")));
             }
             Err(ReadFailure::Trimmed { oldest }) => {
-                let (Some(t), Some(c)) = (r.trim_listed, r.ckpt_listed.or(r.trim_listed)) else {
+                let Some(t) = r.trim_listed else {
                     return Err(fail_17(&who, "Trimmed without a trim/ List".into()));
                 };
-                let below = trimmed_below(storage, ns, t, c.max(t));
+                let below = trimmed_below(storage, t);
                 let bound = match ctx.damage {
                     Some(d) if r.probe => d.boundary.min(below),
                     _ => below,
@@ -582,17 +552,17 @@ mod tests {
             let v = check16(calls, 1).expect_err("not covered");
             assert_eq!(v.id, 16, "{}", v.detail);
         }
-        // Thinning (retention off) needs a checkpoint marker, not a history one.
+        // Thinning (retention off) deletes checkpoints and summaries below the newest only.
         let ckpt = |n| keys::ckpt(&namespace(), SegNo(n), Seq(n));
-        let v = check16(
-            vec![put(ckpt(1)), put(ckpt(2)), put(marker(2)), del(ckpt(1))],
-            0,
-        )
-        .expect_err("a history marker does not cover thinning");
-        assert_eq!(v.id, 16, "{}", v.detail);
-        let thin = keys::trim_ckpt(&namespace(), SegNo(2), Seq(2));
-        check16(vec![put(ckpt(1)), put(ckpt(2)), put(thin), del(ckpt(1))], 0)
-            .expect("under a checkpoint marker");
+        check16(vec![put(ckpt(1)), put(ckpt(2)), del(ckpt(1))], 0)
+            .expect("below the newest checkpoint");
+        for calls in [
+            vec![put(ckpt(1)), put(ckpt(2)), del(ckpt(2))],
+            vec![put(ckpt(1)), put(log(1)), del(log(1))],
+        ] {
+            let v = check16(calls, 0).expect_err("not thinning's to delete");
+            assert_eq!(v.id, 16, "{}", v.detail);
+        }
     }
 
     fn trimmed_read(seq: u64, listed: u64) -> ReadRecord {
@@ -605,7 +575,6 @@ mod tests {
             finished: Instant(listed),
             result: Err(ReadFailure::Trimmed { oldest: Seq(5) }),
             trim_listed: Some(Instant(listed)),
-            ckpt_listed: Some(Instant(listed)),
             coverage: Coverage::default(),
         }
     }

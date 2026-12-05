@@ -52,7 +52,7 @@ use checkpoints::{
     check_checkpoints_match_log, check_list_before_checkpoint_put, check_newest_checkpoint_present,
     check_skip_notices,
 };
-pub use markers::{damage_boundary, damage_candidates, markers_landed, Needed};
+pub use markers::{damage_boundary, damage_candidates, marker_landed, Needed};
 pub use trim::junk_readers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,20 +12,15 @@
 //! 6. Only then put the summary, `sum/<segment>-<last_seq>`.
 //! 7. Thinning, with log retention off only: of the checkpoints step 3 listed, plus ours,
 //!    delete every one older than the newest `keep_checkpoints` *eligible* ones (0 counts as
-//!    1; `u32::MAX` turns thinning off), each followed by its summary and its checkpoint
-//!    marker once the checkpoint's delete has landed (checkpoint first, spec section 3.2).
-//!    Concurrent additions missed by that listing are safe: only listed checkpoints are
-//!    deleted, and only below kept ones. The newest is never deleted, nor anything but
-//!    checkpoints, their summaries and their markers. At most `probe_window` deletes are
-//!    outstanding at once, oldest first.
+//!    1; `u32::MAX` turns thinning off), each followed by its summary once the checkpoint's
+//!    delete has landed (checkpoint first, spec section 3.2). Concurrent additions missed by
+//!    that listing are safe: only listed checkpoints are deleted, and only below kept ones.
+//!    The newest is never deleted, nor anything but checkpoints and their summaries. At most
+//!    `probe_window` deletes are outstanding at once, oldest first.
 //!
-//!    **The checkpoint marker** (spec section 3.6.5). A thinning that deletes anything first
-//!    puts `trim/<cut>-ckpt` for the oldest kept checkpoint `cut`, empty, with `PutIfAbsent`,
-//!    and sends no delete until it is confirmed (`Created` or `AlreadyExists`; `Transient`
-//!    and `Ambiguous` re-put after backoff). Without log retention, thinned checkpoints are
-//!    redundant, except when another engine on the namespace runs log retention: then
-//!    thinning may delete that engine's floor checkpoint, and readers need the marker to read
-//!    the lost band as `Trimmed` rather than `Corrupt`.
+//!    **No marker** (spec section 3.6.5). With log retention off on the namespace (fixed at
+//!    its creation, section 3.6.11, so no engine runs GC on it), nothing deletes the log, and
+//!    every thinned checkpoint is redundant: the log from `log/1` rebuilds any state it held.
 //!
 //!    **Eligibility** (spec section 2.3: a summary exists and its sha256 matches the
 //!    checkpoint) is decided from memory, with no extra request: a checkpoint is eligible only
@@ -37,7 +32,7 @@
 //!    falls below the cut. Summary keys carry a `last_seq` too, but eligibility goes by
 //!    segment and sha.
 //!
-//!    So a steady-state checkpoint costs one List (step 3), and one marker put when it thins.
+//!    So a steady-state checkpoint costs one List (step 3).
 //!    `sum/` is listed only when a checkpoint to delete has a summary key this compactor does
 //!    not know (one it did not write). Orphaned summaries are left (see
 //!    `on_summaries_listed`).
@@ -88,7 +83,6 @@ impl Compactor {
             summarised: false,
             listed: None,
             doomed: Vec::new(),
-            cut: (SegNo(0), Seq(0)),
             to_delete: Vec::new(),
             deleting: 0,
             summaries_of: std::collections::BTreeMap::new(),
@@ -164,20 +158,12 @@ impl Compactor {
                     self.on_summaries_listed(&listed);
                 }
             }
-            (Purpose::ThinPutMarker, StorageResponse::Put(r)) => {
+            (Purpose::DeleteCheckpoint(s, _), StorageResponse::Delete(r)) => {
                 if self.take_read(purpose, request, r).is_some() {
-                    self.start_deletes();
+                    self.on_checkpoint_deleted(s);
                 }
             }
-            (Purpose::DeleteCheckpoint(s, q), StorageResponse::Delete(r)) => {
-                if self.take_read(purpose, request, r).is_some() {
-                    self.on_checkpoint_deleted(s, q);
-                }
-            }
-            (
-                Purpose::DeleteSummary(..) | Purpose::DeleteMarker(..),
-                StorageResponse::Delete(r),
-            ) => {
+            (Purpose::DeleteSummary(..), StorageResponse::Delete(r)) => {
                 if self.take_read(purpose, request, r).is_some() {
                     self.on_deleted();
                 }
@@ -380,7 +366,6 @@ impl Compactor {
         let Some(cut) = cut else {
             return self.finish_write();
         };
-        w.cut = cut;
         w.doomed = listed.into_iter().filter(|c| c.0 < cut.0).collect();
         if w.doomed.is_empty() {
             return self.finish_write();
@@ -394,27 +379,11 @@ impl Compactor {
             .iter()
             .all(|(s, _)| self.summarised.contains_key(s))
         {
-            self.put_thin_marker();
+            self.start_deletes();
         } else {
             let prefix = keys::sum_prefix(&self.ns);
             self.send(Purpose::ThinSummaries, StorageRequest::List { prefix });
         }
-    }
-
-    /// The checkpoint marker `trim/<cut>-ckpt`, confirmed before the first delete.
-    fn put_thin_marker(&mut self) {
-        #[cfg(feature = "mutation-testing")]
-        if crate::mutation::on(crate::mutation::Mutation::ThinningSkipsMarker) {
-            return self.start_deletes();
-        }
-        let Some((s, q)) = self.write().map(|w| w.cut) else {
-            return;
-        };
-        let request = StorageRequest::PutIfAbsent {
-            key: keys::trim_ckpt(&self.ns, s, q),
-            bytes: Bytes::new(),
-        };
-        self.send(Purpose::ThinPutMarker, request);
     }
 
     /// The `sum/` listing: the summary keys of the checkpoints to delete.
@@ -437,7 +406,7 @@ impl Compactor {
                 }
             }
         }
-        self.put_thin_marker();
+        self.start_deletes();
     }
 
     /// Queues the doomed checkpoints, oldest first.
@@ -479,22 +448,17 @@ impl Compactor {
                 DeleteJob::Summary(s, seq) => {
                     (Purpose::DeleteSummary(s, seq), keys::sum(&self.ns, s, seq))
                 }
-                DeleteJob::Marker(s, q) => {
-                    (Purpose::DeleteMarker(s, q), keys::trim_ckpt(&self.ns, s, q))
-                }
             };
             self.send(purpose, StorageRequest::Delete { key });
         }
     }
 
-    /// A checkpoint is gone: its summaries go next, then its checkpoint marker (deleting a
-    /// missing one is free).
-    fn on_checkpoint_deleted(&mut self, s: SegNo, q: Seq) {
+    /// A checkpoint is gone: its summaries go next.
+    fn on_checkpoint_deleted(&mut self, s: SegNo) {
         self.summarised.remove(&s);
         let Some(w) = self.write_mut() else {
             return;
         };
-        w.to_delete.push(DeleteJob::Marker(s, q));
         for seq in w.summaries_of.remove(&s).unwrap_or_default() {
             w.to_delete.push(DeleteJob::Summary(s, seq));
         }

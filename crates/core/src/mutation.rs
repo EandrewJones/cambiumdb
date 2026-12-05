@@ -55,8 +55,6 @@ pub enum Mutation {
     /// A GC pass sends its deletes together with its marker put, not after the marker is
     /// confirmed.
     DeleteBeforeMarker,
-    /// Thinning with log retention off deletes without putting its checkpoint marker first.
-    ThinningSkipsMarker,
     /// The core reader classifies every failed read `Corrupt`, whatever the `trim/` listing
     /// shows.
     ReaderIgnoresMarker,

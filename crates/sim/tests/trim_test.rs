@@ -54,14 +54,14 @@ fn trim_profile_reads_and_damages() {
     let n = |i| cov.count(i);
     eprintln!(
         "trimmed {} busy {} retried {} damage reader {} open {} T27 {}",
-        n(Item::Reader(ReaderItem::TrimmedByHistory)),
+        n(Item::Reader(ReaderItem::Trimmed)),
         n(Item::Reader(ReaderItem::Busy)),
         n(Item::Reader(ReaderItem::Retried)),
         n(Item::Damage(DamageItem::Reader)),
         n(Item::Damage(DamageItem::Open)),
         n(Item::Transition(Transition::T27)),
     );
-    assert!(n(Item::Reader(ReaderItem::TrimmedByHistory)) > 0);
+    assert!(n(Item::Reader(ReaderItem::Trimmed)) > 0);
     assert!(n(Item::Reader(ReaderItem::Busy)) + n(Item::Reader(ReaderItem::Retried)) > 0);
     assert!(n(Item::Damage(DamageItem::Reader)) > 0);
     assert!(n(Item::Damage(DamageItem::Open)) > 0);
@@ -105,7 +105,7 @@ fn scripted_restart_reaches_t29() {
     use cambiumdb_core::keys;
     use cambiumdb_core::owner::{Notice, Owner};
     use cambiumdb_core::types::{InstanceId, SegNo, Seq};
-    use cambiumdb_sim::invariants::markers_landed;
+    use cambiumdb_sim::invariants::marker_landed;
     use cambiumdb_sim::scheduler::CompactorSetup;
     use cambiumdb_sim::{FaultRates, Sim};
 
@@ -121,9 +121,8 @@ fn scripted_restart_reaches_t29() {
             );
             cfg.faults = FaultRates::none();
             (cfg.crash_rate, cfg.pause_rate, cfg.readers, cfg.damage) = (0.0, 0.0, 0, false);
-            cfg.compactors.mixed = None;
             let run = real::simulate(cfg, FaultProfile::Trim.owner_config());
-            let (f_g, _) = markers_landed(run.sim.storage(), None).history?;
+            let (f_g, _) = marker_landed(run.sim.storage(), None)?;
             let objects = run.sim.storage().objects().clone();
             let hole = (2..f_g.0).any(|s| !objects.contains_key(&keys::log(&ns, SegNo(s))));
             hole.then_some((objects, f_g))

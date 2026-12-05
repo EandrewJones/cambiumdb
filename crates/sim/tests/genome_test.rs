@@ -48,7 +48,7 @@ fn parse_error_names_line_and_key() {
     assert!(err.contains("line 3") && err.contains("colour"), "{err}");
 
     let err = Genome::parse(&format!("{text}seed = 5\n")).unwrap_err();
-    assert!(err.contains("line 17") && err.contains("seed"), "{err}");
+    assert!(err.contains("line 16") && err.contains("seed"), "{err}");
 
     let err = Genome::parse(&with_line(&text, 2, "latency = carrier-pigeon")).unwrap_err();
     assert!(err.contains("line 2") && err.contains("latency"), "{err}");
@@ -140,7 +140,6 @@ fn corner_genomes_finish() {
                                 pause_rate: MAX_PAUSE_RATE,
                                 // The corner: every trim actor on.
                                 damage: true,
-                                mixed_compactor: true,
                             };
                             let run = g.run();
                             assert!(

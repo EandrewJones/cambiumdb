@@ -16,11 +16,11 @@
 //! it deleted (spec section 3.6.4). Nothing outside the namespace's `log/`, `blob/`, `ckpt/`,
 //! `sum/` and `trim/` is ever planned, so `epoch/` objects are never deleted.
 //!
-//! **Trim markers** (spec section 3.6). The compactor puts the history marker `trim/F-q` of the
-//! floor it chose, and has it confirmed, before it sends any delete of a plan. A plan never
-//! deletes a marker at or above its own floor, so the largest marker of each kind is never
-//! deleted. [`largest_markers`] reads a `trim/` listing as readers and recovery do.
-use crate::keys::{self, MarkerKind};
+//! **Trim markers** (spec section 3.6). The compactor puts the marker `trim/F-q` of the floor it
+//! chose, and has it confirmed, before it sends any delete of a plan. A plan never deletes a
+//! marker at or above its own floor, so the largest marker is never deleted.
+//! [`largest_marker`] reads a `trim/` listing as readers and recovery do.
+use crate::keys;
 use crate::storage::Key;
 use crate::types::{CheckpointSummary, Namespace, SegNo, Seq};
 use std::collections::BTreeSet;
@@ -32,45 +32,29 @@ pub struct LogRetention {
     pub keep_checkpoints: u32,
 }
 
-/// The largest marker of each kind in one `trim/` listing, as `(segment, last_seq)` pairs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct Markers {
-    /// G: the largest history marker, the floor of the highest GC pass that confirmed one.
-    pub history: Option<(SegNo, Seq)>,
-    /// K: the largest checkpoint marker, the highest cut of a thinning with log retention off.
-    pub checkpoint: Option<(SegNo, Seq)>,
+/// G, the largest marker in one `trim/` listing, as `(segment, last_seq)`: the floor of the
+/// highest GC pass that confirmed one. Order-independent (S3 Express lists unordered); keys
+/// that are not markers are ignored.
+pub fn largest_marker(listed: &[Key]) -> Option<(SegNo, Seq)> {
+    listed.iter().filter_map(keys::parse_trim).max()
 }
 
-/// The maximum parsed pair of each kind in `listed`. Order-independent (S3 Express lists
-/// unordered); keys that are not markers are ignored.
-pub fn largest_markers(listed: &[Key]) -> Markers {
-    let mut out = Markers::default();
-    for (s, q, kind) in listed.iter().filter_map(keys::parse_trim) {
-        let slot = match kind {
-            MarkerKind::History => &mut out.history,
-            MarkerKind::Checkpoint => &mut out.checkpoint,
-        };
-        *slot = (*slot).max(Some((s, q)));
-    }
-    out
-}
-
-/// The listed markers of either kind strictly below `floor`, in key order.
+/// The listed markers strictly below `floor`, in key order.
 fn markers_below(ns: &Namespace, listed: &[Key], floor: (SegNo, Seq)) -> BTreeSet<Key> {
     let prefix = keys::trim_prefix(ns);
     listed
         .iter()
         .filter(|k| k.as_str().starts_with(prefix.as_str()))
-        .filter(|k| keys::parse_trim(k).is_some_and(|(s, q, _)| (s, q) < floor))
+        .filter(|k| keys::parse_trim(k).is_some_and(|m| m < floor))
         .cloned()
         .collect()
 }
 
-/// Both markers of each checkpoint in `deleted`, ascending: deleting a missing one is free.
+/// The marker of each checkpoint in `deleted`, ascending: deleting a missing one is free.
 fn markers_of(ns: &Namespace, deleted: impl IntoIterator<Item = (SegNo, Seq)>) -> Vec<Key> {
     deleted
         .into_iter()
-        .flat_map(|(s, q)| [keys::trim(ns, s, q), keys::trim_ckpt(ns, s, q)])
+        .map(|(s, q)| keys::trim(ns, s, q))
         .collect()
 }
 
@@ -250,7 +234,7 @@ pub fn plan_range(
 }
 
 /// Sweep: every log slot listed below the floor, and every blob listed at or below it, that is
-/// neither pinned nor an epoch start; then every listed marker of either kind strictly below
+/// neither pinned nor an epoch start; then every listed marker strictly below
 /// the floor's `(segment, last_seq)` (never the pass's own, nor a racing pass's higher one).
 ///
 /// `listed_log` and `listed_blobs` are what Lists of [`prefixes_at_or_below`] on `log/` and

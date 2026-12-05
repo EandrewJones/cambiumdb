@@ -2,7 +2,7 @@
 //! stray, and the List prefixes below the floor cover exactly the slots `1..=floor`.
 use cambiumdb_core::keys;
 use cambiumdb_core::retention::{
-    largest_markers, plan_range, plan_sweep, prefixes_at_or_below, GcPlan, Markers,
+    largest_marker, plan_range, plan_sweep, prefixes_at_or_below, GcPlan,
 };
 use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::*;
@@ -25,7 +25,7 @@ struct World {
     listed_sums: Vec<Key>,
     listed_log: Vec<Key>,
     listed_blobs: Vec<Key>,
-    /// The `trim/` listing: markers of either kind, some above the floor (a racing pass's).
+    /// The `trim/` listing: markers, some above the floor (a racing pass's).
     listed_trim: Vec<Key>,
 }
 
@@ -50,7 +50,7 @@ fn world() -> impl Strategy<Value = World> {
             proptest::collection::vec(blob.clone(), 0..12), // listed strays
             proptest::collection::btree_set(1..=top, 0..8), // previously pinned segments
             proptest::collection::btree_set(blob, 0..6),  // previously pinned blobs
-            proptest::collection::btree_set((1..=top, any::<bool>()), 0..8), // markers
+            proptest::collection::btree_set(1..=top, 0..8), // markers
         )
             .prop_map(
                 move |(
@@ -126,10 +126,8 @@ fn world() -> impl Strategy<Value = World> {
                     };
                     let mut listed_trim: Vec<Key> = markers
                         .into_iter()
-                        .chain([(f, false)])
-                        .map(|(n, ckpt)| {
-                            pair_key(if ckpt { keys::trim_ckpt } else { keys::trim }, n)
-                        })
+                        .chain([f])
+                        .map(|n| pair_key(keys::trim, n))
                         .collect();
                     listed_trim.push(keys::trim(&Namespace::new("m").unwrap(), SegNo(1), Seq(1)));
                     listed_trim.push(keys::log(&ns(), SegNo(1)));
@@ -227,9 +225,9 @@ fn needed_violations(w: &World, p: &GcPlan) -> Vec<String> {
             } else {
                 None
             }
-        } else if let Some((m, q, _)) = keys::parse_trim(k) {
+        } else if let Some(m) = keys::parse_trim(k) {
             let later = &p.delete[i..];
-            if (m, q) >= floor_pair {
+            if m >= floor_pair {
                 Some("marker at or above the floor")
             } else if later.iter().any(|l| !l.as_str().contains("/trim/")) {
                 Some("marker before another delete")
@@ -292,7 +290,7 @@ proptest! {
         }
         for k in &w.listed_trim {
             let ours = k.as_str().starts_with("ns/n/");
-            if ours && keys::parse_trim(k).is_some_and(|(m, q, _)| (m, q) < (f.segment, f.last_seq)) {
+            if ours && keys::parse_trim(k).is_some_and(|m| m < (f.segment, f.last_seq)) {
                 want.insert(k);
             }
         }
@@ -325,10 +323,9 @@ proptest! {
             if pair.is_some_and(|c| c < (f.segment, f.last_seq)) {
                 want.insert(k.clone());
             }
-            // Both markers of every checkpoint the pass deletes.
+            // The marker of every checkpoint the pass deletes.
             if let Some((m, q)) = keys::parse_ckpt(k).filter(|&c| c < (f.segment, f.last_seq)) {
                 want.insert(keys::trim(&ns(), m, q));
-                want.insert(keys::trim_ckpt(&ns(), m, q));
             }
         }
         prop_assert_eq!(ranged, want.iter().collect::<BTreeSet<_>>());
@@ -336,47 +333,33 @@ proptest! {
         prop_assert_eq!(sweep.pinned_segments, f.pinned_segments.len() as u64);
     }
 
-    /// The largest marker of each kind is the maximum of the parsed pairs: any order of the
-    /// listing, with other keys mixed in, gives the same `Markers`.
+    /// The largest marker is the maximum of the parsed pairs: any order of the listing, with
+    /// other keys among them, gives the same one.
     #[test]
     fn largest_marker_ignores_order(
-        markers in proptest::collection::vec((0u64..50, 0u64..50, any::<bool>()), 0..12),
+        markers in proptest::collection::vec((0u64..50, 0u64..50), 0..12),
         foreign in proptest::collection::vec(0u64..50, 0..6),
         shuffle in proptest::collection::vec(any::<prop::sample::Index>(), 0..24),
     ) {
         let mut listed: Vec<Key> = markers
             .iter()
-            .map(|&(m, q, ckpt)| {
-                let k = if ckpt { keys::trim_ckpt } else { keys::trim };
-                k(&ns(), SegNo(m), Seq(q))
-            })
+            .map(|&(m, q)| keys::trim(&ns(), SegNo(m), Seq(q)))
             .collect();
         for &n in &foreign {
             listed.push(keys::ckpt(&ns(), SegNo(n), Seq(n)));
             listed.push(keys::log(&ns(), SegNo(n)));
         }
-        let want = Markers {
-            history: markers
-                .iter()
-                .filter(|m| !m.2)
-                .map(|&(m, q, _)| (SegNo(m), Seq(q)))
-                .max(),
-            checkpoint: markers
-                .iter()
-                .filter(|m| m.2)
-                .map(|&(m, q, _)| (SegNo(m), Seq(q)))
-                .max(),
-        };
-        prop_assert_eq!(largest_markers(&listed), want);
+        let want = markers.iter().map(|&(m, q)| (SegNo(m), Seq(q))).max();
+        prop_assert_eq!(largest_marker(&listed), want);
         let n = listed.len();
         if n > 1 {
             for (i, ix) in shuffle.iter().enumerate() {
                 listed.swap(i % n, ix.index(n));
             }
         }
-        prop_assert_eq!(largest_markers(&listed), want);
+        prop_assert_eq!(largest_marker(&listed), want);
         listed.reverse();
-        prop_assert_eq!(largest_markers(&listed), want);
+        prop_assert_eq!(largest_marker(&listed), want);
     }
 
     /// A slot key matches one of the prefixes exactly when its slot is in `1..=floor`, and

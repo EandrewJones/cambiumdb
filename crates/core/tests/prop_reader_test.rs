@@ -1,17 +1,17 @@
 //! Properties of the reader's classification (compaction-retention spec section 3.6.6):
-//! `classify` is the spec's four clauses, and a reader interleaved with honest garbage
-//! collection and thinning never reads `Corrupt`.
+//! `classify` is the spec's three clauses, and a reader interleaved with honest garbage
+//! collection (log retention on) or thinning (off) never reads `Corrupt`.
 mod support;
 
 use bytes::Bytes;
 use cambiumdb_core::coverage::Coverage;
 use cambiumdb_core::encoding::encode_checkpoint;
 use cambiumdb_core::index::{replay, Index};
-use cambiumdb_core::keys::{self, MarkerKind};
+use cambiumdb_core::keys;
 use cambiumdb_core::reader::{
     classify, Classification, ReadFailure, Reader, ReaderStep, StateReader,
 };
-use cambiumdb_core::retention::{largest_markers, Markers};
+use cambiumdb_core::retention::largest_marker;
 use cambiumdb_core::storage::{Key, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use proptest::prelude::*;
@@ -22,36 +22,18 @@ use support::{build_log, ns, store_exec, Built, SegSpec, Store};
 // ---- classify against a transcription of the spec ------------------------------------------
 
 /// Spec section 3.6.6, clause by clause.
-fn spec(
-    seq: Seq,
-    g: Option<(SegNo, Seq)>,
-    k: Option<(SegNo, Seq)>,
-    listing: Option<&[(SegNo, Seq)]>,
-    every_relist_differed: bool,
-) -> Classification {
+fn spec(seq: Seq, g: Option<(SegNo, Seq)>, every_relist_differed: bool) -> Classification {
     // 1. seq < q_g
     if let Some((_, q_g)) = g {
         if seq < q_g {
-            return Classification::Trimmed {
-                oldest: q_g,
-                by: MarkerKind::History,
-            };
+            return Classification::Trimmed { oldest: q_g };
         }
     }
-    // 2. else, ckpt/F_g-q_g is not in the last listing and seq < q_k (state_at only)
-    if let (Some(g), Some((_, q_k)), Some(listing)) = (g, k, listing) {
-        if !listing.contains(&g) && seq < q_k {
-            return Classification::Trimmed {
-                oldest: q_k,
-                by: MarkerKind::Checkpoint,
-            };
-        }
-    }
-    // 3. else, every re-list differed: Busy
+    // 2. else, every re-list differed: Busy
     if every_relist_differed {
         return Classification::Busy;
     }
-    // 4. else: Corrupt
+    // 3. else: Corrupt
     Classification::Corrupt
 }
 
@@ -59,61 +41,36 @@ fn pair() -> impl Strategy<Value = (SegNo, Seq)> {
     (0u64..12, 0u64..40).prop_map(|(s, q)| (SegNo(s), Seq(q)))
 }
 
-/// History and checkpoint markers, as `(segment, last_seq)` pairs.
-type MarkerPairs = (Vec<(SegNo, Seq)>, Vec<(SegNo, Seq)>);
-
-fn markers() -> impl Strategy<Value = MarkerPairs> {
-    (
-        proptest::collection::vec(pair(), 0..4),
-        proptest::collection::vec(pair(), 0..4),
-    )
-}
-
 proptest! {
     #[test]
     fn classify_matches_spec(
-        (history, checkpoint) in markers(),
+        markers in proptest::collection::vec(pair(), 0..4),
         seq in 0u64..45,
-        listing in proptest::collection::vec(pair(), 0..6),
-        include_floor in any::<bool>(),
-        value_read in any::<bool>(),
         changed in any::<bool>(),
     ) {
         let ns = ns();
-        // A `trim/` listing in any order, with a key that is not a marker.
-        let mut listed: Vec<Key> = history.iter().map(|&(s, q)| keys::trim(&ns, s, q))
-            .chain(checkpoint.iter().map(|&(s, q)| keys::trim_ckpt(&ns, s, q)))
-            .chain([keys::ckpt(&ns, SegNo(99), Seq(99))])
+        // A `trim/` listing in any order, with keys that are not markers.
+        let mut listed: Vec<Key> = markers.iter().map(|&(s, q)| keys::trim(&ns, s, q))
+            .chain([
+                keys::ckpt(&ns, SegNo(99), Seq(99)),
+                Key::new(format!("ns/{}/trim/{:020}-{:020}-ckpt", ns.as_str(), 50, 50)).unwrap(),
+            ])
             .collect();
         listed.reverse();
-        let m: Markers = largest_markers(&listed);
-        prop_assert_eq!(m.history, history.iter().copied().max());
-        prop_assert_eq!(m.checkpoint, checkpoint.iter().copied().max());
+        let g = largest_marker(&listed);
+        prop_assert_eq!(g, markers.iter().copied().max());
+        let got = classify(Seq(seq), g, changed);
+        prop_assert_eq!(got, spec(Seq(seq), g, changed));
 
-        let mut listing = listing;
-        if let (true, Some(g)) = (include_floor, m.history) {
-            listing.push(g);
-        }
-        listing.sort_unstable();
-        listing.dedup();
-        let last = if value_read { None } else { Some(&listing[..]) };
-        let changed = changed && !value_read;
-        let got = classify(Seq(seq), m, last, changed);
-        prop_assert_eq!(got, spec(Seq(seq), m.history, m.checkpoint, last, changed));
-
-        // Corollaries: no history marker, never Trimmed; at or above both markers, never.
+        // Corollaries: no marker, never Trimmed; at or above it, never.
         let trimmed = matches!(got, Classification::Trimmed { .. });
-        if m.history.is_none() {
-            prop_assert!(!trimmed, "trimmed without a history marker");
-        }
-        let top = m.history.map(|g| g.1).max(m.checkpoint.map(|k| k.1)).unwrap_or(Seq(0));
-        if Seq(seq) >= top {
-            prop_assert!(!trimmed, "trimmed at or above every marker");
+        if Seq(seq) >= g.map_or(Seq(0), |g| g.1) {
+            prop_assert!(!trimmed, "trimmed at or above the marker");
         }
     }
 }
 
-// ---- a reader interleaved with honest GC and thinning --------------------------------------
+// ---- a reader interleaved with honest GC (retention on) or thinning (off) -------------------
 
 /// A reader only reads.
 fn exec(store: &mut Store, req: &StorageRequest) -> StorageResponse {
@@ -151,18 +108,28 @@ enum Pass {
     /// listed checkpoint that has none, then floors its GC there, marker first (re-review N1).
     LaggingCheckpoint(u8),
     /// Retention-off thinning cut at the `n`-th listed checkpoint (mod count) that is not the
-    /// newest: the checkpoint marker, then the checkpoints below the cut.
+    /// newest: the checkpoints below the cut, with no marker (spec section 3.6.5).
     Thin(u8),
 }
 
-fn pass() -> impl Strategy<Value = Pass> {
-    prop_oneof![
-        (1u8..4).prop_map(Pass::Checkpoint),
-        any::<u8>().prop_map(Pass::Gc),
-        any::<u8>().prop_map(Pass::LaggingGc),
-        any::<u8>().prop_map(Pass::LaggingCheckpoint),
-        any::<u8>().prop_map(Pass::Thin),
-    ]
+/// The passes of a namespace with log retention on (GC, lagging or not) or off (thinning):
+/// one namespace never runs both (spec section 3.6.11).
+fn pass(retention: bool) -> BoxedStrategy<Pass> {
+    if retention {
+        prop_oneof![
+            (1u8..4).prop_map(Pass::Checkpoint),
+            any::<u8>().prop_map(Pass::Gc),
+            any::<u8>().prop_map(Pass::LaggingGc),
+            any::<u8>().prop_map(Pass::LaggingCheckpoint),
+        ]
+        .boxed()
+    } else {
+        prop_oneof![
+            (1u8..4).prop_map(Pass::Checkpoint),
+            any::<u8>().prop_map(Pass::Thin),
+        ]
+        .boxed()
+    }
 }
 
 struct World {
@@ -229,9 +196,9 @@ impl World {
         self.store.keys().filter_map(keys::parse_ckpt).collect()
     }
 
-    fn markers(&self) -> Markers {
+    fn marker(&self) -> Option<(SegNo, Seq)> {
         let trims: Vec<Key> = self.store.keys().cloned().collect();
-        largest_markers(&trims)
+        largest_marker(&trims)
     }
 
     /// The steps of `pass`, planned now; empty when it has nothing to do.
@@ -247,7 +214,7 @@ impl World {
                 vec![Step::Put(keys::ckpt(&ns(), SegNo(s), self.q(s)))]
             }
             Pass::Gc(pick) | Pass::LaggingGc(pick) => {
-                let g = self.markers().history;
+                let g = self.marker();
                 let lagging = matches!(pass, Pass::LaggingGc(_));
                 let candidates: Vec<_> = ckpts
                     .iter()
@@ -288,16 +255,12 @@ impl World {
                     return vec![];
                 }
                 let below_newest = &ckpts[..ckpts.len() - 1];
-                let (f, q) = below_newest[pick as usize % below_newest.len()];
-                let mut steps = vec![Step::Put(keys::trim_ckpt(&ns(), f, q))];
-                let deleted: Vec<_> = ckpts.iter().filter(|c| **c < (f, q)).copied().collect();
-                for &(s, cq) in &deleted {
-                    steps.push(Step::Delete(keys::ckpt(&ns(), s, cq)));
-                }
-                for &(s, cq) in &deleted {
-                    steps.push(Step::Delete(keys::trim_ckpt(&ns(), s, cq)));
-                }
-                steps
+                let cut = below_newest[pick as usize % below_newest.len()];
+                ckpts
+                    .iter()
+                    .filter(|c| **c < cut)
+                    .map(|&(s, cq)| Step::Delete(keys::ckpt(&ns(), s, cq)))
+                    .collect()
             }
         }
     }
@@ -319,7 +282,6 @@ impl World {
         }
         for &(s, cq) in &deleted {
             steps.push(Step::Delete(keys::trim(&ns(), s, cq)));
-            steps.push(Step::Delete(keys::trim_ckpt(&ns(), s, cq)));
         }
         steps
     }
@@ -346,9 +308,9 @@ fn segments() -> impl Strategy<Value = Vec<Vec<u8>>> {
 }
 
 /// One interleaving: a log, its first checkpoints, two compactors' passes (their steps
-/// interleave), how many compactor steps run before the read starts, which of the reader
-/// (0) and the two compactors (1, 2: one step; 3, 4: a whole pass) steps next, and the read's
-/// seq.
+/// interleave; both of one namespace, so both with log retention on or both off), how many
+/// compactor steps run before the read starts, which of the reader (0) and the two compactors
+/// (1, 2: one step; 3, 4: a whole pass) steps next, and the read's seq.
 type Case = (
     Vec<Vec<u8>>,
     Vec<usize>,
@@ -359,17 +321,19 @@ type Case = (
 );
 
 fn case() -> impl Strategy<Value = Case> {
-    (
-        segments(),
-        proptest::collection::vec(any::<usize>(), 0..4),
-        [
-            proptest::collection::vec(pass(), 0..8),
-            proptest::collection::vec(pass(), 0..8),
-        ],
-        0usize..40,
-        proptest::collection::vec(0u8..5, 0..100),
-        any::<u64>(),
-    )
+    any::<bool>().prop_flat_map(|retention| {
+        (
+            segments(),
+            proptest::collection::vec(any::<usize>(), 0..4),
+            [
+                proptest::collection::vec(pass(retention), 0..8),
+                proptest::collection::vec(pass(retention), 0..8),
+            ],
+            0usize..40,
+            proptest::collection::vec(0u8..5, 0..100),
+            any::<u64>(),
+        )
+    })
 }
 
 /// Runs one interleaving; returns the read's result and the reader's coverage. Fails when an
@@ -438,6 +402,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
     #[test]
     fn reader_never_corrupt_on_honest_store(c in case()) {
+        let thinning = c.2.iter().flatten().any(|p| matches!(p, Pass::Thin(_)));
         let (out, _) = interleave(c)?;
         if let Err(e) = out {
             prop_assert!(
@@ -445,28 +410,31 @@ proptest! {
                 "honest store read {:?}",
                 e
             );
+            // With log retention off no marker exists: never `Trimmed`.
+            prop_assert!(
+                !(thinning && matches!(e, ReadFailure::Trimmed { .. })),
+                "retention off read {:?}",
+                e
+            );
         }
     }
 }
 
-/// Re-review N1 (ruling R60), aimed: GC and thinning run first, the read starts, and just
-/// before its `trim/` List a lagging compactor writes a checkpoint below the newest and floors
-/// its GC there. Returns the read's result; fails when an `Ok` differs from the untouched
-/// store's state.
+/// Aimed: GC runs first, the read starts, and just before its `trim/` List a lagging
+/// compactor writes a checkpoint below the newest and floors its GC there. Returns the read's
+/// result; fails when an `Ok` differs from the untouched store's state.
 fn lagging_race(
     segments: &[Vec<u8>],
     ckpts: &[usize],
-    (gc, thin, lag): (u8, u8, u8),
+    (gc, lag): (u8, u8),
     seq_pick: u64,
 ) -> Result<Result<(), ReadFailure>, TestCaseError> {
     let mut w = World::new(segments, ckpts);
     let last = w.q(w.log.len() as u64);
     let seq = Seq(seq_pick % (last.0 + 1));
     let want = drive_alone(&w.store, seq, last);
-    for pass in [Pass::Gc(gc), Pass::Thin(thin)] {
-        for step in w.plan(pass) {
-            w.apply(step);
-        }
+    for step in w.plan(Pass::Gc(gc)) {
+        w.apply(step);
     }
     let mut reader = StateReader::new(&ns(), seq, last);
     let mut raced = false;
@@ -500,15 +468,14 @@ fn lagging_race(
     })
 }
 
-/// A log, its first checkpoints, the picks of the GC, thinning and lagging passes, and the
-/// read's seq.
-type RaceCase = (Vec<Vec<u8>>, Vec<usize>, (u8, u8, u8), u64);
+/// A log, its first checkpoints, the picks of the GC and lagging passes, and the read's seq.
+type RaceCase = (Vec<Vec<u8>>, Vec<usize>, (u8, u8), u64);
 
 fn race_case() -> impl Strategy<Value = RaceCase> {
     (
         segments(),
         proptest::collection::vec(any::<usize>(), 2..6),
-        (any::<u8>(), any::<u8>(), any::<u8>()),
+        (any::<u8>(), any::<u8>()),
         any::<u64>(),
     )
 }
@@ -527,8 +494,8 @@ proptest! {
     }
 }
 
-/// The interleavings are not vacuous: over a fixed run they reach a retry and both `Trimmed`
-/// clauses, and reads that succeed.
+/// The interleavings are not vacuous: over a fixed run they reach a retry and `Trimmed`, and
+/// reads that succeed.
 #[cfg(feature = "coverage")]
 #[test]
 fn interleavings_reach_every_clause() {
@@ -550,11 +517,7 @@ fn interleavings_reach_every_clause() {
         total.merge(&cov);
     }
     assert!(ok > 0);
-    for item in [
-        ReaderItem::Retried,
-        ReaderItem::TrimmedByHistory,
-        ReaderItem::TrimmedByCheckpoint,
-    ] {
+    for item in [ReaderItem::Retried, ReaderItem::Trimmed] {
         assert!(
             total.count(Item::Reader(item)) > 0,
             "{item:?} never reached"

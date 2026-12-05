@@ -23,9 +23,6 @@ use std::collections::{BTreeMap, VecDeque};
 ///   in flight still take effect) and a replacement with the same config starts.
 /// - **A late one.** With `late`, one more compactor with that config starts at a time drawn
 ///   uniformly from the first half of the workload, as a zombie run's second owner does.
-/// - **A mixed one.** With `mixed`, one more (the trim profile's: log retention off, so it
-///   thins under checkpoint markers) starts at a time drawn uniformly over the workload from
-///   the run's second random stream.
 #[derive(Debug, Clone)]
 pub struct CompactorSetup {
     /// The namespace they serve: the run's one namespace.
@@ -35,10 +32,9 @@ pub struct CompactorSetup {
     pub config: CompactorConfig,
     /// The pool's budget for resident indexes (the engine's `compactor_memory_bytes`).
     pub memory_bytes: u64,
-    /// The config of one more compactor that starts at a random time, if any.
+    /// The config of one more compactor that starts at a random time, if any. Every
+    /// compactor of a run uses `config`'s log retention, on or off (spec section 3.6.11).
     pub late: Option<CompactorConfig>,
-    /// The config of one more that starts at a random time drawn from the second stream.
-    pub mixed: Option<CompactorConfig>,
 }
 
 impl CompactorSetup {
@@ -50,7 +46,6 @@ impl CompactorSetup {
             config: CompactorConfig::default(),
             memory_bytes: 0,
             late: None,
-            mixed: None,
         }
     }
 }

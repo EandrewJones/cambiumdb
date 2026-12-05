@@ -96,10 +96,6 @@ fn history(store: &mut Store, log: &[Built], s: u64) {
     store.insert(keys::trim(&ns(), SegNo(s), q(log, s)), Bytes::new());
 }
 
-fn ckpt_marker(store: &mut Store, log: &[Built], s: u64) {
-    store.insert(keys::trim_ckpt(&ns(), SegNo(s), q(log, s)), Bytes::new());
-}
-
 fn drop_log(store: &mut Store, slots: impl IntoIterator<Item = u64>) {
     for s in slots {
         store.remove(&keys::log(&ns(), SegNo(s)));
@@ -293,30 +289,20 @@ fn busy_below_marker_is_trimmed() {
     );
 }
 
-/// Clause 2: GC's floor is at 2; a retention-off thinner cut at 5 deleted ckpt/2 and ckpt/4
-/// under its checkpoint marker. A read at 3 needs the floor checkpoint (log/1 below the floor
-/// was GC'd).
-fn thinned_floor(with_ckpt_marker: bool) -> (Vec<Built>, Store) {
+/// GC's floor is at 2 (log/1 below it is gone); its floor checkpoint ckpt/2 is missing, which
+/// only damage can do while its marker is the largest: a read at 3 needs it, and reads
+/// `Corrupt`.
+#[test]
+fn floor_checkpoint_missing_is_corrupt() {
     let log = log6();
-    let mut store = store_with(&log, &[2, 4, 5]);
+    let mut store = store_with(&log, &[2, 5]);
     history(&mut store, &log, 2);
     drop_log(&mut store, [1]);
-    if with_ckpt_marker {
-        ckpt_marker(&mut store, &log, 5);
-    }
     store.remove(&ckpt_key(&log, 2));
-    store.remove(&ckpt_key(&log, 4));
-    (log, store)
-}
-
-#[test]
-fn floor_checkpoint_thinned_under_checkpoint_marker_is_trimmed() {
-    let (log, mut store) = thinned_floor(true);
-    assert_eq!(
-        state_at(&mut store, &log, q(&log, 3)).unwrap_err(),
-        ReadFailure::Trimmed { oldest: q(&log, 5) }
-    );
-    // At the cut the thinner's checkpoint is there.
+    assert!(matches!(
+        state_at(&mut store, &log, q(&log, 3)),
+        Err(ReadFailure::Corrupt(_))
+    ));
     assert_eq!(
         state_at(&mut store, &log, q(&log, 5)).unwrap(),
         index_through(&log, 5)
@@ -324,20 +310,10 @@ fn floor_checkpoint_thinned_under_checkpoint_marker_is_trimmed() {
 }
 
 #[test]
-fn floor_checkpoint_missing_without_checkpoint_marker_is_corrupt() {
-    let (log, mut store) = thinned_floor(false);
-    assert!(matches!(
-        state_at(&mut store, &log, q(&log, 3)),
-        Err(ReadFailure::Corrupt(_))
-    ));
-}
-
-#[test]
 fn no_history_marker_never_trimmed() {
-    // Retention off everywhere: thinning wrote a checkpoint marker, nobody a history marker.
+    // Retention off: no marker exists, so a failure is damage.
     let log = log6();
     let mut store = store_with(&log, &[5]);
-    ckpt_marker(&mut store, &log, 5);
     drop_log(&mut store, [2]);
     for slot in [1, 2, 3] {
         assert!(
@@ -547,18 +523,13 @@ fn ignores_marker_mutation_reads_corrupt() {
     assert!(matches!(got, Err(ReadFailure::Corrupt(_))), "{got:?}");
 }
 
-/// Ruling R58: clause 2 confirms with a `ckpt/` listing taken after the `trim/` List. Here a
-/// retention-off thinner's cut is at 5 (checkpoint marker); the read at seq q3 fails on
-/// damage (log/3 missing) with a stable listing of ckpt/5 alone. Before its `trim/` List a
-/// lagging compactor writes the older checkpoint C = ckpt/2 and floors its GC there. The
-/// re-list lacks C because C did not exist yet, not because it was deleted: the confirming
-/// List shows it, so the read retries from C (ruling R60), meets the damage again with a
-/// stable listing, and reads `Corrupt`.
+/// A read at seq q3 fails on damage (log/3 missing) with a stable listing of ckpt/5 alone.
+/// Before its `trim/` List a lagging compactor writes the older checkpoint ckpt/2 and floors
+/// its GC there: the read is above that marker, so the damage reads `Corrupt`, not `Trimmed`.
 #[test]
 fn lagging_floor_written_after_relist_is_corrupt_not_trimmed() {
     let log = log6();
     let mut store = store_with(&log, &[5]);
-    ckpt_marker(&mut store, &log, 5);
     drop_log(&mut store, [3]); // damage above the floor-to-be
     let (out, issued) = drive(
         StateReader::new(&ns(), q(&log, 3), last(&log)),
@@ -574,95 +545,8 @@ fn lagging_floor_written_after_relist_is_corrupt_not_trimmed() {
         Err(ReadFailure::Corrupt(m)) => assert!(m.contains("log/"), "{m}"),
         other => panic!("expected Corrupt, got {other:?}"),
     }
-    // The first List, the re-list, the confirming List (which shows C: retry), and the
-    // retry's re-list (stable); a `trim/` List after each failed attempt.
-    assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 4);
-    assert_eq!(issued.iter().filter(|r| is_trim_list(r)).count(), 2);
-    assert!(issued
-        .iter()
-        .any(|r| matches!(r, StorageRequest::Get { key, .. } if *key == ckpt_key(&log, 2))));
-}
-
-/// Re-review N1 (ruling R60): an honest store. GC at 3 trimmed log/2 and thinning cut at 5
-/// (checkpoint marker) deleted ckpt/3. The read at q4 replays from log/1 into GC's hole with a
-/// stable re-list of ckpt/5 alone. Then a lagging compactor writes C = ckpt/4 and floors its
-/// GC there. Clause 2 holds against the re-list, but the confirming List shows C: the read
-/// retries from C and succeeds, never `Corrupt`.
-fn n1_store() -> (Vec<Built>, Store) {
-    let log = log6();
-    let mut store = store_with(&log, &[3, 5]);
-    history(&mut store, &log, 3);
-    drop_log(&mut store, [2]);
-    ckpt_marker(&mut store, &log, 5);
-    store.remove(&ckpt_key(&log, 3));
-    (log, store)
-}
-
-fn lagging_c(log: &[Built]) -> impl FnMut(&StorageRequest, &mut Store) + '_ {
-    move |req, store| {
-        if is_trim_list(req) && !store.contains_key(&ckpt_key(log, 4)) {
-            put_ckpt(store, log, 4);
-            history(store, log, 4);
-        }
-    }
-}
-
-#[test]
-fn lagging_checkpoint_after_relist_retries_not_corrupt() {
-    let (log, mut store) = n1_store();
-    let (out, issued) = drive(
-        StateReader::new(&ns(), q(&log, 4), last(&log)),
-        &mut store,
-        lagging_c(&log),
-    );
-    assert_eq!(out.unwrap(), index_through(&log, 4));
-    assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 3);
-    assert_eq!(issued.iter().filter(|r| is_trim_list(r)).count(), 1);
-}
-
-/// The same race on the last attempt: no attempt is left to retry, so `Busy`.
-#[test]
-fn lagging_checkpoint_on_the_last_attempt_is_busy() {
-    let (log, mut store) = n1_store();
-    // Two attempts spent first: an unreadable qualifying checkpoint appears, then goes.
-    let fake = ckpt_key(&log, 1);
-    let mut lists = 0;
-    let mut lagging = lagging_c(&log);
-    let (out, _) = drive(
-        StateReader::new(&ns(), q(&log, 4), last(&log)),
-        &mut store,
-        |req, store| {
-            if is_ckpt_list(req) {
-                lists += 1;
-                match lists {
-                    2 => drop(store.insert(fake.clone(), Bytes::from_static(b"x"))),
-                    3 => drop(store.remove(&fake)),
-                    _ => {}
-                }
-            }
-            lagging(req, store);
-        },
-    );
-    assert_eq!(
-        out.unwrap_err(),
-        ReadFailure::Busy {
-            seq: q(&log, 4),
-            attempts: READ_ATTEMPTS
-        }
-    );
-}
-
-/// Clause 2's confirming List costs one `ckpt/` List, on that path only.
-#[test]
-fn clause_two_confirms_with_one_more_list() {
-    let (log, mut store) = thinned_floor(true);
-    let (out, issued) = drive(
-        StateReader::new(&ns(), q(&log, 3), last(&log)),
-        &mut store,
-        no_hook,
-    );
-    assert!(matches!(out, Err(ReadFailure::Trimmed { .. })));
-    assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 3);
+    // The first List and the stable re-list; one `trim/` List after the failed attempt.
+    assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 2);
     assert_eq!(issued.iter().filter(|r| is_trim_list(r)).count(), 1);
 }
 
