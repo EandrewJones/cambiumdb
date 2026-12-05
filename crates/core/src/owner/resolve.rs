@@ -13,6 +13,7 @@
 //! | a higher epoch                       | `Closed(Fenced)`; both batches acked `NotCommitted`|
 //! | a lower epoch, writing our fence     | replay it; freeze a new fence at `s + 1`           |
 //! | a lower epoch, at a batch slot       | `Closed(Corrupt)`                                  |
+//! | bytes that do not decode, fencing    | the failure witness: restart or `Closed(Corrupt)`  |
 //! | the Get fails                        | retry it after backoff (`take_read`)               |
 //!
 //! A lower epoch can only win a slot before our fence lands: a predecessor puts only at the
@@ -54,6 +55,9 @@ enum SlotRead {
     /// A lower epoch's segment that won the slot before our fence: history to replay. With
     /// its bytes and their hash.
     Predecessor(Box<Segment>, Bytes, [u8; 32]),
+    /// While fencing, bytes that do not decode: a replay failure at this slot, which the
+    /// failure witness judges like any other (damage below the floor restarts).
+    Undecodable(String),
 }
 
 impl Owner {
@@ -130,6 +134,7 @@ impl Owner {
                 self.coverage.record(Transition::T21);
                 self.absorb(s, seg, bytes, hash)
             }
+            Ok(SlotRead::Undecodable(reason)) => self.check_trim(s, reason, Transition::T23),
             Err(CloseReason::Fenced) => self.close_fenced(),
             Err(reason) => self.close_as(Transition::T23, reason),
         }
@@ -143,7 +148,13 @@ impl Owner {
             self.coverage.record_slot(SlotCase::Empty);
             return Ok(SlotRead::Empty);
         };
-        let seg = self.decode_slot(s.0, &bytes)?;
+        let seg = match self.decode_slot(s.0, &bytes) {
+            Ok(seg) => seg,
+            Err(CloseReason::Corrupt(why)) if a.absorbable => {
+                return Ok(SlotRead::Undecodable(why))
+            }
+            Err(e) => return Err(e),
+        };
         let h = &seg.header;
         if h.writer == a.writer {
             if bytes != a.bytes {

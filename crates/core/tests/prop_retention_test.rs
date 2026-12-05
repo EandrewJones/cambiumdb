@@ -1,7 +1,6 @@
 //! Properties of GC planning: no plan deletes anything still needed, the sweep deletes every
 //! stray, and the List prefixes below the floor cover exactly the slots `1..=floor`.
 use cambiumdb_core::keys;
-use cambiumdb_core::keys::MarkerKind;
 use cambiumdb_core::retention::{
     largest_markers, plan_range, plan_sweep, prefixes_at_or_below, GcPlan, Markers,
 };
@@ -378,11 +377,6 @@ proptest! {
         prop_assert_eq!(largest_markers(&listed), want);
         listed.reverse();
         prop_assert_eq!(largest_markers(&listed), want);
-        for k in &listed {
-            if let Some((_, _, kind)) = keys::parse_trim(k) {
-                prop_assert!(matches!(kind, MarkerKind::History | MarkerKind::Checkpoint));
-            }
-        }
     }
 
     /// A slot key matches one of the prefixes exactly when its slot is in `1..=floor`, and

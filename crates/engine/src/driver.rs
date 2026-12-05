@@ -436,6 +436,16 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
                 floor = marker.0 .0,
                 "recovery restarted: history it read was trimmed"
             ),
+            Output::Notice(Notice::RestartCapReached {
+                cause,
+                suspect,
+                marker,
+            }) => tracing::warn!(
+                ?cause,
+                suspect = suspect.0,
+                floor = marker.0 .0,
+                "recovery gave up: history trimmed under it max_recovery_restarts times"
+            ),
             Output::Committed { segment, bytes } => {
                 if let Some(sink) = &mut self.sink {
                     sink.committed(segment, bytes);

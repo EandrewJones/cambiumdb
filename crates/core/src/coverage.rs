@@ -142,7 +142,8 @@
 //! Recorded by the slot rule (`classify_slot`) for each read of the awaited slot, and
 //! `GetFailed` for each failed slot Get (including a `Permanent` one). A slot holding our
 //! writer token with other bytes, or bytes that do not decode, closes `Corrupt` (T23) with no
-//! slot case: neither is a row of the slot-rule table.
+//! slot case: neither is a row of the slot-rule table. Undecodable bytes at the fence's slot
+//! first go to the failure witness, which may restart instead (T28).
 //!
 //! # Outcomes
 //!

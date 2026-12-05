@@ -52,11 +52,16 @@ impl Phase {
     }
 }
 
-/// S2 bookkeeping: the listed checkpoints not yet tried.
+/// S2 bookkeeping: the listed checkpoints not yet tried, and what the attempt saw.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LoadState {
     /// Ascending, so `pop` yields the newest.
     pub(crate) remaining: Vec<(SegNo, Seq)>,
+    /// The checkpoints this attempt is loading from (after the restart floor's filter).
+    pub(crate) used: Vec<(SegNo, Seq)>,
+    /// One of them was listed but missing when fetched: before giving up on the set, `ckpt/`
+    /// is listed again (ruling R54).
+    pub(crate) missing: bool,
 }
 
 /// What an outstanding storage request is for.

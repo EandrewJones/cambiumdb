@@ -107,6 +107,15 @@ pub enum Notice {
         suspect: SegNo,
         marker: (SegNo, Seq),
     },
+    /// Recovery would have restarted again, proven by `marker` above `suspect` as `cause`
+    /// (as for `RecoveryRestarted`), but `max_recovery_restarts` were taken: the owner closes
+    /// `CloseReason::HistoryTrimmed` right after this notice, which carries that close's
+    /// evidence.
+    RestartCapReached {
+        cause: crate::coverage::Transition,
+        suspect: SegNo,
+        marker: (SegNo, Seq),
+    },
     /// The compactor finished a garbage-collection pass (spec section 3.3).
     GcPass {
         /// The floor: GC deleted below this checkpoint's segment.
@@ -202,6 +211,9 @@ pub struct Owner {
 struct Recovered {
     checkpoint: u64,
     checkpoint_bytes: u64,
+    /// The newest checkpoint any of recovery's `ckpt/` listings named. Only the loads list
+    /// `ckpt/` (the fence witness lists `trim/`), so a checkpoint written during the witness
+    /// is not seen here; the compactor lists `ckpt/` before each put anyway.
     newest_listed: u64,
     tail_bytes: u64,
 }

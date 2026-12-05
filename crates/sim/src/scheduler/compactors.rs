@@ -375,7 +375,9 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                         // The page has no GC event yet; the notice is kept with the others
                         // below, and the invariants read its floor. Only owners restart
                         // recovery.
-                        Notice::GcPass { .. } | Notice::RecoveryRestarted { .. } => {}
+                        Notice::GcPass { .. }
+                        | Notice::RecoveryRestarted { .. }
+                        | Notice::RestartCapReached { .. } => {}
                     }
                     self.compactor_notices.push((c, n));
                 }

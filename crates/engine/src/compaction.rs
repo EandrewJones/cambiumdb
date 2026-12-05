@@ -556,7 +556,9 @@ impl Task {
                 "garbage collection pass"
             ),
             // Only owners restart recovery.
-            CompactorOutput::Notice(Notice::RecoveryRestarted { .. }) => {}
+            CompactorOutput::Notice(
+                Notice::RecoveryRestarted { .. } | Notice::RestartCapReached { .. },
+            ) => {}
             CompactorOutput::WantGrant => self.pool.update(|s| s.want(id)),
             CompactorOutput::Released { resident_bytes } => {
                 self.pool.update(|s| s.release(id, resident_bytes))

@@ -127,9 +127,6 @@ impl Owner {
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
                     let found = self.listed_checkpoints(&keys);
-                    if found.is_empty() && self.restart_marker.is_none() {
-                        self.coverage.record(Transition::T3);
-                    }
                     self.load_from(found);
                 }
             }
@@ -153,6 +150,9 @@ impl Owner {
                         }
                         Err(CkptError::Bad(kind, reason)) => {
                             self.coverage.record(Transition::T26);
+                            if let Phase::LoadCheckpoint(l) = &mut self.phase {
+                                l.missing |= kind == SkipKind::Missing;
+                            }
                             self.outbox
                                 .push_back(Output::Notice(Notice::CheckpointSkipped {
                                     segment: s,
@@ -267,35 +267,49 @@ impl Owner {
     }
 
     /// Starts loading from `found` (ascending), dropping those below the restart floor.
+    ///
+    /// A re-list (ruling R54, mirroring the reader's rule P8): when the attempt saw a listed
+    /// checkpoint missing, and this listing names the same set, the set is stable and the
+    /// attempt gives up on it; a changed set is tried afresh. A thinner may delete checkpoints
+    /// between a List and their Gets, but never the newest, so a re-list finds the newer ones.
+    /// No cap: every retry needs the listing to have changed, and it costs one List and a Get
+    /// on a failure path only.
     fn load_from(&mut self, mut found: Vec<(SegNo, Seq)>) {
         if let Some((floor, _)) = self.restart_marker {
             found.retain(|&(s, _)| s >= floor);
         }
+        let first = self.restart_marker.is_none();
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
             debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
             return;
         };
+        if l.missing && found == l.used {
+            return self.no_checkpoint_loads();
+        }
+        if found.is_empty() && first && l.used.is_empty() {
+            self.coverage.record(Transition::T3);
+        }
+        l.missing = false;
+        l.used = found.clone();
         l.remaining = found;
         self.try_next_checkpoint();
     }
 
-    /// Gets the newest checkpoint not yet tried. With none left, replays from `log/1`; after a
-    /// restart, when that would lead back into deleted history, checks the markers instead.
+    /// Gets the newest checkpoint not yet tried. With none left: a re-list if one was missing,
+    /// else see `no_checkpoint_loads`.
     fn try_next_checkpoint(&mut self) {
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
             debug_assert!(false, "try_next_checkpoint outside LoadCheckpoint");
             return;
         };
         match l.remaining.pop() {
-            None => match self.restart_marker {
-                Some((floor, _)) => self.enter_check_trim(TrimCheck {
-                    suspect: floor,
-                    reason: format!("no checkpoint at or above segment {} loads", floor.0),
-                    close_as: Transition::T24,
-                    restart_as: Transition::T29,
-                }),
-                None => self.start_probe(Index::empty()),
-            },
+            None if l.missing => self.send(
+                Purpose::ListCheckpoints,
+                StorageRequest::List {
+                    prefix: keys::ckpt_prefix(&self.ns),
+                },
+            ),
+            None => self.no_checkpoint_loads(),
             Some((s, seq)) => self.send(
                 Purpose::GetCheckpoint(s, seq),
                 StorageRequest::Get {
@@ -303,6 +317,21 @@ impl Owner {
                     range: None,
                 },
             ),
+        }
+    }
+
+    /// No checkpoint of a stable listing loads: replay from `log/1`; after a restart, when
+    /// that would lead back into deleted history, check the markers instead (T29 or
+    /// `Corrupt`).
+    fn no_checkpoint_loads(&mut self) {
+        match self.restart_marker {
+            Some((floor, _)) => self.enter_check_trim(TrimCheck {
+                suspect: floor,
+                reason: format!("no checkpoint at or above segment {} loads", floor.0),
+                close_as: Transition::T24,
+                restart_as: Transition::T29,
+            }),
+            None => self.start_probe(Index::empty()),
         }
     }
 
@@ -519,6 +548,12 @@ impl Owner {
     /// `HistoryTrimmed`.
     fn restart(&mut self, cause: Transition, suspect: SegNo, marker: (SegNo, Seq)) {
         if self.restarts >= self.config.max_recovery_restarts {
+            self.outbox
+                .push_back(Output::Notice(Notice::RestartCapReached {
+                    cause,
+                    suspect,
+                    marker,
+                }));
             return self.close(CloseReason::HistoryTrimmed);
         }
         self.restarts += 1;

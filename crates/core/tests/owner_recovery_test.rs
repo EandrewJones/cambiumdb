@@ -813,7 +813,7 @@ fn skipped_segments(s: &ScriptedStorage) -> Vec<SegNo> {
         .iter()
         .filter_map(|n| match n {
             Notice::CheckpointSkipped { segment, .. } => Some(*segment),
-            Notice::RecoveryRestarted { .. } => None,
+            Notice::RecoveryRestarted { .. } | Notice::RestartCapReached { .. } => None,
             other => panic!("an owner emitted {other:?}"),
         })
         .collect()
@@ -1241,6 +1241,21 @@ fn restarts(s: &ScriptedStorage) -> Vec<(Transition, SegNo, (SegNo, Seq))> {
         .collect()
 }
 
+/// The `RestartCapReached` notices: the restart the cap refused, before `HistoryTrimmed`.
+fn cap_reached(s: &ScriptedStorage) -> Vec<(Transition, SegNo, (SegNo, Seq))> {
+    s.notices
+        .iter()
+        .filter_map(|n| match n {
+            Notice::RestartCapReached {
+                cause,
+                suspect,
+                marker,
+            } => Some((*cause, *suspect, *marker)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn committed_slots(s: &ScriptedStorage) -> Vec<SegNo> {
     s.committed.iter().map(|(slot, _)| *slot).collect()
 }
@@ -1457,6 +1472,11 @@ fn no_restarts_left_closes_history_trimmed_at_the_witness() {
     assert_eq!((ckpt_lists(&s), trim_lists(&s)), (1, 1));
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
     assert!(restarts(&s).is_empty(), "the cap closes instead");
+    assert_eq!(
+        cap_reached(&s),
+        vec![(Transition::T27, SegNo(2), pair(3))],
+        "with the evidence of the restart it refused"
+    );
 }
 
 #[test]
@@ -1596,14 +1616,15 @@ fn junk_in_hole(marked: bool) -> (Vec<Built>, ScriptedStorage) {
 }
 
 #[test]
-fn hash_break_below_a_witnessed_floor_restarts() {
-    // Replay from log/1 reads the junk fence at 2 as history; log/3 does not chain onto it.
-    // The suspect, slot 2, is below the marker's floor 3, so recovery restarts from ckpt/3
-    // instead of closing Corrupt, and serves the real history.
-    let (log, s) = junk_in_hole(true);
-    let mut s = s;
+fn break_below_marker_restarts() {
+    // The junk refill of ruling R39: replay from log/1 reads a stale owner's junk fence at
+    // F - 1 = 2 as history, and the break is noticed reading log/F = 3. The suspect is the
+    // earlier slot, 2, below the marker's floor 3, so recovery restarts from ckpt/3 instead of
+    // closing Corrupt, and serves the real history.
+    let (log, mut s) = junk_in_hole(true);
     let owner = s.start(cfg(), &ns(), US);
     assert_recovered(&owner, &s, &log);
+    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
     assert_eq!(fence_at(&s, 6).header.prev_hash, log[4].hash);
     assert_eq!(committed_slots(&s), vec![SegNo(6)]);
     // The first List and the restart's; the failure witness and the fence witness.
@@ -1620,16 +1641,6 @@ fn hash_break_below_a_witnessed_floor_restarts() {
         assert_eq!(count(&owner, Transition::T28), 1);
         assert_eq!(count(&owner, Transition::T27), 0);
     }
-}
-
-#[test]
-fn break_below_marker_restarts() {
-    // The junk refill of ruling R39: junk at F - 1 = 2, the break noticed reading log/F = 3.
-    // The suspect is the earlier slot, 2.
-    let (_, mut s) = junk_in_hole(true);
-    let owner = s.start(cfg(), &ns(), US);
-    assert_serving(&owner, &s);
-    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
 }
 
 #[test]
@@ -1808,21 +1819,26 @@ fn restart_tries_only_checkpoints_at_or_above_marker() {
 
 #[test]
 fn no_checkpoint_above_marker_loads_closes_corrupt() {
-    // After the restart ckpt/3 is listed but gone when fetched (missing), and the marker has
-    // not moved: every checkpoint at or above the floor is lost, which is damage.
+    // After the restart ckpt/3 is listed, but its Get finds nothing, and the re-list still
+    // names it (a stable listing, ruling R54), and the marker has not moved: every checkpoint
+    // at or above the floor is lost, which is damage.
     let (_, mut s) = hole_under_marker(false);
     let k3 = ckpt_key(3);
-    s.on(
+    s.on_times(
         move |r| is_get_of(r, &k3),
-        Action::Before(Box::new(|objs| {
-            objs.remove(&ckpt_key(3));
-        })),
+        StorageResponse::Get(Ok(None)),
+        1,
     );
     let owner = s.start(cfg(), &ns(), US);
     assert_corrupt(&s, &owner, "no checkpoint at or above segment 3");
     assert_eq!(restarts(&s).len(), 1);
     assert_eq!(trim_lists(&s), 2, "the fence witness, then the floor check");
-    assert_eq!(ckpt_lists(&s), 2);
+    assert_eq!(
+        ckpt_lists(&s),
+        3,
+        "the first List, the restart's, and the re-list after the missing one"
+    );
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(3))), 1);
     assert!(matches!(
         s.notices.as_slice(),
         [
@@ -1833,6 +1849,122 @@ fn no_checkpoint_above_marker_loads_closes_corrupt() {
             }
         ]
     ));
+}
+
+#[test]
+fn thinning_after_restart_relists_and_serves() {
+    // Mixed configurations (audit row 8): after the restart proven by trim/3, a retention-off
+    // thinner writes ckpt/4 and ckpt/5 and, under its marker trim/5-7-ckpt, deletes ckpt/3
+    // between the owner's List and its Get. Every listed checkpoint at or above the floor is
+    // then missing, but nothing was damaged: the re-list differs, and recovery loads ckpt/5.
+    let (log, mut s) = hole_under_marker(false);
+    let b4 = encode_checkpoint(&replay_all(&log[..4]).to_checkpoint(&ns()));
+    let b5 = encode_checkpoint(&replay_all(&log).to_checkpoint(&ns()));
+    let k3 = ckpt_key(3);
+    s.on(
+        move |r| is_get_of(r, &k3),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(ckpt_key(4), b4);
+            objs.insert(ckpt_key(5), b5);
+            let (c, q) = pair(5);
+            objs.insert(keys::trim_ckpt(&ns(), c, q), Bytes::new());
+            objs.remove(&ckpt_key(3));
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.index().last_segment(), SegNo(6));
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(5));
+    assert_eq!(restarts(&s), vec![(Transition::T27, SegNo(2), pair(3))]);
+    assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    assert_eq!(ckpt_lists(&s), 3, "the re-list found the newer checkpoints");
+    assert_eq!(trim_lists(&s), 2, "two fence witnesses; no floor check");
+}
+
+#[test]
+fn first_load_relists_after_a_missing_checkpoint() {
+    // The same rule before any restart: ckpt/3, the only one listed, is thinned before its Get
+    // in favour of ckpt/5. The re-list finds ckpt/5, so recovery does not replay from log/1.
+    let CkptFixture {
+        log, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+    let b5 = encode_checkpoint(&replay_all(&log).to_checkpoint(&ns()));
+    let k3 = ckpt_key(3);
+    s.on(
+        move |r| is_get_of(r, &k3),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(ckpt_key(5), b5);
+            objs.remove(&ckpt_key(3));
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(5));
+    assert_eq!(log_gets(&s, 1), 0, "no replay from log/1");
+    assert_eq!(ckpt_lists(&s), 2);
+    assert!(restarts(&s).is_empty());
+}
+
+/// [`hole_under_marker`] with GC's marker at `floor`; just before the fence put at the hole
+/// (slot 2), bytes that do not decode appear there, so the slot rule reads them.
+fn garbage_at_fence_slot(floor: u64) -> (Vec<Built>, ScriptedStorage) {
+    let CkptFixture {
+        log,
+        ck1,
+        ck3,
+        mut s,
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.objects.remove(&keys::log(&ns(), SegNo(2)));
+    if floor == 3 {
+        s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+        s.objects.remove(&keys::log(&ns(), SegNo(3)));
+    }
+    s.insert(marker(floor), Bytes::new());
+    let k2 = keys::log(&ns(), SegNo(2));
+    let k2c = k2.clone();
+    s.on(
+        move |r| is_put_to(r, &k2c),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(k2, Bytes::from_static(b"not a segment"));
+        })),
+    );
+    (log, s)
+}
+
+#[test]
+fn undecodable_fence_slot_below_marker_restarts() {
+    // Ruling R55 (M1): a predecessor's bytes at the fence slot that do not decode are a replay
+    // failure like any other. Below the floor 3 the failure witness restarts.
+    let (log, mut s) = garbage_at_fence_slot(3);
+    // The first load listing misses ckpt/3 (it is listed only after the restart).
+    let prefix = keys::ckpt_prefix(&ns());
+    let k1 = ckpt_key(1);
+    s.on(
+        move |r| is_list_of(r, &prefix),
+        Action::Respond(StorageResponse::List(Ok(vec![k1.clone()]))),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
+}
+
+#[test]
+fn undecodable_fence_slot_above_marker_closes_corrupt() {
+    // The same bytes with the floor at 1: damage at or above the floor closes Corrupt (T23).
+    let (_, mut s) = garbage_at_fence_slot(1);
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert!(restarts(&s).is_empty());
+    assert_eq!(trim_lists(&s), 1, "the failure witness asked first");
+    #[cfg(feature = "coverage")]
+    assert_eq!(count(&owner, Transition::T23), 1);
 }
 
 /// [`hole_under_marker`] with ckpt/3 damaged; at the floor check (the second `trim/` List) GC
@@ -1883,13 +2015,19 @@ fn history_trimmed_after_cap_of_proven_restarts() {
     assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
     assert_eq!(owner.phase_name(), "closed");
     assert_eq!(restarts(&s), vec![(Transition::T27, SegNo(2), pair(3))]);
+    assert_eq!(
+        cap_reached(&s),
+        vec![(Transition::T29, SegNo(3), pair(5))],
+        "the refused restart's evidence"
+    );
 }
 
 #[test]
 fn restarts_need_rising_markers() {
-    // After a restart proven by trim/3 the owner reads only at or above slot 3. A stale
-    // owner's junk at slot 4 then breaks the chain at 5: the suspect, 4, is not below the
-    // same marker, so there is no second restart, only `Corrupt`.
+    // After a restart proven by trim/3 the owner reads only at or above slot 3. Damage at
+    // slot 4 (an empty epoch-2 segment replacing log/4; slot 4 is at or above the floor, so
+    // never a hole, and no honest owner writes there) breaks the chain at 5: the suspect, 4,
+    // is not below the same marker, so there is no second restart, only `Corrupt`.
     let CkptFixture {
         log,
         ck1,
