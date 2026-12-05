@@ -1,4 +1,5 @@
-//! The safety properties (five, and two more for log retention) and two model self-checks,
+//! The safety properties (seven, and more for log retention, damage and reads) and two model
+//! self-checks,
 //! evaluated on every state, and reachability checks showing that the situations they speak
 //! about occur. They read the state (acks, storage and its history) and, for some checks, the
 //! model's bounds, so any model over [`State`] can use them; the log is read from its history
@@ -8,6 +9,7 @@ use crate::memo;
 use crate::model::{is_log, namespace, Ack, Bounds, HasBounds, State};
 use cambiumdb_core::encoding::decode_summary;
 use cambiumdb_core::keys;
+use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::{Epoch, LogStatus, OpId, Outcome, SegNo, Segment};
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +37,31 @@ pub const KEPT_FENCES_KEPT: &str = "kept fences are never deleted";
 /// is always strictly below a checkpoint a witness sees.
 pub const FLOOR_SLOT_KEPT: &str =
     "GC deletes log slots only strictly below the floor it chose (log/F is kept)";
+/// Spec section 3.6.1: every `Delete` ran while a stored history marker covered its key, and
+/// removed nothing in `Needed(G)` for the largest one (judged as it ran: `Violations`).
+pub const DELETES_COVERED: &str =
+    "every delete ran with a covering history marker stored, and outside Needed(G)";
+/// Spec section 2.3: a GC floor is eligible only with its summary (sha) stored. Revision 3's
+/// witnesses read markers, not summaries, so an unsummarised floor no longer lets a junk fence
+/// stand in the model (whose floor pins come from the checkpoint's bytes); this is the
+/// simulator's invariant 15, judged as each pass is planned.
+pub const FLOOR_SUMMARISED: &str = "every GC pass's floor checkpoint has its summary stored";
+/// Spec section 3.6: `Corrupt` means the store is damaged.
+pub const NO_CORRUPT_WITHOUT_DAMAGE: &str =
+    "no owner closes Corrupt and no read returns Corrupt unless Damage ran";
+/// Spec section 3.6.7: every restart (and the refused one before `HistoryTrimmed`) names a
+/// marker stored when it was emitted and above its suspect slot.
+pub const RESTARTS_PROVEN: &str =
+    "every recovery restart names a stored history marker above its suspect";
+/// Spec section 3.6.6, with G the largest stored history marker when the read ran: at or above
+/// `q_g` a read is the history's state, or `Corrupt` after a damage; below `q_g` it is the
+/// history's state or `Trimmed { oldest: q_g }`. Never `Busy` (the model's read is atomic).
+/// No checkpoint markers exist in the model, so the boundary is `q_g` (ruling R61's band is
+/// empty).
+pub const READ_EXACT: &str = "a read at or above q_g is the history's state or, after damage, \
+    Corrupt; Trimmed only below q_g";
+/// Spec section 3.6.7: damage costs at most a restart, never `HistoryTrimmed`.
+pub const DAMAGE_NEVER_HISTORY_TRIMMED: &str = "no owner closes HistoryTrimmed after Damage";
 /// The reachability check that needs a crash or a fault to orphan a put.
 pub const ORPHAN_LANDS: &str = "reach: an orphaned put lands";
 /// Rule 1 across a GC hole (a reachability check).
@@ -61,6 +88,12 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
         Property::always(JUNK_ONLY_IN_HOLES, |_, s| junk_only_in_holes(s)),
         Property::always(KEPT_FENCES_KEPT, |_, s| kept_fences_kept(s)),
         Property::always(FLOOR_SLOT_KEPT, |_, s| floor_slot_kept(s)),
+        Property::always(NO_CORRUPT_WITHOUT_DAMAGE, |_, s: &State| {
+            !s.violations.corrupt_without_damage
+        }),
+        Property::always(RESTARTS_PROVEN, |_, s: &State| {
+            !s.violations.unproven_restart
+        }),
         Property::sometimes("reach: a Committed ack", |_, s: &State| {
             acks(s).any(|a| matches!(a.outcome, Outcome::Committed { .. }))
         }),
@@ -120,9 +153,20 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
     }
     if bounds.keep.is_some() {
         properties.extend([
-            Property::sometimes("reach: a delete happened", |_, s: &State| {
-                !s.ever_deleted.is_empty()
+            Property::always(DELETES_COVERED, |_, s: &State| {
+                !s.violations.uncovered_delete
             }),
+            Property::always(FLOOR_SUMMARISED, |_, s: &State| {
+                !s.violations.unsummarised_floor
+            }),
+            Property::sometimes("reach: a GC pass's marker is written", |_, s: &State| {
+                s.history_marker().is_some()
+            }),
+            // Honest deletes run only once their pass's marker is stored.
+            Property::sometimes(
+                "reach: a delete, after its pass's marker",
+                |_, s: &State| !s.ever_deleted.is_empty(),
+            ),
             Property::sometimes("reach: a junk fence lands in a GC hole", |_, s: &State| {
                 refilled(s).next().is_some()
             }),
@@ -133,7 +177,9 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
         ]);
         // At the trim bounds the stale serving owner needs two checkpoints, and the junk
         // replay a crash (a third owner): see `Bounds::trim_ci_two_checkpoints` and the README.
-        if bounds.checkpoints > 1 {
+        // Revision 3 removed the benign T27 that made an owner's second fence deletable at
+        // three slots, so only a crash (a third owner) leaves a hole below a kept fence there.
+        if bounds.checkpoints > 1 && bounds.crashes > 0 {
             properties.push(Property::sometimes(
                 STALE_PUT_AT_KEPT_FENCE,
                 |_, s: &State| s.reached.stale_put_at_kept_fence,
@@ -146,9 +192,28 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
                     |_, s: &State| s.reached.junk_replayed,
                 ),
                 Property::sometimes(
-                    "reach: T28, the break witness restarts recovery",
+                    "reach: T28, the failure witness restarts recovery by a marker",
                     |_, s: &State| s.reached.break_witness,
                 ),
+            ]);
+        }
+        if bounds.reads > 0 {
+            properties.extend([
+                Property::always(READ_EXACT, |_, s: &State| !s.violations.inexact_read),
+                Property::sometimes(
+                    "reach: a read below the floor is Trimmed",
+                    |_, s: &State| s.reached.read_trimmed,
+                ),
+            ]);
+        }
+        if bounds.damage > 0 {
+            properties.extend([
+                Property::always(DAMAGE_NEVER_HISTORY_TRIMMED, |_, s: &State| {
+                    !s.violations.trimmed_after_damage
+                }),
+                Property::sometimes("reach: damage closes an owner Corrupt", |_, s: &State| {
+                    s.reached.damage_corrupt
+                }),
             ]);
         }
     }
@@ -162,14 +227,14 @@ fn log(state: &State) -> Vec<Option<Rc<Segment>>> {
 }
 
 /// The stored log objects that differ from the first one that landed at their key: puts that
-/// refilled a slot GC deleted.
+/// refilled a slot GC deleted (the damaged object is not one).
 fn refilled(state: &State) -> impl Iterator<Item = &bytes::Bytes> {
     let prefix = keys::log_prefix(&namespace());
     state
         .storage
         .range(prefix.clone()..)
         .take_while(move |(k, _)| k.as_str().starts_with(prefix.as_str()))
-        .filter(|(k, b)| state.differs_from_history(k, b))
+        .filter(|(k, b)| state.damaged.as_ref() != Some(*k) && state.differs_from_history(k, b))
         .map(|(_, b)| b)
 }
 
@@ -301,10 +366,16 @@ fn checkpoint_keys(
 /// Each checkpoint equals the replay of `log/1..=n` (the model never truncates the log), and
 /// each summary decodes to the segment and last seq its key names and, while its checkpoint is
 /// stored, that checkpoint's sha256. A summary may outlive its checkpoint: the real compactor
-/// deletes the checkpoint first, so a crash between the two deletes leaves it behind.
+/// deletes the checkpoint first, so a crash between the two deletes leaves it behind. The
+/// damaged checkpoint, if any, is not the compactor's (and its summary is judged as if it were
+/// gone).
 fn checkpoints_match_log(state: &State) -> bool {
     let ns = namespace();
+    let damaged = |k: &Key| state.damaged.as_ref() == Some(k);
     let ckpts_ok = checkpoint_keys(state).all(|(n, seq, bytes)| {
+        if damaged(&keys::ckpt(&ns, SegNo(n), seq)) {
+            return true;
+        }
         state.checkpoint_at(n).as_ref() == Some(bytes)
             && memo::checkpoint_facts(bytes).is_some_and(|f| f.segment.0 == n && f.last_seq == seq)
     });
@@ -319,6 +390,7 @@ fn checkpoints_match_log(state: &State) -> bool {
             };
             let stored = state
                 .checkpoint_key(seg.0)
+                .filter(|key| !damaged(key))
                 .and_then(|key| state.storage.get(&key));
             let sha = match stored {
                 None => None,

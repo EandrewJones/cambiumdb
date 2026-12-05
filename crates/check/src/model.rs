@@ -7,23 +7,30 @@
 //! in any order, so latency and reordering are covered by interleaving. A crashed or closed
 //! owner's puts stay on the wire and may still land later (`Land`); its reads are dropped.
 //!
-//! With log retention on ([`Bounds::keep`]), the compactor also plans GC (`PlanGc`) and its
-//! deletes land one at a time, any time later (`Delete`). The properties then read the log's
-//! history, the first object that landed at each log key ([`State::first_landed`]), since
-//! storage loses the deleted slots and may hold a stale owner's junk fence in their place.
+//! With log retention on ([`Bounds::keep`]), the compactor also plans GC (`PlanGc`), puts the
+//! pass's history marker (`WriteMarker`), and its deletes land one at a time, any time later
+//! (`Delete`). The properties then read the log's history, the first object that landed at
+//! each log key ([`State::first_landed`]), since storage loses the deleted slots and may hold a
+//! stale owner's junk fence in their place. Within [`Bounds::damage`] one object of `Needed(G)`
+//! can be damaged (`Damage`), and within [`Bounds::reads`] core's `StateReader` reads the store
+//! (`Read`).
 use crate::memo;
 use crate::properties::properties;
 use bytes::Bytes;
-use cambiumdb_core::encoding::decode_summary;
+use cambiumdb_core::coverage::Transition;
+use cambiumdb_core::encoding::{decode_checkpoint, decode_summary};
+use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Input, Output, Owner, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMachine};
+use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader};
 use cambiumdb_core::retention::{
-    choose_floor, eligible_newest_first, plan_range, plan_sweep, prefixes_at_or_below,
+    choose_floor, eligible_newest_first, largest_markers, plan_range, plan_sweep,
+    prefixes_at_or_below,
 };
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{
-    CheckpointSummary, ClientTag, Epoch, InstanceId, Instant, Namespace, Op, OpId, Outcome,
-    OwnerConfig, Path, ReqId, Requirement, SegNo, Update,
+    CheckpointSummary, ClientTag, Entry, Epoch, InstanceId, Instant, Namespace, Op, OpId, Outcome,
+    OwnerConfig, Path, ReqId, Requirement, SegNo, Seq, Update,
 };
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +55,14 @@ pub struct Bounds {
     /// Log retention's `keep_checkpoints`. `Some` turns the GC actions on (`PlanGc`, `Delete`)
     /// in place of `Thin`; `None` deletes no history.
     pub keep: Option<u32>,
+    /// `Damage` actions over the run (0 or 1), with log retention only: one object of
+    /// `Needed(G)` for the largest stored history marker G is damaged, and the compactor
+    /// stops (as in the simulator's damage phase).
+    pub damage: u8,
+    /// 0 or 1: with log retention, `Read` is offered in every state that has a history
+    /// marker. A read changes nothing but the evidence it leaves, so reads are not counted:
+    /// "a read at any step" checks what "at most one read" does, without splitting states.
+    pub reads: u8,
 }
 
 impl Bounds {
@@ -62,6 +77,8 @@ impl Bounds {
             faults: 1,
             checkpoints: 0,
             keep: None,
+            damage: 0,
+            reads: 0,
         }
     }
 
@@ -85,9 +102,9 @@ impl Bounds {
     }
 
     /// The trim bounds `trim_model_holds` checks on every PR: a compactor that deletes history
-    /// below a summary-witnessed floor (keep 1), with a crash, so a restarted third owner can
-    /// replay a stale owner's junk fence (T28), and one checkpoint; no faults. See the README
-    /// for why not two checkpoints and four slots.
+    /// below a summary-witnessed floor (keep 1) after its marker, with a crash, so a restarted
+    /// third owner can replay a stale owner's junk fence (T28), one checkpoint, a damage and
+    /// reads; no faults. See the README for why not two checkpoints and four slots.
     pub fn trim_ci() -> Bounds {
         Bounds {
             owners: 2,
@@ -97,14 +114,14 @@ impl Bounds {
             faults: 0,
             checkpoints: 1,
             keep: Some(1),
+            damage: 1,
+            reads: 1,
         }
     }
 
     /// The trim bounds `trim_model_holds_at_two_checkpoints` checks on every PR: two
-    /// checkpoints, so the floor rises, and no crash. At three slots the only segment GC can
-    /// delete is an owner's second fence after a benign T27 (its first fence was checkpointed
-    /// and summarised before its witness listed), which takes a checkpoint below the floor's;
-    /// a stale serving owner then meets the next owner's kept fence above the hole.
+    /// checkpoints, so the floor rises, no crash, and a damage and reads. See the README for
+    /// what GC can delete at three slots.
     pub fn trim_ci_two_checkpoints() -> Bounds {
         Bounds {
             crashes: 0,
@@ -114,8 +131,8 @@ impl Bounds {
     }
 
     /// The two trim searches combined (a crash and two checkpoints: a restarted owner meets a
-    /// rising floor), run weekly by `trim_model_holds_full`: over 55M states and 15 minutes
-    /// (ruling R45; not measured to completion locally).
+    /// rising floor), with a damage and reads, run weekly by `trim_model_holds_full` (ruling
+    /// R45; not measured to completion locally).
     pub fn trim_full() -> Bounds {
         Bounds {
             checkpoints: 2,
@@ -144,6 +161,34 @@ impl HasBounds for OwnerModel {
 #[derive(Debug, Clone)]
 pub struct OwnerModel {
     pub bounds: Bounds,
+    /// How the model's GC orders a pass's marker and its deletes: honest, except in the trim
+    /// catches.
+    pub marker_order: MarkerOrder,
+}
+
+impl OwnerModel {
+    /// The honest model at `bounds`.
+    pub fn new(bounds: Bounds) -> OwnerModel {
+        OwnerModel {
+            bounds,
+            marker_order: MarkerOrder::Honest,
+        }
+    }
+}
+
+/// The order of a GC pass's history marker and its deletes. The model's GC is its own atomic
+/// planner, not core's compactor, so the trim catches plant core's `SkipTrimMarker` and
+/// `DeleteBeforeMarker` mutations here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerOrder {
+    /// `WriteMarker` puts `trim/F-q`, and the pass's deletes are enabled once it is stored
+    /// (`Created`, or already there: `AlreadyExists` confirms it too).
+    Honest,
+    /// The deletes are enabled at once, `WriteMarker` still offered (core's
+    /// `DeleteBeforeMarker`).
+    DeleteBeforeMarker,
+    /// No `WriteMarker`; the deletes are enabled at once (core's `SkipTrimMarker`).
+    SkipTrimMarker,
 }
 
 /// How storage answers a request.
@@ -196,10 +241,21 @@ pub enum Action {
     /// `retention::plan_range` from that previous floor, by number. The planned keys join
     /// [`State::pending_deletes`].
     PlanGc { sweep: bool },
-    /// One pending delete lands. The deletes of a plan land in any order, any time later, or
-    /// never (the compactor crashed; GC then stops for the rest of the run, since the next pass
-    /// waits for them), so a stale plan's delete can land after newer writes.
+    /// The compactor puts the planned pass's history marker `trim/F-q` (create-only), after
+    /// `PlanGc` and before any of its deletes (spec section 3.6.3). It may never happen (the
+    /// compactor crashed), and GC then stops for the rest of the run.
+    WriteMarker,
+    /// One pending delete lands, once the pass's marker is stored. The deletes of a plan land
+    /// in any order, any time later, or never (the compactor crashed; GC then stops for the
+    /// rest of the run, since the next pass waits for them), so a stale plan's delete can land
+    /// after newer writes.
     Delete(Key),
+    /// Flips the last byte of one stored log slot or checkpoint in `Needed(G)`, and stops the
+    /// compactor (within [`Bounds::damage`]).
+    Damage(Key),
+    /// Core's `StateReader` reads the state at this seq from the store, atomically, and the
+    /// result is judged at once (`READ_EXACT`); it changes nothing else.
+    Read(Seq),
 }
 
 /// One ack, as the client saw it.
@@ -278,13 +334,14 @@ pub struct State {
     /// the wire while their key exists. Fixed for the run.
     pub retention: bool,
     /// The history storage no longer shows: the first object that landed at each log key a
-    /// `Delete` has since removed. Puts are create-only, so at every other log key storage
-    /// holds the first object; [`State::first_landed`] combines the two. Kept apart from
-    /// storage so a model without deletes carries none of it.
+    /// `Delete` has since removed or `Damage` flipped. Puts are create-only, so at every other
+    /// log key storage holds the first object; [`State::first_landed`] combines the two. Kept
+    /// apart from storage so a model without deletes carries none of it.
     pub history: BTreeMap<Key, Bytes>,
     /// Every key a `Delete` removed.
     pub ever_deleted: BTreeSet<Key>,
-    /// GC deletes planned but not landed.
+    /// The deletes of the last planned GC pass not landed yet. Each is enabled once the pass's
+    /// marker is stored ([`MarkerOrder`]).
     pub pending_deletes: BTreeSet<Key>,
     /// The floor checkpoint's bytes of the last GC pass that planned deletes: the compactor's
     /// memory of its previous floor, and the floor every pending delete was planned below.
@@ -292,6 +349,33 @@ pub struct State {
     /// Evidence for the trim model's reachability checks, recorded only with log retention on
     /// (so the other bounds' state counts do not move); see [`Reached`].
     pub reached: Reached,
+    /// The object `Damage` flipped, if any. From then on the compactor is stopped.
+    pub damaged: Option<Key>,
+    /// Safety violations seen when they happened, for the `always` properties that need the
+    /// moment (a delete, a notice, a close, a read); see [`Violations`].
+    pub violations: Violations,
+}
+
+/// Violations of the trim model's properties, recorded at the step they happen in. Each is
+/// set only by a violation, so an honest search carries none of them and its state count does
+/// not move.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Violations {
+    /// A `Delete` ran while no stored history marker covered its key, or removed an object in
+    /// `Needed(G)` for the largest stored one (spec section 3.6.1).
+    pub uncovered_delete: bool,
+    /// A `RecoveryRestarted` or `RestartCapReached` notice named a marker that was not stored
+    /// when the owner emitted it, or one not above its suspect slot.
+    pub unproven_restart: bool,
+    /// An owner closed `Corrupt`, or a `Read` returned `Corrupt`, before any `Damage`.
+    pub corrupt_without_damage: bool,
+    /// A `Read` returned something the store does not justify (see `READ_EXACT`).
+    pub inexact_read: bool,
+    /// An owner closed `HistoryTrimmed` after a `Damage`.
+    pub trimmed_after_damage: bool,
+    /// A GC pass chose a floor whose checkpoint had no summary stored (eligibility is by
+    /// summary sha, spec section 2.3; the simulator's invariant 15).
+    pub unsummarised_floor: bool,
 }
 
 /// What the trim model has seen happen (evidence for reachability checks).
@@ -299,7 +383,7 @@ pub struct State {
 pub struct Reached {
     /// T27: an owner's fence witness restarted its recovery.
     pub fence_witness: bool,
-    /// T28: an owner's break witness restarted its recovery.
+    /// T28: an owner's failure witness restarted its recovery, proven by a marker.
     pub break_witness: bool,
     /// A recovering owner read a log slot holding another epoch's junk fence (a put that
     /// refilled a deleted slot).
@@ -308,6 +392,10 @@ pub struct Reached {
     /// fence (the first segment of its epoch in history, not junk), after a delete of a log
     /// slot below it: rule 1 holding across a GC hole.
     pub stale_put_at_kept_fence: bool,
+    /// A `Read` below the floor returned `Trimmed`.
+    pub read_trimmed: bool,
+    /// An owner closed `Corrupt` after a `Damage`.
+    pub damage_corrupt: bool,
 }
 
 /// The namespace every owner serves.
@@ -540,6 +628,17 @@ impl State {
             StorageRequest::PutIfAbsent { key, bytes } => {
                 StorageResponse::Put(Ok(self.put(key, bytes)))
             }
+            StorageRequest::Delete { key } => {
+                self.storage.remove(key);
+                StorageResponse::Delete(Ok(()))
+            }
+            read => self.peek(read),
+        }
+    }
+
+    /// The honest answer to a Get or a List, which change nothing.
+    fn peek(&self, request: &StorageRequest) -> StorageResponse {
+        match request {
             StorageRequest::Get { key, range } => {
                 let got = self.storage.get(key).map(|b| match range {
                     None => b.clone(),
@@ -550,16 +649,176 @@ impl State {
                 });
                 StorageResponse::Get(Ok(got))
             }
-            StorageRequest::Delete { key } => {
-                self.storage.remove(key);
-                StorageResponse::Delete(Ok(()))
+            StorageRequest::List { prefix } => StorageResponse::List(Ok(self.list(prefix))),
+            StorageRequest::PutIfAbsent { .. } | StorageRequest::Delete { .. } => {
+                unreachable!("peek answers reads only")
             }
-            StorageRequest::List { prefix } => StorageResponse::List(Ok(self
-                .storage
-                .keys()
-                .filter(|k| k.as_str().starts_with(prefix.as_str()))
-                .cloned()
-                .collect())),
+        }
+    }
+
+    /// G: the largest stored history marker, as a `trim/` List would show it.
+    pub(crate) fn history_marker(&self) -> Option<(SegNo, Seq)> {
+        largest_markers(&self.list(&keys::trim_prefix(&namespace()))).history
+    }
+
+    /// The history marker of the last planned GC pass: `trim/F-q` for its floor.
+    fn pass_marker(&self) -> Option<Key> {
+        let floor = memo::checkpoint_facts(self.gc_floor.as_ref()?)?;
+        Some(keys::trim(&namespace(), floor.segment, floor.last_seq))
+    }
+
+    /// The pending deletes may land: the pass's marker is stored, or `order` plants a bug.
+    fn deletes_enabled(&self, order: MarkerOrder) -> bool {
+        order != MarkerOrder::Honest
+            || self
+                .pass_marker()
+                .is_some_and(|k| self.storage.contains_key(&k))
+    }
+
+    /// The stored keys of `Needed(G)` for history marker `g` (spec section 3.6.1): log slots at
+    /// or above `F_g`, the floor's pinned segments and epoch starts below it, the floor
+    /// checkpoint and its summary, the newest checkpoint, the marker, and every `epoch/`
+    /// object (the model has no blobs and no checkpoint markers). `None` if the floor
+    /// checkpoint is not stored, so its pins are unknown.
+    pub(crate) fn needed(&self, g: (SegNo, Seq)) -> Option<BTreeSet<Key>> {
+        let ns = namespace();
+        let floor_key = keys::ckpt(&ns, g.0, g.1);
+        let floor = memo::checkpoint_facts(self.storage.get(&floor_key)?)?.summary_value;
+        let mut needed: BTreeSet<Key> = floor
+            .pinned_segments
+            .iter()
+            .chain(&floor.epoch_starts)
+            .map(|&s| keys::log(&ns, s))
+            .chain(
+                self.list(&keys::log_prefix(&ns))
+                    .into_iter()
+                    .filter(|k| keys::parse_number(k).is_some_and(|n| n >= g.0 .0)),
+            )
+            .chain(self.list(&keys::ckpt_prefix(&ns)).pop())
+            .chain(self.list(&keys::epoch_prefix(&ns)))
+            .collect();
+        needed.extend([
+            floor_key,
+            keys::sum(&ns, g.0, g.1),
+            keys::trim(&ns, g.0, g.1),
+        ]);
+        needed.retain(|k| self.storage.contains_key(k));
+        Some(needed)
+    }
+
+    /// Records whether a delete of `key`, about to run, is covered by the largest stored
+    /// history marker and outside its `Needed(G)`.
+    fn judge_delete(&mut self, key: &Key) {
+        let ok = self
+            .history_marker()
+            .is_some_and(|g| covered_by(key, g) && self.needed(g).is_none_or(|n| !n.contains(key)));
+        self.violations.uncovered_delete |= !ok;
+    }
+
+    /// The seqs a `Read` is offered at, with history marker `g`: the last committed seq, and
+    /// the newest segment boundary below `q_g` (above 0), if any. Segment boundaries only, so
+    /// [`State::entries_at`] knows the state there.
+    fn read_seqs(&self, g: (SegNo, Seq)) -> Vec<Seq> {
+        let ends: Vec<Seq> = self
+            .history_log()
+            .into_iter()
+            .map_while(memo::segment)
+            .map(|seg| seg.header.last_seq)
+            .collect();
+        let below = ends.iter().copied().filter(|&q| q.0 > 0 && q < g.1).max();
+        let mut seqs: Vec<Seq> = below.into_iter().chain(ends.last().copied()).collect();
+        seqs.dedup();
+        seqs
+    }
+
+    /// The entries of the committed state at `seq`, replayed from history up to the first
+    /// segment ending at `seq`; `None` if no segment ends there.
+    fn entries_at(&self, seq: Seq) -> Option<BTreeMap<Path, Entry>> {
+        let ns = namespace();
+        let n = (1..)
+            .map_while(|n| {
+                let seg = memo::segment(self.first_landed(&keys::log(&ns, SegNo(n)))?)?;
+                Some((n, seg.header.last_seq))
+            })
+            .find(|&(_, last)| last >= seq)
+            .filter(|&(_, last)| last == seq)?
+            .0;
+        let bytes = self.checkpoint_at(n)?;
+        Some(decode_checkpoint(&bytes).ok()?.entries)
+    }
+
+    /// Core's `state_at(seq)`, driven to completion against the store as it is now.
+    fn state_at(&self, seq: Seq) -> Result<Index, ReadFailure> {
+        let mut reader = StateReader::new(&namespace(), seq, seq);
+        loop {
+            match reader.poll() {
+                ReaderStep::Request(request) => reader.answer(self.peek(&request)),
+                ReaderStep::Done(out) => return out,
+            }
+        }
+    }
+
+    /// A `Read` at `seq` (spec section 3.6.10): with G the largest stored history marker, at or
+    /// above `q_g` the read is the history's state or, after a damage, `Corrupt`; below it,
+    /// the history's state or `Trimmed { oldest: q_g }`. No `Busy`: the read is atomic, so
+    /// its listings never change under it. The model has no checkpoint markers (no
+    /// retention-off thinner beside GC), so clause 2 never applies and the boundary is `q_g`.
+    fn judge_read(&mut self, seq: Seq) {
+        let Some(g) = self.history_marker() else {
+            return;
+        };
+        let damaged = self.damaged.is_some();
+        let got = self.state_at(seq);
+        let exact = match &got {
+            Ok(index) => {
+                index.last_seq() == seq
+                    && Some(index.to_checkpoint(&namespace()).entries) == self.entries_at(seq)
+            }
+            Err(ReadFailure::Trimmed { oldest }) => seq < g.1 && *oldest == g.1,
+            Err(ReadFailure::Corrupt(_)) => damaged && seq >= g.1,
+            Err(_) => false,
+        };
+        self.violations.inexact_read |= !exact;
+        self.violations.corrupt_without_damage |=
+            !damaged && matches!(got, Err(ReadFailure::Corrupt(_)));
+        self.reached.read_trimmed |= matches!(got, Err(ReadFailure::Trimmed { .. }));
+    }
+
+    /// A restart's evidence (spec section 3.6.7): its marker is stored as the owner emits the
+    /// notice (the `trim/` List it read was answered in this very step) and lies above its
+    /// suspect slot.
+    fn judge_notice(&mut self, notice: &Notice) {
+        let (cause, suspect, marker, restarted) = match notice {
+            Notice::RecoveryRestarted {
+                cause,
+                suspect,
+                marker,
+            } => (cause, suspect, marker, true),
+            Notice::RestartCapReached {
+                cause,
+                suspect,
+                marker,
+            } => (cause, suspect, marker, false),
+            _ => return,
+        };
+        let stored = self
+            .storage
+            .contains_key(&keys::trim(&namespace(), marker.0, marker.1));
+        self.violations.unproven_restart |= !(stored && *suspect < marker.0);
+        if restarted && self.retention {
+            self.reached.fence_witness |= *cause == Transition::T27;
+            self.reached.break_witness |= *cause == Transition::T28;
+        }
+    }
+
+    /// `Corrupt` only after a damage, and never `HistoryTrimmed` after one.
+    fn judge_close(&mut self, reason: &CloseReason) {
+        let damaged = self.damaged.is_some();
+        match reason {
+            CloseReason::Corrupt(_) if !damaged => self.violations.corrupt_without_damage = true,
+            CloseReason::Corrupt(_) => self.reached.damage_corrupt |= self.retention,
+            CloseReason::HistoryTrimmed => self.violations.trimmed_after_damage |= damaged,
+            _ => {}
         }
     }
 
@@ -637,6 +896,11 @@ impl State {
 
     fn absorb_outputs(&mut self, slot: usize, outputs: Vec<Output>) {
         for out in outputs {
+            match &out {
+                Output::Notice(notice) => self.judge_notice(notice),
+                Output::Closed { reason } => self.judge_close(reason),
+                _ => {}
+            }
             let s = &mut self.slots[slot];
             match out {
                 Output::Storage { req, request } => s.outstanding.push((req, request)),
@@ -651,7 +915,8 @@ impl State {
                     s.armed = None;
                 }
                 Output::WakeAt(t) => s.armed = Some(t),
-                // Checkpoints come from the model's compactor actions, not from notices.
+                // Checkpoints come from the model's compactor actions, not from notices; restart
+                // notices were judged above.
                 Output::Notice(_) | Output::Committed { .. } => {}
             }
         }
@@ -697,6 +962,21 @@ impl State {
 
 thread_local! {
     static LOG_PREFIX: Key = keys::log_prefix(&namespace());
+}
+
+/// History marker `g = (F, q)` covers `key` (spec section 3.6.1): log slots below `F`, blobs at
+/// slots up to `F`, and checkpoints, summaries and markers of either kind below `(F, q)`.
+fn covered_by(key: &Key, g: (SegNo, Seq)) -> bool {
+    if is_log(key) {
+        return keys::parse_number(key).is_some_and(|n| n < g.0 .0);
+    }
+    if let Some((s, _)) = keys::parse_blob(key) {
+        return s <= g.0;
+    }
+    keys::parse_ckpt(key)
+        .or_else(|| keys::parse_sum(key))
+        .or_else(|| keys::parse_trim(key).map(|(s, q, _)| (s, q)))
+        .is_some_and(|c| c < g)
 }
 
 /// `key` is a `log/` key of the model's namespace.
@@ -787,13 +1067,10 @@ impl OwnerModel {
             _ => None,
         };
         state.deliver(slot, Input::Storage { req, resp });
+        // A restart (judged from its notice) re-enters `load_checkpoint`.
         let phase_after = state.slots[slot].owner.as_ref().map(|o| o.phase_name());
         if phase_after == Some("load_checkpoint") {
             state.slots[slot].on_junk_fence = false;
-            if self.bounds.keep.is_some() {
-                state.reached.fence_witness |= phase_before == "check_fence";
-                state.reached.break_witness |= phase_before == "check_trim";
-            }
         }
         // `start_probe` from the checkpoint: past loading, its index ends at `ckpt/<n>`.
         let loaded = ckpt.zip(state.live(slot)).is_some_and(|(n, owner)| {
@@ -837,6 +1114,8 @@ impl Model for OwnerModel {
             pending_deletes: BTreeSet::new(),
             gc_floor: None,
             reached: Reached::default(),
+            damaged: None,
+            violations: Violations::default(),
         };
         for slot in 0..state.slots.len() {
             Self::start(&mut state, slot, 0);
@@ -909,7 +1188,9 @@ impl Model for OwnerModel {
         );
         // Offered on cheap key checks; `next_state` replays and drops the action (`None`) if
         // the log does not replay or the checkpoint does not decode.
-        if state.checkpoints < b.checkpoints {
+        // A damage stops the compactor (checkpoints, summaries and GC alike).
+        let compactor = state.damaged.is_none();
+        if compactor && state.checkpoints < b.checkpoints {
             let ns = namespace();
             let stored = state.checkpoint_numbers();
             // With log retention, the compactor lists `ckpt/` first and writes only above the
@@ -929,7 +1210,7 @@ impl Model for OwnerModel {
             }
         }
         let have = state.checkpoint_numbers();
-        for &n in &have {
+        for &n in have.iter().filter(|_| compactor) {
             if !state.has_summary(n) {
                 actions.push(Action::WriteSummary(n));
             }
@@ -937,7 +1218,7 @@ impl Model for OwnerModel {
         if b.keep.is_none() && have.len() > 1 {
             actions.push(Action::Thin);
         }
-        if b.keep.is_some() {
+        if b.keep.is_some() && compactor {
             // One pass at a time: the next plans once every delete of the last has landed.
             // `next_state` plans, and drops the action if it plans no delete.
             if !have.is_empty() && state.pending_deletes.is_empty() {
@@ -946,14 +1227,48 @@ impl Model for OwnerModel {
                     actions.push(Action::PlanGc { sweep: false });
                 }
             }
+            let marker_stored = state
+                .pass_marker()
+                .is_some_and(|k| state.storage.contains_key(&k));
+            if !state.pending_deletes.is_empty()
+                && !marker_stored
+                && self.marker_order != MarkerOrder::SkipTrimMarker
+            {
+                actions.push(Action::WriteMarker);
+            }
             // A delete of an absent key would change nothing.
-            actions.extend(
-                state
-                    .pending_deletes
-                    .iter()
-                    .filter(|k| state.storage.contains_key(*k))
-                    .map(|k| Action::Delete(k.clone())),
-            );
+            if state.deletes_enabled(self.marker_order) {
+                actions.extend(
+                    state
+                        .pending_deletes
+                        .iter()
+                        .filter(|k| state.storage.contains_key(*k))
+                        .map(|k| Action::Delete(k.clone())),
+                );
+            }
+        }
+        if b.keep.is_some() {
+            if let Some(g) = state.history_marker() {
+                if state.damaged.is_none() && b.damage > 0 {
+                    // Objects with bytes to flip: log slots and checkpoints. Markers are
+                    // empty; a summary is read only by GC, which the damage stops; an epoch
+                    // object's body only after an ambiguous claim, and the trim bounds have
+                    // no faults.
+                    let ns = namespace();
+                    let ckpt = keys::ckpt_prefix(&ns);
+                    actions.extend(
+                        state
+                            .needed(g)
+                            .into_iter()
+                            .flatten()
+                            .filter(|k| is_log(k) || k.as_str().starts_with(ckpt.as_str()))
+                            .map(Action::Damage),
+                    );
+                }
+                if b.reads > 0 {
+                    actions.extend(state.read_seqs(g).into_iter().map(Action::Read));
+                }
+            }
         }
     }
 
@@ -1035,10 +1350,26 @@ impl Model for OwnerModel {
                 if plan.is_empty() {
                     return None;
                 }
+                let facts = memo::checkpoint_facts(&floor)?;
+                state.violations.unsummarised_floor |= !state.storage.contains_key(&keys::sum(
+                    &namespace(),
+                    facts.segment,
+                    facts.last_seq,
+                ));
                 state.pending_deletes = plan;
                 state.gc_floor = Some(floor);
             }
+            Action::WriteMarker => {
+                let key = state.pass_marker()?;
+                if state.put(&key, &Bytes::new()) != PutOutcome::Created {
+                    return None;
+                }
+            }
             Action::Delete(key) => {
+                if !state.deletes_enabled(self.marker_order) || !state.storage.contains_key(&key) {
+                    return None;
+                }
+                state.judge_delete(&key);
                 state.pending_deletes.remove(&key);
                 let gone = state.storage.remove(&key)?;
                 // The first delete at a key removes its first object; later ones, refills.
@@ -1048,6 +1379,18 @@ impl Model for OwnerModel {
                 state.thinned |= keys::parse_ckpt(&key).is_some();
                 state.ever_deleted.insert(key);
             }
+            Action::Damage(key) => {
+                let original = state.storage.get(&key)?.clone();
+                let mut flipped = original.to_vec();
+                *flipped.last_mut()? ^= 1;
+                // History keeps the log as written; storage now holds the damaged bytes.
+                if is_log(&key) {
+                    state.history.entry(key.clone()).or_insert(original);
+                }
+                state.storage.insert(key.clone(), Bytes::from(flipped));
+                state.damaged = Some(key);
+            }
+            Action::Read(seq) => state.judge_read(seq),
         }
         state.normalise_orphans();
         Some(state)

@@ -2,9 +2,10 @@
 //! compactor's checkpoints; the combined bounds run weekly), the trim model (a deleting
 //! compactor and two owners), and planted bugs the checker must catch so the properties are
 //! known not to be vacuous.
-use cambiumdb_check::model::{Action, Bounds, HasBounds, OwnerModel, State};
+use cambiumdb_check::model::{Action, Bounds, HasBounds, MarkerOrder, OwnerModel, State};
 use cambiumdb_check::properties::{
-    properties, COMMITTED_ACKS_IN_LOG, JUNK_ONLY_IN_HOLES, KEPT_FENCES_KEPT, ORPHAN_LANDS,
+    properties, COMMITTED_ACKS_IN_LOG, DELETES_COVERED, FLOOR_SUMMARISED, JUNK_ONLY_IN_HOLES,
+    KEPT_FENCES_KEPT, ORPHAN_LANDS,
 };
 use cambiumdb_core::mutation::{self, Mutation};
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
@@ -36,7 +37,7 @@ fn exhaustive_at_full_bounds() {
 /// GB) at the CI bounds. Both visit every reachable state.
 fn exhaustive(bounds: Bounds) {
     let started = Instant::now();
-    let checker = OwnerModel { bounds }
+    let checker = OwnerModel::new(bounds)
         .checker()
         .threads(4)
         .spawn_dfs()
@@ -120,7 +121,7 @@ fn trim_model_holds() {
 fn trim_model_holds_at_two_checkpoints() {
     let bounds = Bounds::trim_ci_two_checkpoints();
     let started = Instant::now();
-    let checker = OwnerModel { bounds }
+    let checker = OwnerModel::new(bounds)
         .checker()
         .threads(4)
         .spawn_dfs()
@@ -133,7 +134,7 @@ fn trim_model_holds_at_two_checkpoints() {
         started.elapsed()
     );
     assert!(checker.is_done());
-    for p in (OwnerModel { bounds }).properties() {
+    for p in (OwnerModel::new(bounds)).properties() {
         match p.expectation {
             Expectation::Always => checker.assert_no_discovery(p.name),
             _ if p.name == ORPHAN_LANDS => {}
@@ -177,7 +178,7 @@ fn trim_catches_gc_deletes_fences() {
     );
 }
 
-/// The trim bounds with a fourth slot, for the catches whose counterexample ends in an ack from
+/// The trim bounds with a fourth slot, for the catch whose counterexample ends in an ack from
 /// a junk-fenced owner: it must have replayed a committed op (slot 2) below the hole (slot 3)
 /// that the floor (slot 4, the restarted owner's fence) leaves. The search stops at the first
 /// counterexample, so it need not fit the exhaustive budget.
@@ -188,16 +189,51 @@ fn trim_four_slots() -> Bounds {
     }
 }
 
-/// A floor at a checkpoint whose summary has not landed deletes history below it, and a stale
-/// owner's fence witness, which needs a summary, then lets its junk fence in the hole stand.
+/// A floor at a checkpoint whose summary has not landed. Revision 3's fence witness reads the
+/// pass's marker, not summaries, so the junk fence no longer stands; the floor itself breaks
+/// eligibility (the simulator's invariant 15).
 #[test]
 fn trim_catches_unsummarised_floor() {
     catches(
-        trim_four_slots(),
+        Bounds::trim_ci(),
         Mutation::GcUsesUnsummarisedFloor,
-        JUNK_ONLY_IN_HOLES,
+        FLOOR_SUMMARISED,
         Search::DepthFirst,
     );
+}
+
+/// A GC pass that never puts its history marker deletes keys no marker covers.
+#[test]
+fn trim_catches_skip_trim_marker() {
+    catches(
+        Bounds::trim_ci_two_checkpoints(),
+        Mutation::SkipTrimMarker,
+        DELETES_COVERED,
+        Search::DepthFirst,
+    );
+}
+
+/// A GC pass that sends its deletes before its marker is stored deletes a key before any
+/// marker covers it (the marker may be put later, or never).
+#[test]
+fn trim_catches_delete_before_marker() {
+    catches(
+        Bounds::trim_ci_two_checkpoints(),
+        Mutation::DeleteBeforeMarker,
+        DELETES_COVERED,
+        Search::DepthFirst,
+    );
+}
+
+/// The model's own GC (atomic planning, `WriteMarker`, `Delete`) is not core's compactor, so
+/// core's marker mutations are planted in the model's marker order; every other mutation
+/// leaves it honest.
+fn marker_order(mutation: Mutation) -> MarkerOrder {
+    match mutation {
+        Mutation::SkipTrimMarker => MarkerOrder::SkipTrimMarker,
+        Mutation::DeleteBeforeMarker => MarkerOrder::DeleteBeforeMarker,
+        _ => MarkerOrder::Honest,
+    }
 }
 
 /// A catch that has not failed by then is reported as not caught (the catches take at most a
@@ -215,7 +251,10 @@ enum Search {
 fn catches(bounds: Bounds, mutation: Mutation, property: &'static str, search: Search) {
     let started = Instant::now();
     let builder = Mutated {
-        inner: OwnerModel { bounds },
+        inner: OwnerModel {
+            marker_order: marker_order(mutation),
+            ..OwnerModel::new(bounds)
+        },
         mutation,
     }
     .checker()
@@ -237,7 +276,7 @@ fn catches(bounds: Bounds, mutation: Mutation, property: &'static str, search: S
 #[test]
 fn catch_control_follows_an_unmutated_path() {
     let bounds = Bounds::ci();
-    let checker = OwnerModel { bounds }
+    let checker = OwnerModel::new(bounds)
         .checker()
         .finish_when(HasDiscoveries::AnyOf(["reach: a Committed ack"].into()))
         .spawn_bfs()
@@ -255,7 +294,7 @@ fn catch_control_follows_an_unmutated_path() {
 /// counterexample (the unmutated model cannot follow it to the violating state).
 fn diverges_unmutated(bounds: Bounds, path: &[(State, Option<Action>)]) -> bool {
     mutation::set(None);
-    let model = OwnerModel { bounds };
+    let model = OwnerModel::new(bounds);
     let Some((first, _)) = path.first() else {
         return true;
     };
@@ -316,8 +355,10 @@ fn thinning_at_two_checkpoints() {
         faults: 0,
         checkpoints: 2,
         keep: None,
+        damage: 0,
+        reads: 0,
     };
-    let checker = OwnerModel { bounds }
+    let checker = OwnerModel::new(bounds)
         .checker()
         .threads(4)
         .spawn_dfs()
@@ -326,7 +367,7 @@ fn thinning_at_two_checkpoints() {
     assert!(checker.is_done());
     // Too small for the other reachability checks, so check this one and the safety ones.
     checker.assert_any_discovery("reach: a checkpoint is thinned");
-    for p in (OwnerModel { bounds }).properties() {
+    for p in (OwnerModel::new(bounds)).properties() {
         if p.expectation == Expectation::Always {
             checker.assert_no_discovery(p.name);
         }
