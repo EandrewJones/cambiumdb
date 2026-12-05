@@ -25,7 +25,7 @@ use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMach
 use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader};
 use cambiumdb_core::retention::{
     choose_floor, eligible_newest_first, largest_markers, plan_range, plan_sweep,
-    prefixes_at_or_below,
+    prefixes_at_or_below, LogRetention,
 };
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{
@@ -330,9 +330,10 @@ pub struct State {
     /// An owner's recovery started from a stored checkpoint (evidence for a reachability
     /// check).
     pub ckpt_loaded: bool,
-    /// Log retention is on: log keys can be deleted and refilled, so orphaned log puts stay on
-    /// the wire while their key exists. Fixed for the run.
-    pub retention: bool,
+    /// The namespace's log retention ([`Bounds::keep`]), which every owner opens with. On, log
+    /// keys can be deleted and refilled, so orphaned log puts stay on the wire while their key
+    /// exists. Fixed for the run.
+    pub log_retention: Option<LogRetention>,
     /// The history storage no longer shows: the first object that landed at each log key a
     /// `Delete` has since removed or `Damage` flipped. Puts are create-only, so at every other
     /// log key storage holds the first object; [`State::first_landed`] combines the two. Kept
@@ -813,7 +814,7 @@ impl State {
             .storage
             .contains_key(&keys::trim(&namespace(), marker.0, marker.1));
         self.violations.unproven_restart |= !(stored && *suspect < marker.0);
-        if restarted && self.retention {
+        if restarted && self.log_retention.is_some() {
             self.reached.fence_witness |= *cause == Transition::T27;
             self.reached.break_witness |= *cause == Transition::T28;
         }
@@ -824,7 +825,7 @@ impl State {
         let damaged = self.damaged.is_some();
         match reason {
             CloseReason::Corrupt(_) if !damaged => self.violations.corrupt_without_damage = true,
-            CloseReason::Corrupt(_) => self.reached.damage_corrupt |= self.retention,
+            CloseReason::Corrupt(_) => self.reached.damage_corrupt |= self.log_retention.is_some(),
             CloseReason::HistoryTrimmed => self.violations.trimmed_after_damage |= damaged,
             _ => {}
         }
@@ -961,7 +962,7 @@ impl State {
     /// deleted later and a put landing then refills it, so orphaned log puts stay.
     fn normalise_orphans(&mut self) {
         let storage = &self.storage;
-        let retention = self.retention;
+        let retention = self.log_retention.is_some();
         self.orphans
             .retain(|(k, _)| !storage.contains_key(k) || (retention && is_log(k)));
         self.orphans.sort();
@@ -1013,7 +1014,13 @@ impl OwnerModel {
         let mut id = [0u8; 16];
         id[0] = slot as u8 + 1;
         id[1] = start;
-        let (owner, initial) = Owner::new(owner_config(), namespace(), InstanceId(id), state.now);
+        let (owner, initial) = Owner::new(
+            owner_config(),
+            namespace(),
+            InstanceId(id),
+            state.log_retention,
+            state.now,
+        );
         let s = &mut state.slots[slot];
         s.owner = Some(owner);
         s.fenced = false;
@@ -1116,7 +1123,10 @@ impl Model for OwnerModel {
             newest_ckpt: 0,
             thinned: false,
             ckpt_loaded: false,
-            retention: self.bounds.keep.is_some(),
+            log_retention: self
+                .bounds
+                .keep
+                .map(|keep_checkpoints| LogRetention { keep_checkpoints }),
             history: BTreeMap::new(),
             ever_deleted: BTreeSet::new(),
             pending_deletes: BTreeSet::new(),

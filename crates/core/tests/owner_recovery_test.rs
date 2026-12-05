@@ -3,10 +3,13 @@ mod support;
 
 use bytes::Bytes;
 use cambiumdb_core::coverage::Transition;
-use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, encode_summary, segment_hash};
+use cambiumdb_core::encoding::{
+    decode_epoch_record, decode_segment, encode_checkpoint, encode_summary, segment_hash,
+};
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner, SkipKind};
+use cambiumdb_core::retention::LogRetention;
 use cambiumdb_core::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +39,7 @@ fn assert_serving(owner: &Owner, s: &ScriptedStorage) {
 #[test]
 fn fresh_namespace_claims_epoch_1_and_writes_fence_at_slot_1() {
     let mut s = ScriptedStorage::new();
-    let (owner, initial) = Owner::new(cfg(), ns(), US, Instant(0));
+    let (owner, initial) = Owner::new(cfg(), ns(), US, None, Instant(0));
     assert_eq!(owner.phase_name(), "claim_epoch");
     assert!(
         matches!(
@@ -82,7 +85,7 @@ fn lost_epoch_race_claims_next() {
     s.on(
         move |r| is_put_to(r, &e2c),
         Action::Before(Box::new(move |objs| {
-            objs.insert(e2, Bytes::from_static(b"a rival got here first"));
+            objs.insert(e2, epoch_record(9, false));
         })),
     );
     let owner = s.start(cfg(), &ns(), US);
@@ -102,6 +105,166 @@ fn lost_epoch_race_claims_next() {
         "re-listed after AlreadyExists"
     );
     assert_eq!(fence_at(&s, 1).header.epoch, Epoch(3));
+}
+
+// ---- whether the namespace runs log retention, fixed at its first open (spec 3.6.11) -------
+
+fn keep(n: u32) -> Option<LogRetention> {
+    Some(LogRetention {
+        keep_checkpoints: n,
+    })
+}
+
+fn epoch_setting(s: &ScriptedStorage, e: u64) -> bool {
+    let b = &s.objects[&keys::epoch(&ns(), Epoch(e))];
+    decode_epoch_record(b)
+        .expect("epoch record decodes")
+        .log_retention
+}
+
+fn epoch_gets(s: &ScriptedStorage) -> Vec<&cambiumdb_core::storage::Key> {
+    s.issued
+        .iter()
+        .filter_map(|r| match r {
+            StorageRequest::Get { key, .. } if key.as_str().contains("/epoch/") => Some(key),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn first_open_records_whether_it_runs_log_retention_in_epoch_1() {
+    for setting in [None, keep(1), keep(3)] {
+        let mut s = ScriptedStorage::new();
+        let owner = s.start_retained(cfg(), &ns(), US, setting);
+        assert_serving(&owner, &s);
+        let record = decode_epoch_record(&s.objects[&keys::epoch(&ns(), Epoch(1))]).unwrap();
+        assert_eq!(record.instance, US);
+        assert_eq!(record.log_retention, setting.is_some());
+        assert!(
+            epoch_gets(&s).is_empty(),
+            "a fresh namespace's open reads no epoch record"
+        );
+    }
+}
+
+/// The same setting claims the next epoch after one Get of the newest record; only on or off
+/// counts, so another `keep_checkpoints` opens too.
+#[test]
+fn reopen_with_the_same_setting_reads_one_record_and_claims_the_next() {
+    for ours in [keep(2), keep(5)] {
+        let mut s = ScriptedStorage::new();
+        s.insert(keys::epoch(&ns(), Epoch(1)), epoch_record(1, true));
+        s.insert(keys::epoch(&ns(), Epoch(2)), epoch_record(2, true));
+        let owner = s.start_retained(cfg(), &ns(), US, ours);
+        assert_serving(&owner, &s);
+        assert!(epoch_setting(&s, 3), "the claim copies the setting");
+        assert_eq!(
+            epoch_gets(&s),
+            vec![&keys::epoch(&ns(), Epoch(2))],
+            "one Get, of the newest listed record"
+        );
+    }
+}
+
+#[test]
+fn reopen_with_another_setting_closes_invalid_config() {
+    for (recorded, ours) in [(true, None), (false, keep(2))] {
+        let mut s = ScriptedStorage::new();
+        s.insert(keys::epoch(&ns(), Epoch(1)), epoch_record(1, recorded));
+        let owner = s.start_retained(cfg(), &ns(), US, ours);
+        assert!(
+            matches!(&s.closed, Some(CloseReason::InvalidConfig(_))),
+            "recorded {recorded}, ours {ours:?}: {:?}",
+            s.closed
+        );
+        assert_eq!(owner.phase_name(), "closed");
+        assert_eq!(
+            s.count_issued(|r| matches!(r, StorageRequest::PutIfAbsent { .. })),
+            0,
+            "nothing written"
+        );
+    }
+}
+
+/// Two first opens race: both list no epoch, a rival's `epoch/1` lands first. The loser
+/// re-lists, reads the winner's record and closes `InvalidConfig` when the settings differ,
+/// or claims `epoch/2` as before when they agree.
+#[test]
+fn racing_first_opens_one_winner_and_the_loser_checks_its_record() {
+    for (rival, ours, serves) in [
+        (true, None, false),
+        (false, keep(1), false),
+        (true, keep(1), true),
+        (false, None, true),
+    ] {
+        let mut s = ScriptedStorage::new();
+        let e1 = keys::epoch(&ns(), Epoch(1));
+        let e1c = e1.clone();
+        s.on(
+            move |r| is_put_to(r, &e1c),
+            Action::Before(Box::new(move |objs| {
+                objs.insert(e1, epoch_record(9, rival));
+            })),
+        );
+        let owner = s.start_retained(cfg(), &ns(), US, ours);
+        assert_eq!(epoch_setting(&s, 1), rival, "the winner's record stands");
+        if serves {
+            assert_serving(&owner, &s);
+            assert_eq!(epoch_setting(&s, 2), rival);
+        } else {
+            assert!(
+                matches!(&s.closed, Some(CloseReason::InvalidConfig(_))),
+                "{:?}",
+                s.closed
+            );
+            assert!(!s.objects.contains_key(&keys::epoch(&ns(), Epoch(2))));
+        }
+    }
+}
+
+#[test]
+fn a_damaged_or_missing_epoch_record_is_corrupt_never_invalid_config() {
+    let e1 = keys::epoch(&ns(), Epoch(1));
+    let mut flipped = epoch_record(1, true).to_vec();
+    *flipped.last_mut().unwrap() ^= 1;
+    let mut bad_flag = epoch_record(1, true).to_vec();
+    *bad_flag.last_mut().unwrap() = 7;
+    for bytes in [
+        Some(Bytes::from(flipped)),
+        Some(Bytes::from(bad_flag)),
+        Some(Bytes::from_static(b"not a record")),
+        None,
+    ] {
+        let mut s = ScriptedStorage::new();
+        s.insert(e1.clone(), epoch_record(1, true));
+        let e1c = e1.clone();
+        s.on(
+            move |r| is_get_of(r, &e1c),
+            Action::Respond(StorageResponse::Get(Ok(bytes.clone()))),
+        );
+        s.start_retained(cfg(), &ns(), US, keep(2));
+        assert!(
+            matches!(&s.closed, Some(CloseReason::Corrupt(m)) if m.contains("epoch/")),
+            "{bytes:?}: {:?}",
+            s.closed
+        );
+    }
+}
+
+#[test]
+fn a_transient_epoch_record_read_retries() {
+    let mut s = ScriptedStorage::new();
+    s.insert(keys::epoch(&ns(), Epoch(1)), epoch_record(1, true));
+    let e1 = keys::epoch(&ns(), Epoch(1));
+    s.on_times(
+        move |r| is_get_of(r, &e1),
+        StorageResponse::Get(Err(StorageError::Transient)),
+        2,
+    );
+    let owner = s.start_retained(cfg(), &ns(), US, keep(2));
+    assert_serving(&owner, &s);
+    assert!(epoch_setting(&s, 2));
 }
 
 #[test]
@@ -481,7 +644,7 @@ fn ambiguous_epoch_claim_is_resolved_by_get() {
 
     // A rival holds it: the Get sees their record, so re-list and claim the next.
     let mut s = ScriptedStorage::new();
-    s.insert(k.clone(), Bytes::from_static(b"rival"));
+    s.insert(k.clone(), epoch_record(9, false));
     // List says nothing yet (rival not visible), the put is ambiguous, the Get sees the rival.
     s.on(
         |r| matches!(r, StorageRequest::List { prefix } if prefix.as_str().ends_with("/epoch/")),
@@ -1127,7 +1290,7 @@ fn awaits_only_requests_still_pending() {
             })
             .collect()
     };
-    let (mut owner, initial) = Owner::new(cfg(), ns(), US, Instant(0));
+    let (mut owner, initial) = Owner::new(cfg(), ns(), US, None, Instant(0));
     let list = storage_reqs(initial);
     assert_eq!(list.len(), 1);
     assert!(owner.awaits(list[0]));

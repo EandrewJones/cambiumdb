@@ -1272,19 +1272,40 @@ async fn history_floor(storage: &TestStorage, name: &str) -> Seq {
         .expect("a history marker")
 }
 
-/// A reader whose engine runs no log retention classifies another engine's trim by its
-/// marker: `Trimmed`, not `Corrupt`.
+/// Whether a namespace runs log retention is fixed at its first open (spec section 3.6.11):
+/// an engine with it off (or with no compactor) fails `InvalidConfig` on a retention-on
+/// namespace and writes nothing; one with it on opens, whatever its `keep_checkpoints`, and
+/// classifies the trim by its marker.
 #[tokio::test]
-async fn reader_without_retention_classifies_by_marker() {
+async fn open_with_another_log_retention_is_invalid_config() {
     let storage = Arc::new(TestStorage::default());
-    let seqs = trimmed_by_keep_1(&storage, "plain").await;
-    let floor = history_floor(&storage, "plain").await;
-    let reader = engine_on(&storage, None, false);
-    let ns = engine_open(&reader, "plain").await;
-    match ns.state_at(seqs[0]).await {
-        Err(ReadError::Trimmed { oldest }) => assert_eq!(oldest, floor),
-        Err(e) => panic!("expected Trimmed, got {e:?}"),
-        Ok(_) => panic!("expected Trimmed, got a snapshot"),
+    let seqs = trimmed_by_keep_1(&storage, "fixed").await;
+    let floor = history_floor(&storage, "fixed").await;
+    let epochs = || async {
+        list(
+            &storage.inner,
+            keys::epoch_prefix(&Namespace::new("fixed").unwrap()),
+        )
+        .await
+    };
+    let before = epochs().await;
+    for (keep, compactor) in [(None, true), (None, false)] {
+        let other = engine_on(&storage, keep, compactor);
+        match other.open("fixed").await {
+            Err(OpenError::InvalidConfig(m)) => assert!(m.contains("fixed at creation"), "{m}"),
+            Err(e) => panic!("keep {keep:?}, compactor {compactor}: {e:?}"),
+            Ok(_) => panic!("keep {keep:?}, compactor {compactor}: opened"),
+        }
+    }
+    assert_eq!(epochs().await, before, "the refused opens claimed no epoch");
+    for keep in [1, 5] {
+        let same = engine_on(&storage, Some(keep), true);
+        let ns = engine_open(&same, "fixed").await;
+        match ns.state_at(seqs[0]).await {
+            Err(ReadError::Trimmed { oldest }) => assert!(oldest >= floor, "{oldest:?}"),
+            Err(e) => panic!("keep {keep}: expected Trimmed, got {e:?}"),
+            Ok(_) => panic!("keep {keep}: expected Trimmed, got a snapshot"),
+        }
     }
 }
 
@@ -1305,12 +1326,122 @@ async fn reader_with_other_keep_classifies_by_marker() {
     }
 }
 
+/// Storage for one of two engines whose first opens of a namespace race: each engine's first
+/// `epoch/` List is answered only once both have listed (so both see no epoch), and the
+/// `second` engine's first epoch put is sent only after the first engine's has landed.
+struct RacingOpen {
+    inner: Arc<MemoryStorage>,
+    second: bool,
+    both_listed: Arc<tokio::sync::Barrier>,
+    first_put: Arc<tokio::sync::Notify>,
+    listed: AtomicBool,
+    put: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Storage for RacingOpen {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        match &req {
+            StorageRequest::List { prefix }
+                if prefix.as_str().ends_with("/epoch/")
+                    && !self.listed.swap(true, Ordering::SeqCst) =>
+            {
+                let resp = self.inner.execute(req).await;
+                self.both_listed.wait().await;
+                resp
+            }
+            StorageRequest::PutIfAbsent { key, .. }
+                if key.as_str().contains("/epoch/") && !self.put.swap(true, Ordering::SeqCst) =>
+            {
+                if self.second {
+                    self.first_put.notified().await;
+                    self.inner.execute(req).await
+                } else {
+                    let resp = self.inner.execute(req).await;
+                    self.first_put.notify_one();
+                    resp
+                }
+            }
+            _ => self.inner.execute(req).await,
+        }
+    }
+}
+
+/// Two engines open a fresh namespace at once, both seeing no epoch; the one whose `epoch/1`
+/// lands first wins. Returns (the winner's open, the loser's open, whether the namespace
+/// records log retention on).
+async fn race_first_opens(
+    winner: Option<u32>,
+    loser: Option<u32>,
+) -> (
+    Result<NamespaceHandle, OpenError>,
+    Result<NamespaceHandle, OpenError>,
+    bool,
+) {
+    let inner = Arc::new(MemoryStorage::new());
+    let both_listed = Arc::new(tokio::sync::Barrier::new(2));
+    let first_put = Arc::new(tokio::sync::Notify::new());
+    let engine = |keep: Option<u32>, second: bool| {
+        let storage = Arc::new(RacingOpen {
+            inner: inner.clone(),
+            second,
+            both_listed: both_listed.clone(),
+            first_put: first_put.clone(),
+            listed: AtomicBool::new(false),
+            put: AtomicBool::new(false),
+        });
+        let mut config = EngineConfig::default();
+        if let Some(c) = config.compactor.as_mut() {
+            c.log_retention = keep.map(|keep_checkpoints| LogRetention { keep_checkpoints });
+        }
+        Engine::with_config(storage, config)
+    };
+    let (w, l) = (engine(winner, false), engine(loser, true));
+    let (won, lost) = tokio::join!(w.open("race"), l.open("race"));
+    let epoch1 = keys::epoch(&Namespace::new("race").unwrap(), Epoch(1));
+    let record =
+        cambiumdb_core::encoding::decode_epoch_record(&get(&inner, epoch1.as_str()).await).unwrap();
+    (won, lost, record.log_retention)
+}
+
+/// Racing first opens with different settings: exactly one serves (whichever `epoch/1` lands
+/// first, in either order), and the other fails `InvalidConfig`, not `Busy` or `Corrupt`.
+#[tokio::test]
+async fn racing_first_opens_with_different_log_retention_one_serves() {
+    for (winner, loser) in [(Some(1), None), (None, Some(1))] {
+        let (won, lost, recorded) = race_first_opens(winner, loser).await;
+        assert!(won.is_ok(), "{winner:?} won epoch/1: {:?}", won.err());
+        assert!(
+            matches!(lost, Err(OpenError::InvalidConfig(_))),
+            "{loser:?} lost: {:?}",
+            lost.err()
+        );
+        assert_eq!(recorded, winner.is_some());
+    }
+}
+
+/// Racing first opens with the same setting behave as before (another `keep_checkpoints`
+/// included): the loser claims `epoch/2` and serves; the winner serves or is fenced by it.
+#[tokio::test]
+async fn racing_first_opens_with_the_same_log_retention_both_proceed() {
+    for (keep, other) in [(None, None), (Some(1), Some(1)), (Some(1), Some(2))] {
+        let (won, lost, recorded) = race_first_opens(keep, other).await;
+        assert!(lost.is_ok(), "{:?}", lost.err());
+        assert!(
+            matches!(won, Ok(_) | Err(OpenError::Fenced)),
+            "{:?}",
+            won.err()
+        );
+        assert_eq!(recorded, keep.is_some());
+    }
+}
+
 /// A stale serving owner whose view the floor has overtaken reads `Trimmed`: a live read is
 /// classified at the owner's index `last_seq`.
 #[tokio::test]
 async fn stale_live_read_below_floor_is_trimmed() {
     let storage = Arc::new(TestStorage::default());
-    let stale = engine_on(&storage, None, false);
+    let stale = engine_on(&storage, Some(1), true);
     let old = engine_open(&stale, "stale").await;
     let first = seq_of(&old.submit(put("a", b"old")).await.unwrap());
     // Another engine opens the namespace (fencing `old`, which does not know yet), overwrites

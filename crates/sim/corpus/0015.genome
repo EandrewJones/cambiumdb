@@ -1,6 +1,7 @@
 # T28: a stale owner's replay reads another stale owner's junk fence in a GC hole, and the
-# failure witness's trim/ List restarts it (found by a random trim-genome search, Task 32).
-seed = 9857831396839976686
+# failure witness's trim/ List restarts it (found by a random trim-genome search, Task 32; the
+# seed re-picked from 0.. when the epoch record's Get moved the random stream, spec 3.6.11).
+seed = 1429
 latency = s3-express
 profile = trim
 clients = 8

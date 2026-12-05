@@ -10,10 +10,13 @@
 //!
 //! Checkpoint layout: `"CDBC" | version u8 | crc32c u32le | postcard(Checkpoint)`.
 //! Summary layout: the same with magic `"CDBS"` and `postcard(CheckpointSummary)`.
+//!
+//! Epoch record layout (`epoch/<e>`): `"CDBE" | version u8 | crc32c u32le | instance [u8; 16] |
+//! log retention u8 (0 off, 1 on)`, 26 bytes.
 use crate::keys;
 use crate::types::{
-    Checkpoint, CheckpointSummary, Content, CorruptError, LoggedUpdate, Namespace, SegNo, Segment,
-    Seq,
+    Checkpoint, CheckpointSummary, Content, CorruptError, InstanceId, LoggedUpdate, Namespace,
+    SegNo, Segment, Seq,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -21,6 +24,7 @@ use sha2::{Digest, Sha256};
 const SEG_MAGIC: &[u8; 4] = b"CDBL";
 const CKPT_MAGIC: &[u8; 4] = b"CDBC";
 const SUM_MAGIC: &[u8; 4] = b"CDBS";
+const EPOCH_MAGIC: &[u8; 4] = b"CDBE";
 const VERSION: u8 = 3;
 /// magic + version + crc
 const PREFIX: usize = 9;
@@ -203,6 +207,43 @@ pub fn encode_summary(s: &CheckpointSummary) -> Bytes {
 pub fn decode_summary(buf: &[u8]) -> Result<CheckpointSummary, CorruptError> {
     let body = check_frame(buf, SUM_MAGIC)?;
     postcard::from_bytes(body).map_err(|_| corrupt("undecodable summary"))
+}
+
+/// What an `epoch/<e>` object records: the owner that claimed the epoch, and whether the
+/// namespace runs log retention. That is fixed when the namespace is created (its first open),
+/// and every later claim copies it from its predecessor after checking that it opens with the
+/// same (compaction-retention spec section 3.6.11). `keep_checkpoints` is not recorded: engines
+/// may differ in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EpochRecord {
+    pub instance: InstanceId,
+    pub log_retention: bool,
+}
+
+pub fn encode_epoch_record(r: &EpochRecord) -> Bytes {
+    Bytes::from(frame(
+        EPOCH_MAGIC,
+        &[&r.instance.0, &[u8::from(r.log_retention)]],
+    ))
+}
+
+pub fn decode_epoch_record(buf: &[u8]) -> Result<EpochRecord, CorruptError> {
+    let body = check_frame(buf, EPOCH_MAGIC)?;
+    let [instance @ .., retention] = body else {
+        return Err(corrupt("truncated epoch record"));
+    };
+    let instance: [u8; 16] = instance
+        .try_into()
+        .map_err(|_| corrupt("epoch record has the wrong length"))?;
+    let log_retention = match retention {
+        0 => false,
+        1 => true,
+        _ => return Err(corrupt("bad retention flag in epoch record")),
+    };
+    Ok(EpochRecord {
+        instance: InstanceId(instance),
+        log_retention,
+    })
 }
 
 /// Decodes the segment read from `log/<slot>` and checks that it names `ns` and `slot`. The

@@ -1212,6 +1212,7 @@ fn seeded_compactor_waits_until_due() {
         newest_listed: SegNo(2),
         head: SegNo(4),
         tail_bytes: bytes_of(&log[2..4]),
+        log_retention: false,
     };
     let config = CompactorConfig {
         checkpoint: CheckpointPolicy {
@@ -1266,6 +1267,7 @@ fn seeded_compactor_due_at_start_asks_at_once() {
         newest_listed: SegNo(0),
         head: SegNo(3),
         tail_bytes: bytes_of(&log),
+        log_retention: false,
     };
     let (_, initial) = Compactor::new_seeded(every(1), ns(), Instant(0), seed);
     assert!(initial.contains(&CompactorOutput::WantGrant), "{initial:?}");
@@ -1279,4 +1281,62 @@ fn seeded_compactor_due_at_start_asks_at_once() {
         !initial.contains(&CompactorOutput::WantGrant),
         "{initial:?}"
     );
+}
+
+/// A compactor binds to whether the namespace runs log retention through its seed (spec
+/// section 3.6.11): a config that differs from what the owner's open checked closes it at once,
+/// before any request, so no deleter runs a setting the namespace was not created with.
+/// Another `keep_checkpoints` is allowed.
+#[test]
+fn seeded_compactor_with_another_log_retention_closes_invalid_config() {
+    use cambiumdb_core::retention::LogRetention;
+    let keep = |n| {
+        Some(LogRetention {
+            keep_checkpoints: n,
+        })
+    };
+    let seed = CompactorSeed {
+        checkpoint: SegNo(0),
+        checkpoint_bytes: 0,
+        newest_listed: SegNo(0),
+        head: SegNo(3),
+        tail_bytes: 1 << 20,
+        log_retention: false,
+    };
+    for (namespace, ours) in [(false, keep(1)), (true, None)] {
+        let config = CompactorConfig {
+            log_retention: ours,
+            ..every(1)
+        };
+        let seed = CompactorSeed {
+            log_retention: namespace,
+            ..seed
+        };
+        let (c, initial) = Compactor::new_seeded(config, ns(), Instant(0), seed);
+        assert!(
+            matches!(
+                initial.as_slice(),
+                [CompactorOutput::Closed {
+                    reason: CloseReason::InvalidConfig(_)
+                }]
+            ),
+            "{initial:?}"
+        );
+        assert_eq!(c.phase_name(), "closed");
+    }
+    for (namespace, ours) in [(true, keep(2)), (true, keep(7)), (false, None)] {
+        let (_, initial) = Compactor::new_seeded(
+            CompactorConfig {
+                log_retention: ours,
+                ..every(1)
+            },
+            ns(),
+            Instant(0),
+            CompactorSeed {
+                log_retention: namespace,
+                ..seed
+            },
+        );
+        assert!(initial.contains(&CompactorOutput::WantGrant), "{initial:?}");
+    }
 }

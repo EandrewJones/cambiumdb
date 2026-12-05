@@ -25,8 +25,12 @@ const SEGMENT_HEADER_BYTES: f64 = 70.0;
 const CHECKPOINT_BYTES_PER_PATH: f64 = 30.0;
 const CHECKPOINT_BYTES_PER_OUTCOME: f64 = 20.0;
 /// PUT-class requests per open: LIST `epoch/`, PUT `epoch/`, LIST `ckpt/`, PUT fence, and
-/// the fence witness's LIST `ckpt/` (§8).
+/// the fence witness's LIST `trim/` (§8).
 const OPEN_PUT_CLASS_REQUESTS: f64 = 5.0;
+/// GETs per open besides the checkpoint, the tail and the probe: the newest `epoch/` record,
+/// read to check the namespace's log retention setting (retention spec section 3.6.11; none on
+/// a namespace's first open, counted anyway).
+const OPEN_EPOCH_RECORD_GETS: f64 = 1.0;
 /// Euler–Mascheroni constant, for H_k.
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
@@ -315,12 +319,12 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
         None => 0.0,
     };
 
-    // §8: an open reads the checkpoint and the tail (on average half the segments between
-    // checkpoints), plus a probe window of misses.
+    // §8: an open reads the newest epoch record, the checkpoint and the tail (on average half
+    // the segments between checkpoints), plus a probe window of misses.
     let mean_tail = segments_per_checkpoint / 2.0;
     let probe = f64::from(o.probe_window.max(1));
     let open = OPEN_PUT_CLASS_REQUESTS * p.put()
-        + (1.0 + mean_tail + 1.0 + probe) * p.get()
+        + (OPEN_EPOCH_RECORD_GETS + 1.0 + mean_tail + 1.0 + probe) * p.get()
         + (c + mean_tail * segment) / GB * p.retrieval_per_gb;
     let opens = n * i.opens_per_month * open;
 

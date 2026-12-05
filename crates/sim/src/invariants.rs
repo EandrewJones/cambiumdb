@@ -880,7 +880,8 @@ pub(crate) fn check_conformance(
 
 /// 2 and 17 on the owners' closes: honest storage never corrupts the log and never fails
 /// permanently, so the only `Corrupt` close allowed is the final owner's, opening after the
-/// damage phase actually damaged an object; and every `HistoryTrimmed` close has a
+/// damage phase actually damaged an object; every owner opens with the run's `log_retention`,
+/// so none closes `InvalidConfig`; and every `HistoryTrimmed` close has a
 /// `RestartCapReached` notice, which 17 proves.
 fn check_closes(closed: &[CloseReason], ctx: &RunContext) -> Result<(), InvariantViolation> {
     let capped = ctx
@@ -901,6 +902,10 @@ fn check_closes(closed: &[CloseReason], ctx: &RunContext) -> Result<(), Invarian
                 return fail(10, format!("an owner closed StoragePermanent: {m}"))
             }
             CloseReason::HistoryTrimmed => trimmed += 1,
+            // Every owner of a run opens with the run's one log_retention.
+            CloseReason::InvalidConfig(m) => {
+                return fail(2, format!("owner slot {slot} closed InvalidConfig: {m}"))
+            }
         }
     }
     if trimmed > capped {

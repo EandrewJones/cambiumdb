@@ -71,6 +71,9 @@ pub(crate) enum Purpose {
     PutEpoch(Epoch),
     /// Resolves an `Ambiguous` epoch claim.
     GetEpoch(Epoch),
+    /// Reads the newest listed epoch's record before claiming the next one, to check the
+    /// namespace's `log_retention`.
+    GetPredecessor(Epoch),
     ListCheckpoints,
     GetCheckpoint(SegNo, Seq),
     Probe(SegNo),

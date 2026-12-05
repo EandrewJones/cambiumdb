@@ -194,6 +194,10 @@ pub struct CompactorSeed {
     /// Encoded bytes of the slots after `checkpoint` that recovery read. A lower bound: an
     /// undercount only delays a checkpoint.
     pub tail_bytes: u64,
+    /// Whether the namespace runs log retention, as the owner's open checked it against the
+    /// namespace's record (spec section 3.6.11). A compactor whose config differs closes at
+    /// once.
+    pub log_retention: bool,
 }
 
 /// Estimated memory of a resident index, measured (cost model section 5): per path and per
@@ -262,6 +266,11 @@ impl Compactor {
     /// Creates a compactor that starts idle from `seed`, what the owner's recovery found: it
     /// counts the tail since the loaded checkpoint and asks for a grant only when the trigger
     /// is due (at once if it already is). Its first build loads from storage as usual.
+    ///
+    /// A `config.log_retention` on where the seed says the namespace runs it off, or the reverse
+    /// (the owner's open checked the seed), closes it at once with `CloseReason::InvalidConfig`,
+    /// before any request: every deleter on a namespace runs the namespace's setting (spec
+    /// section 3.6.11).
     pub fn new_seeded(
         config: CompactorConfig,
         ns: Namespace,
@@ -269,6 +278,16 @@ impl Compactor {
         seed: CompactorSeed,
     ) -> (Compactor, Vec<CompactorOutput>) {
         let mut c = Compactor::blank(config, ns, now, Phase::Idle);
+        if config.log_retention.is_some() != seed.log_retention {
+            c.close(CloseReason::InvalidConfig(format!(
+                "the compactor runs log_retention {:?}; the namespace was created with log \
+                 retention {}",
+                config.log_retention,
+                if seed.log_retention { "on" } else { "off" }
+            )));
+            let initial = c.outbox.drain(..).collect();
+            return (c, initial);
+        }
         c.tail.reset(seed.checkpoint.0, seed.checkpoint_bytes);
         c.tail.landed(seed.head.0, Some(seed.tail_bytes));
         c.newest_checkpoint = seed.checkpoint.0.max(seed.newest_listed.0);

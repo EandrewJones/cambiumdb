@@ -1,6 +1,16 @@
 //! Recovery, S1-S4 (spec section 5.5): claim an epoch, load the latest checkpoint, probe and
 //! replay the log tail, then write a fence segment and witness it.
 //!
+//! **Whether the namespace runs log retention** (retention spec section 3.6.11) is fixed at its
+//! first open; `keep_checkpoints` is not part of it. Each `epoch/<e>` record carries it: the
+//! claim of `epoch/1` (no epoch listed) records ours, and every later claim first reads the
+//! newest listed record (one Get) and claims the next epoch only if the setting is ours, so
+//! every record holds `epoch/1`'s. Racing first
+//! opens resolve on `epoch/1`'s create-only put: the loser re-lists, reads the winner's record
+//! and, with another setting, closes `CloseReason::InvalidConfig` having written nothing. A
+//! record that is gone or does not decode is damage (`Corrupt`): `epoch/` objects are never
+//! deleted.
+//!
 //! **Trim markers** (retention spec section 3.6.7). Log retention deletes history below a
 //! floor, so recovery can read into a hole where history was. Before any delete, the deleting
 //! GC pass confirms its history marker `trim/<F>-<q>`, and nothing at or above the largest
@@ -39,7 +49,10 @@
 use super::state::{FenceState, LoadState, Phase, Purpose, ServingState, TrimCheck};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
 use crate::coverage::Transition;
-use crate::encoding::{classify_checkpoint, decode_segment_at, encode_segment, segment_hash};
+use crate::encoding::{
+    classify_checkpoint, decode_epoch_record, decode_segment_at, encode_epoch_record,
+    encode_segment, segment_hash, EpochRecord,
+};
 use crate::index::Index;
 use crate::keys;
 use crate::retention::largest_markers;
@@ -48,16 +61,12 @@ use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
 
-const EPOCH_MAGIC: &[u8; 4] = b"CDBE";
-const EPOCH_VERSION: u8 = 1;
-
-/// The bytes of an `epoch/<e>` object: `"CDBE" | version u8 | instance id [u8; 16]`.
-fn epoch_record(instance: InstanceId) -> Bytes {
-    let mut b = Vec::with_capacity(21);
-    b.extend_from_slice(EPOCH_MAGIC);
-    b.push(EPOCH_VERSION);
-    b.extend_from_slice(&instance.0);
-    Bytes::from(b)
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 /// Why tail replay stopped short.
@@ -107,7 +116,7 @@ impl Owner {
             (Purpose::GetEpoch(e), StorageResponse::Get(r)) => {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     match got {
-                        Some(b) if b[..] == epoch_record(self.instance)[..] => self.claimed(e),
+                        Some(b) if b[..] == self.epoch_record()[..] => self.claimed(e),
                         // A rival holds it: they made progress, so look again at once.
                         Some(_) => {
                             self.coverage.record(Transition::T1);
@@ -122,6 +131,11 @@ impl Owner {
                             },
                         ),
                     }
+                }
+            }
+            (Purpose::GetPredecessor(e), StorageResponse::Get(r)) => {
+                if let Some(got) = self.take_read(purpose, request, r) {
+                    self.on_predecessor(e, got);
                 }
             }
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
@@ -196,22 +210,68 @@ impl Owner {
         );
     }
 
+    /// Claims the epoch after the newest listed one. A fresh namespace (none listed) is
+    /// claimed at once, and `epoch/1` records our `log_retention` as the namespace's; otherwise
+    /// the newest record is read first and must hold the same setting (`on_predecessor`).
     fn claim_after(&mut self, listed: &[crate::storage::Key]) {
-        let max = listed
-            .iter()
-            .filter_map(keys::parse_number)
-            .max()
-            .unwrap_or(0);
-        let Some(e) = max.checked_add(1) else {
+        match listed.iter().filter_map(keys::parse_number).max() {
+            None | Some(0) => self.put_epoch(Epoch(1)),
+            Some(max) => self.send(
+                Purpose::GetPredecessor(Epoch(max)),
+                StorageRequest::Get {
+                    key: keys::epoch(&self.ns, Epoch(max)),
+                    range: None,
+                },
+            ),
+        }
+    }
+
+    /// The newest listed epoch's record. Its setting (log retention on or off) is the
+    /// namespace's: every claim copies its predecessor's after this check, and `epoch/1` is
+    /// created only once. A different setting closes `InvalidConfig` with nothing written; a
+    /// record that is gone or does not decode is damage (`epoch/` objects are never deleted).
+    fn on_predecessor(&mut self, e: Epoch, got: Option<Bytes>) {
+        let key = keys::epoch(&self.ns, e);
+        let record = match got.as_deref().map(decode_epoch_record) {
+            None => return self.close(corrupt(format!("{}: listed but missing", key.as_str()))),
+            Some(Err(why)) => {
+                return self.close(corrupt(format!("{}: {}", key.as_str(), why.reason)))
+            }
+            Some(Ok(record)) => record,
+        };
+        let ours = self.log_retention.is_some();
+        if record.log_retention != ours {
+            return self.close(CloseReason::InvalidConfig(format!(
+                "namespace {:?} was created with log retention {}; this engine runs it {} \
+                 (whether a namespace runs log retention is fixed at creation)",
+                self.ns.as_str(),
+                on_off(record.log_retention),
+                on_off(ours)
+            )));
+        }
+        let Some(next) = e.0.checked_add(1) else {
             return self.close(corrupt("epoch counter exhausted"));
         };
+        self.put_epoch(Epoch(next));
+    }
+
+    fn put_epoch(&mut self, e: Epoch) {
         self.send(
-            Purpose::PutEpoch(Epoch(e)),
+            Purpose::PutEpoch(e),
             StorageRequest::PutIfAbsent {
-                key: keys::epoch(&self.ns, Epoch(e)),
-                bytes: epoch_record(self.instance),
+                key: keys::epoch(&self.ns, e),
+                bytes: self.epoch_record(),
             },
         );
+    }
+
+    /// The bytes of the `epoch/<e>` object we claim: our instance, and whether we run log
+    /// retention.
+    fn epoch_record(&self) -> Bytes {
+        encode_epoch_record(&EpochRecord {
+            instance: self.instance,
+            log_retention: self.log_retention.is_some(),
+        })
     }
 
     fn on_put_epoch(

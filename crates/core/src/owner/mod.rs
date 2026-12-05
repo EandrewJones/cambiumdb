@@ -20,6 +20,7 @@ use crate::backoff::Backoff;
 use crate::compactor::CompactorSeed;
 use crate::coverage::{Coverage, SlotCase, Transition};
 use crate::index::Index;
+use crate::retention::LogRetention;
 use crate::storage::{StorageError, StorageRequest, StorageResponse};
 use crate::types::*;
 use state::{Pacing, Phase, Purpose, Timer};
@@ -57,6 +58,10 @@ pub enum CloseReason {
     /// above the failure (spec section 3.6.7), and the next one would have exceeded the cap.
     /// Never damage: damage closes `Corrupt`. Retrying the open is safe.
     HistoryTrimmed,
+    /// The owner opened with log retention on where the namespace records it off, or the
+    /// reverse (its first open fixed that, spec section 3.6.11). Nothing was written. A
+    /// compactor closes with it too when its config disagrees with what its owner checked.
+    InvalidConfig(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -161,6 +166,10 @@ pub struct Owner {
     config: OwnerConfig,
     ns: Namespace,
     instance: InstanceId,
+    /// The `log_retention` of the compactor beside this owner. Whether it is on is the
+    /// namespace's setting: the first open records it in `epoch/1`, and every claim checks its
+    /// predecessor's record against it.
+    log_retention: Option<LogRetention>,
     /// Our claimed epoch; `Epoch(0)` until the claim succeeds.
     epoch: Epoch,
     index: Index,
@@ -232,10 +241,17 @@ impl std::hash::Hash for Recovered {
 
 impl Owner {
     /// Creates an owner and starts recovery; the returned outputs are its first requests.
+    ///
+    /// `log_retention` is the setting of the compactor that will run beside this owner (`None`
+    /// for none, or one without log retention). Whether a namespace runs log retention is
+    /// fixed at its first open: an owner that differs (on where the namespace is off, or the
+    /// reverse; `keep_checkpoints` may differ) closes `CloseReason::InvalidConfig` before it
+    /// claims an epoch.
     pub fn new(
         config: OwnerConfig,
         namespace: Namespace,
         instance: InstanceId,
+        log_retention: Option<LogRetention>,
         now: Instant,
     ) -> (Owner, Vec<Output>) {
         let mut owner = Owner::blank(
@@ -246,6 +262,7 @@ impl Owner {
             Phase::ClaimEpoch,
             now,
         );
+        owner.log_retention = log_retention;
         owner.start_recovery();
         owner.arm();
         let initial = owner.outbox.drain(..).collect();
@@ -287,6 +304,7 @@ impl Owner {
             config,
             ns,
             instance,
+            log_retention: None,
             epoch: Epoch(0),
             index,
             phase,
@@ -322,6 +340,7 @@ impl Owner {
             newest_listed: SegNo(r.newest_listed),
             head: self.index.last_segment(),
             tail_bytes: r.tail_bytes,
+            log_retention: self.log_retention.is_some(),
         }
     }
 

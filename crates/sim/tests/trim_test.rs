@@ -150,6 +150,7 @@ fn scripted_restart_reaches_t29() {
             FaultProfile::Trim.owner_config(),
             real::namespace(),
             InstanceId([7; 16]),
+            real::compactor_config(FaultProfile::Trim).log_retention,
             now,
         )
     });

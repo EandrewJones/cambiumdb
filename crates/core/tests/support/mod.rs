@@ -132,9 +132,21 @@ impl ScriptedStorage {
         self.objects.insert(key, bytes);
     }
 
-    /// Starts an owner against this storage and drives it to quiescence.
+    /// Starts an owner (log retention off) against this storage and drives it to quiescence.
     pub fn start(&mut self, config: OwnerConfig, ns: &Namespace, instance: InstanceId) -> Owner {
-        let (mut owner, initial) = Owner::new(config, ns.clone(), instance, self.now);
+        self.start_retained(config, ns, instance, None)
+    }
+
+    /// `start`, with the owner's `log_retention`.
+    pub fn start_retained(
+        &mut self,
+        config: OwnerConfig,
+        ns: &Namespace,
+        instance: InstanceId,
+        log_retention: Option<cambiumdb_core::retention::LogRetention>,
+    ) -> Owner {
+        let (mut owner, initial) =
+            Owner::new(config, ns.clone(), instance, log_retention, self.now);
         for out in initial {
             self.accept(out);
         }
@@ -523,14 +535,20 @@ impl ScriptedStorage {
     }
 
     /// Stores `epoch/<e>` for each epoch, holding some other owner's record.
+    /// Epoch records of other owners (log retention off) at `epochs`.
     pub fn insert_epochs(&mut self, ns: &Namespace, epochs: &[u64]) {
         for e in epochs {
-            self.insert(
-                keys::epoch(ns, Epoch(*e)),
-                Bytes::from(format!("other owner {e}")),
-            );
+            self.insert(keys::epoch(ns, Epoch(*e)), epoch_record(*e as u8, false));
         }
     }
+}
+
+/// The record of an epoch claimed by instance `[id; 16]`, with log retention on or off.
+pub fn epoch_record(id: u8, log_retention: bool) -> Bytes {
+    cambiumdb_core::encoding::encode_epoch_record(&cambiumdb_core::encoding::EpochRecord {
+        instance: InstanceId([id; 16]),
+        log_retention,
+    })
 }
 
 /// Replays `log` from scratch, for expected-state comparisons.

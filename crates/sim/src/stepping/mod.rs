@@ -179,13 +179,21 @@ impl Run {
         }
         let instances = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::clone(&instances);
+        // Every owner opens with the run's compactors' setting, which the namespace records.
+        let log_retention = cfg.compactors.config.log_retention;
         let sim = Sim::build(
             cfg,
             move |now, rng| {
                 let mut id = [0u8; 16];
                 rng.fill_bytes(&mut id);
                 ids.borrow_mut().push(InstanceId(id));
-                Owner::new(owner.clone(), namespace(), InstanceId(id), now)
+                Owner::new(
+                    owner.clone(),
+                    namespace(),
+                    InstanceId(id),
+                    log_retention,
+                    now,
+                )
             },
             Some(Box::new(LogChecker::new(namespace()))),
             recording,

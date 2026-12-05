@@ -295,13 +295,14 @@ impl CompactionPool {
     }
 
     /// Starts the compactor of `inbox`'s handle for `ns`, seeded from its owner's recovery
-    /// (`None`: it asks for a grant at once and builds from storage). Must be called within a
-    /// tokio runtime when the pool has no worker threads.
+    /// (which carries the namespace's `log_retention`: a `config` that differs closes the
+    /// compactor at once). Must be called within a tokio runtime when the pool has no worker
+    /// threads.
     pub(crate) fn start(
         &self,
         ns: Namespace,
         config: CompactorConfig,
-        seed: Option<CompactorSeed>,
+        seed: CompactorSeed,
         inbox: Inbox,
     ) {
         let Inbox { tx, rx } = inbox;
@@ -428,16 +429,14 @@ enum Flow {
 }
 
 impl Task {
-    async fn run(mut self, config: CompactorConfig, seed: Option<CompactorSeed>) {
+    async fn run(mut self, config: CompactorConfig, seed: CompactorSeed) {
         let leave = LeaveGuard {
             id: self.id,
             pool: self.pool.clone(),
         };
         let clock = SystemClock::new();
-        let (mut machine, initial) = match seed {
-            Some(seed) => Compactor::new_seeded(config, self.ns.clone(), clock.now(), seed),
-            None => Compactor::new(config, self.ns.clone(), clock.now()),
-        };
+        let (mut machine, initial) =
+            Compactor::new_seeded(config, self.ns.clone(), clock.now(), seed);
         let mut flow = Flow::Go;
         for out in initial {
             flow = self.apply(out);

@@ -173,6 +173,7 @@ fn open_error(reason: ClosedBy) -> OpenError {
         ClosedBy::Owner(CloseReason::Corrupt(m)) => OpenError::Corrupt(m),
         ClosedBy::Owner(CloseReason::StoragePermanent(m)) => OpenError::Storage(m),
         ClosedBy::Owner(CloseReason::HistoryTrimmed) => OpenError::HistoryTrimmed,
+        ClosedBy::Owner(CloseReason::InvalidConfig(m)) => OpenError::InvalidConfig(m),
         ClosedBy::Driver(m) => OpenError::Driver(m),
     }
 }
@@ -505,6 +506,14 @@ struct Opener {
 }
 
 impl Opener {
+    /// The `log_retention` this engine runs on every namespace: its compactor's, `None`
+    /// without a compactor. A namespace records whether it is on at its first open; an open
+    /// (and so a compactor) that differs fails `OpenError::InvalidConfig` (spec section
+    /// 3.6.11). `keep_checkpoints` may differ between engines.
+    fn log_retention(&self) -> Option<LogRetention> {
+        self.compactor.and_then(|c| c.log_retention)
+    }
+
     fn fetcher(&self, ns: Namespace) -> Fetcher {
         Fetcher {
             ns,
@@ -520,7 +529,13 @@ impl Opener {
     async fn start(&self, ns: &Namespace) -> Result<Live, OpenError> {
         let clock = Arc::new(SystemClock::new());
         let instance = InstanceId(rand::random());
-        let (owner, initial) = Owner::new(self.owner.clone(), ns.clone(), instance, clock.now());
+        let (owner, initial) = Owner::new(
+            self.owner.clone(),
+            ns.clone(),
+            instance,
+            self.log_retention(),
+            clock.now(),
+        );
         let storage = self.storage.clone();
         // The driver owns the compactor's handle: when the owner stops, so does its compactor.
         // Segments committed before the compactor starts (the fence) wait in the handle.
@@ -556,7 +571,7 @@ impl Opener {
             }
         };
         if let (Some(pool), Some(config), Some(inbox)) = (&self.pool, self.compactor, inbox) {
-            pool.start(ns.clone(), config, Some(seed), inbox);
+            pool.start(ns.clone(), config, seed, inbox);
         }
         Ok(Live { driver })
     }
