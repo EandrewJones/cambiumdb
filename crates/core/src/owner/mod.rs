@@ -33,6 +33,8 @@ pub enum Input {
         op: Op,
         tag: ClientTag,
     },
+    /// The instant of the last `Output::WakeAt` has come. Deliver it with `now` at or after that
+    /// instant: an early `Tick` does nothing, and the wake-up is lost until the next input.
     Tick,
     /// The driver's wall clock, in Unix milliseconds, sent before each `Submit` and `Tick`. The
     /// owner keeps the largest it saw; it only moves the expiry cutoff, never safety.
@@ -171,12 +173,14 @@ pub struct Owner {
     coverage: Coverage,
     /// What recovery loaded and read, for [`Owner::compactor_seed`].
     recovered: Recovered,
-    /// Recovery restarts so far (T27, T28 and the re-lists after them); at `max_recovery_restarts`
-    /// the next one closes `HistoryTrimmed` instead.
+    /// Recovery restarts so far (T27, T28 and the re-lists after them), less those refunded;
+    /// at `max_recovery_restarts` the next one closes `HistoryTrimmed` instead.
     restarts: u32,
+    /// Benign restarts refunded so far (at most `recovery::MAX_REFUNDS`).
+    refunds: u32,
     /// The slot and hash of the fence the last restart abandoned. Recovery after a restart
     /// tries only checkpoints at or above that slot, and a checkpoint of our epoch is history
-    /// only when it ends at exactly this fence.
+    /// only when it ends at exactly this fence. Cleared once such a load consumes it.
     abandoned: Option<(SegNo, [u8; 32])>,
     /// After a restart, the lowest segment a checkpoint must reach to be tried: the abandoned
     /// fence's slot, or the slot of a hash break a summary witnessed, whichever is higher.
@@ -284,6 +288,7 @@ impl Owner {
             coverage: Coverage::default(),
             recovered: Recovered::default(),
             restarts: 0,
+            refunds: 0,
             abandoned: None,
             restart_floor: None,
         }

@@ -1693,3 +1693,82 @@ fn break_closes_corrupt_is_caught() {
     assert_eq!(owner.phase_name(), "closed");
     assert_eq!(sum_lists(&s), 0);
 }
+
+/// Before each of the first `cycles` fence witnesses (the 2nd, 4th, ... List of `ckpt/`), a
+/// compactor checkpoints and summarises history through the owner's newest fence: every
+/// restart is benign, since the checkpoint it loads ends at the fence it abandoned.
+fn checkpoint_every_fence(s: &mut ScriptedStorage, cycles: usize) {
+    let lists = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = lists.clone();
+    // Never matches: only counts the `ckpt/` Lists, for the hooks below.
+    s.on(
+        move |r| {
+            if is_list_of(r, &keys::ckpt_prefix(&ns())) {
+                count.set(count.get() + 1);
+            }
+            false
+        },
+        Action::Hold,
+    );
+    for k in 1..=cycles {
+        let lists = lists.clone();
+        s.on(
+            move |r| is_list_of(r, &keys::ckpt_prefix(&ns())) && lists.get() == 2 * k,
+            Action::Before(Box::new(|objs| {
+                let last = (1..)
+                    .take_while(|&n| objs.contains_key(&keys::log(&ns(), SegNo(n))))
+                    .last()
+                    .expect("a log");
+                let segs = (1..=last).map(|n| {
+                    let b = &objs[&keys::log(&ns(), SegNo(n))];
+                    (decode_segment(b).expect("decodes"), segment_hash(b))
+                });
+                let ck = replay(None, segs).expect("chains").to_checkpoint(&ns());
+                assert_eq!(ck.epoch, Epoch(2), "ours");
+                let key = keys::ckpt(&ns(), SegNo(last), ck.last_seq);
+                summarise(objs, &key);
+                objs.insert(key, encode_checkpoint(&ck));
+            })),
+        );
+    }
+}
+
+#[test]
+fn benign_restarts_are_refunded() {
+    // Three times in a row a compactor checkpoints and summarises our fence before its
+    // witness List: each restart loads history ending at the fence it abandoned, so none
+    // counts, and one allowed restart is enough to serve (ruling R47).
+    let CkptFixture { log, mut s, .. } = ckpt_fixture();
+    checkpoint_every_fence(&mut s, 3);
+    let config = OwnerConfig {
+        max_recovery_restarts: 1,
+        ..cfg()
+    };
+    let owner = s.start(config, &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.index().last_segment(), SegNo(9));
+    assert_eq!(committed_slots(&s), vec![SegNo(9)]);
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(8));
+    // Four witnesses, three restarts.
+    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (8, 3));
+}
+
+#[test]
+fn refunds_stop_at_the_backstop() {
+    // Eight benign restarts are refunded; the ninth counts, using up the one allowed, and
+    // the tenth closes `HistoryTrimmed`.
+    let run = |cycles| {
+        let CkptFixture { mut s, .. } = ckpt_fixture();
+        checkpoint_every_fence(&mut s, cycles);
+        let config = OwnerConfig {
+            max_recovery_restarts: 1,
+            ..cfg()
+        };
+        let owner = s.start(config, &ns(), US);
+        (s.closed, owner.phase_name(), owner.index().last_segment())
+    };
+    assert_eq!(run(9), (None, "serving", SegNo(15)));
+    let (closed, phase, _) = run(10);
+    assert_eq!(closed, Some(CloseReason::HistoryTrimmed));
+    assert_eq!(phase, "closed");
+}

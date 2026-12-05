@@ -25,8 +25,11 @@
 //!   and hash: then it is history ending at that fence, which was not junk after all;
 //! - when none of those loads, re-lists, as one more restart.
 //!
-//! Every restart counts; once `max_recovery_restarts` have been taken, the next closes
-//! `CloseReason::HistoryTrimmed`.
+//! A restart counts toward `max_recovery_restarts` unless its next load accepts the
+//! checkpoint ending at the fence it abandoned: then nothing was trimmed, and the restart is
+//! refunded (ruling R47), at most [`MAX_REFUNDS`] times per open, after which benign restarts
+//! count like any other. Once `max_recovery_restarts` counted restarts have been taken, the
+//! next closes `CloseReason::HistoryTrimmed`.
 //!
 //! **The break witness** (ruling R39). A stale owner's junk fence in a hole is read as history
 //! by another owner whose replay passes through the hole (its tail probe, or the slot rule
@@ -47,6 +50,11 @@ use crate::types::*;
 use bytes::Bytes;
 
 const EPOCH_MAGIC: &[u8; 4] = b"CDBE";
+
+/// The most benign restarts refunded per open (ruling R47). Each needs a compactor to
+/// checkpoint and summarise our newest fence before its witness List, so compactor progress
+/// bounds the loop; this backstop bounds it even with a very eager compactor.
+pub(super) const MAX_REFUNDS: u32 = 8;
 const EPOCH_VERSION: u8 = 1;
 
 /// The bytes of an `epoch/<e>` object: `"CDBE" | version u8 | instance id [u8; 16]`.
@@ -130,7 +138,10 @@ impl Owner {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     let len = got.as_ref().map_or(0, |b| b.len() as u64);
                     match self.load_checkpoint(s, seq, got) {
-                        Ok(index) => {
+                        Ok((index, ours)) => {
+                            if ours {
+                                self.refund_restart();
+                            }
                             self.coverage.record(Transition::T3);
                             self.recovered.checkpoint = s.0;
                             self.recovered.checkpoint_bytes = len;
@@ -300,7 +311,13 @@ impl Owner {
     /// A checkpoint that is missing, does not decode, or does not match its key is `Bad`:
     /// recovery skips it. One that decodes and matches but whose epoch cannot be in history
     /// closes the owner, since that is a newer owner or a bug, not damage.
-    fn load_checkpoint(&self, s: SegNo, seq: Seq, got: Option<Bytes>) -> Result<Index, CkptError> {
+    /// With the index, whether it is history ending at the fence a restart abandoned.
+    fn load_checkpoint(
+        &self,
+        s: SegNo,
+        seq: Seq,
+        got: Option<Bytes>,
+    ) -> Result<(Index, bool), CkptError> {
         let kind = match got {
             None => SkipKind::Missing,
             Some(_) => SkipKind::Damaged,
@@ -308,11 +325,22 @@ impl Owner {
         let ck = classify_checkpoint(&self.ns, s, seq, got.as_deref())
             .map_err(|reason| CkptError::Bad(kind, reason))?;
         // History ending at the fence a restart abandoned: a compactor checkpointed it.
-        let our_fence = self.abandoned == Some((ck.segment, ck.last_hash));
-        if !(our_fence && ck.epoch == self.epoch) {
+        let ours = self.abandoned == Some((ck.segment, ck.last_hash)) && ck.epoch == self.epoch;
+        if !ours {
             self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
         }
-        Ok(Index::from_checkpoint(&ck))
+        Ok((Index::from_checkpoint(&ck), ours))
+    }
+
+    /// The restart that abandoned our fence was benign: the checkpoint just loaded is history
+    /// ending at that fence, so nothing was trimmed. Up to [`MAX_REFUNDS`] such restarts per
+    /// open are given back; the fence is consumed, so it cannot be matched twice.
+    fn refund_restart(&mut self) {
+        self.abandoned = None;
+        if self.refunds < MAX_REFUNDS {
+            self.refunds += 1;
+            self.restarts = self.restarts.saturating_sub(1);
+        }
     }
 
     /// A history epoch above ours means a newer owner exists. Ours cannot appear in history:
