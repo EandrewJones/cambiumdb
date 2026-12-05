@@ -426,6 +426,16 @@ impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
                 tracing::warn!(%reason, "compactor reloaded its index")
             }
             Output::Notice(Notice::GcPass { .. }) => {}
+            Output::Notice(Notice::RecoveryRestarted {
+                cause,
+                suspect,
+                marker,
+            }) => tracing::info!(
+                ?cause,
+                suspect = suspect.0,
+                floor = marker.0 .0,
+                "recovery restarted: history it read was trimmed"
+            ),
             Output::Committed { segment, bytes } => {
                 if let Some(sink) = &mut self.sink {
                     sink.committed(segment, bytes);

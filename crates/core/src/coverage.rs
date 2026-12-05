@@ -10,7 +10,8 @@
 //! # Transitions
 //!
 //! The names are those of the slice 1 walkthrough's state machine, with the hardening's T26
-//! and retention's T27 (the fence witness) and T28 (the break witness).
+//! and retention's T27 (the fence witness), T28 (the failure witness) and T29 (the floor
+//! moved past every checkpoint at or above the restart floor).
 //! `ResolvingSlot`, `Batching`, `WritingBlobs`, `SegmentInFlight` and `AbsorbZombie` are not
 //! `Phase`s of their own: they are the serving and fence phases' sub-states.
 //!
@@ -42,8 +43,9 @@
 //! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), `HistoryTrimmed`, or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
-//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint at or above our fence slot, confirmed by a listed summary at or above it; restart (refunded if the next load ends at our fence) |
-//! | T28 | CheckBreak -> LoadCheckpoint | replay's hash chain broke at a slot, and a listed summary is at or above it; restart |
+//! | T27 | CheckFence -> LoadCheckpoint | the fence slot is below the largest history marker's floor (the witness's `trim/` List); restart |
+//! | T28 | CheckTrim -> LoadCheckpoint | a replay failure (tail probe or absorb) suspects a slot below the largest history marker's floor; restart |
+//! | T29 | LoadCheckpoint -> LoadCheckpoint | no checkpoint at or above the restart floor loads, and a larger trim marker is listed; restart |
 //!
 //! # Compactor transitions
 //!
@@ -104,18 +106,20 @@
 //!   the fence witness lets it stand (`CheckFence` is the `WriteFence -> Idle` edge's last
 //!   step, not a transition of its own). **T20** is only for a batch found by the slot rule; it
 //!   replaces T15/T25 for that batch.
-//! - **T27** is recorded when the witness restarts recovery: its `ckpt/` List showed a
-//!   checkpoint at or above our fence slot and its `sum/` List a summary there (an unsummarised
-//!   checkpoint lets the fence stand, T7). A restart that re-lists because every checkpoint at
-//!   or above the abandoned fence was bad (each one T26) records nothing more, like a retry,
-//!   though it counts toward `max_recovery_restarts`. A restart whose next load accepts the
-//!   checkpoint ending at the fence it abandoned was benign and is refunded (ruling R47, at
-//!   most 8 per open). The `HistoryTrimmed` close once they are used up is T24.
-//! - **T28** is recorded when the break witness restarts recovery: replay (the tail probe, or
-//!   the slot rule absorbing a predecessor) met a segment whose `prev_hash` is not the last
-//!   hash, and the `sum/` List showed a summary at or above that slot. It counts toward
-//!   `max_recovery_restarts` like T27. A break with no such summary closes `Corrupt`, counted
-//!   T6 in the probe and T24 in the absorb, as before the break witness.
+//! - **T27** is recorded when the fence witness restarts recovery: its `trim/` List showed a
+//!   history marker whose floor is above our fence slot (a marker at or below it lets the
+//!   fence stand, T7). Every restart (T27, T28, T29) emits `Notice::RecoveryRestarted` and
+//!   counts toward `max_recovery_restarts`; the `HistoryTrimmed` close once they are used up
+//!   is T24.
+//! - **T28** is recorded when the failure witness restarts recovery: replay (the tail probe,
+//!   or the slot rule absorbing a predecessor) met a failure that would close `Corrupt`, and
+//!   the `trim/` List showed a history marker whose floor is above the suspect slot (for a
+//!   `prev_hash` break, the slot before the one that broke). Without one the failure closes
+//!   `Corrupt`, counted T6 in the probe and T24 in the absorb.
+//! - **T29** is recorded when, after a restart, no checkpoint at or above the restart floor
+//!   loads (each one T26) and the `trim/` List shows a history marker with a higher floor:
+//!   GC moved past them. The same marker closes `Corrupt`, counted T24 (every checkpoint at
+//!   or above the floor is damaged).
 //! - **T15 / T25** are decided after the batch is acked: T15 when the building batch or the
 //!   submission queue holds ops, T25 otherwise.
 //! - **T9 / T10 / T16** are recorded when an op is added to the building batch (a submission
@@ -182,14 +186,15 @@ pub enum Transition {
     T26,
     T27,
     T28,
+    T29,
 }
 
 impl Transition {
-    pub const ALL: [Transition; 28] = {
+    pub const ALL: [Transition; 29] = {
         use Transition::*;
         [
             T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19,
-            T20, T21, T22, T23, T24, T25, T26, T27, T28,
+            T20, T21, T22, T23, T24, T25, T26, T27, T28, T29,
         ]
     };
 
@@ -232,11 +237,14 @@ impl Transition {
                 "a listed checkpoint is bad (missing, CRC, decode); fall back to an older one \
                  or an empty index (Notice::CheckpointSkipped)"
             }
-            T27 => {
-                "a listed checkpoint at or above our fence slot, confirmed by a listed summary \
-                 at or above it; restart"
+            T27 => "the fence slot is below the largest history marker's floor; restart",
+            T28 => {
+                "a replay failure suspects a slot below the largest history marker's floor; restart"
             }
-            T28 => "replay's hash chain broke at a slot, and a listed summary is at or above it; restart",
+            T29 => {
+                "no checkpoint at or above the restart floor loads, and a larger trim marker is \
+                 listed; restart"
+            }
         }
     }
 }

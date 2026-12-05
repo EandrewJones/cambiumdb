@@ -715,7 +715,7 @@ async fn cold_start(
             Some(probe.wall),
             wall("write_fence"),
             wall("check_fence"),
-            wall("check_break"),
+            wall("check_trim"),
             Some(open),
         ]);
         notes.push(format!(
@@ -745,7 +745,7 @@ async fn cold_start(
     // 5. Report.
     writeln!(
         out,
-        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | check_fence (ms) | check_break (ms) | open total (ms) |\n|---|---|---|---|---|---|---|---|---|"
+        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | check_fence (ms) | check_trim (ms) | open total (ms) |\n|---|---|---|---|---|---|---|---|---|"
     )
     .map_err(w)?;
     let line = |label: &str, row: &[Option<Duration>; 8]| {
@@ -760,7 +760,7 @@ async fn cold_start(
     writeln!(out, "{}", line("median", &med)).map_err(w)?;
     writeln!(
         out,
-        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build); check_fence is the fence witness's List of ckpt/; check_break is the break witness's List of sum/, which only an open that meets a broken hash chain makes (`-` otherwise).\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
+        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build); check_fence is the fence witness's List of trim/; check_trim is the failure witness's List of trim/, which only an open that meets a replay failure makes (`-` otherwise).\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
     )
     .map_err(w)?;
     for n in notes {

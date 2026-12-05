@@ -22,7 +22,8 @@ pub(crate) enum Phase {
     Load(LoadState),
     /// Granted: the index being built, and the tail read after it.
     Follow(Box<Build>),
-    /// Granted: writing a checkpoint of the built index, its summary, then thinning.
+    /// Granted: writing a checkpoint of the built index, its summary, then (log retention off)
+    /// thinning.
     Write(Box<Write>),
     /// No grant (released when the write finished): a garbage-collection pass, with log
     /// retention on (module `gc`).
@@ -84,9 +85,10 @@ pub(crate) struct Write {
     pub(crate) summarised: bool,
     /// The checkpoints step 3 listed, ascending; `None` if it did not list.
     pub(crate) listed: Option<Vec<(SegNo, Seq)>>,
-    /// Thinning: the checkpoints to delete, ascending, and the segment below which they are.
+    /// Thinning: the checkpoints to delete, ascending, and the checkpoint below which they
+    /// are, whose marker `trim/<cut>-ckpt` is confirmed before the first delete.
     pub(crate) doomed: Vec<(SegNo, Seq)>,
-    pub(crate) cut: SegNo,
+    pub(crate) cut: (SegNo, Seq),
     /// Thinning's deletes not yet sent, in reverse order (so `pop` sends the next), and the
     /// number sent and not yet answered.
     pub(crate) to_delete: Vec<DeleteJob>,
@@ -95,8 +97,8 @@ pub(crate) struct Write {
     pub(crate) summaries_of: BTreeMap<SegNo, Vec<Seq>>,
 }
 
-/// One garbage-collection pass (spec sections 3.1 to 3.3): what it listed and loaded, the
-/// floor it chose, and the deletes of its plan.
+/// One garbage-collection pass (spec sections 3.1 to 3.3 and 3.6): what it listed and loaded,
+/// the floor it chose, its marker, and the deletes of its plan.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Gc {
     /// The `sum/` listing, taken before the `ckpt/` one.
@@ -108,16 +110,23 @@ pub(crate) struct Gc {
     pub(crate) loading: u32,
     /// The floor's summary, once chosen.
     pub(crate) floor: Option<CheckpointSummary>,
+    /// Whether this pass is a sweep.
+    pub(crate) sweep: bool,
+    /// The floor's marker `trim/<F>-<q>` is confirmed (or, under a mutation, skipped): the
+    /// pass has moved on to its Lists or deletes.
+    pub(crate) marked: bool,
     /// A sweep's Lists not yet sent, the number outstanding, and the keys they found.
     pub(crate) to_list: Vec<Key>,
     pub(crate) listing: u32,
     pub(crate) found_log: Vec<Key>,
     pub(crate) found_blobs: Vec<Key>,
+    pub(crate) found_trim: Vec<Key>,
     /// The plan's deletes not yet sent, in reverse order (so `pop` sends the next): log slots,
     /// blobs and checkpoints first; the summaries only once all of those have landed, so each
-    /// checkpoint goes before its summary.
+    /// checkpoint goes before its summary; the old markers last, once the summaries have.
     pub(crate) to_delete: Vec<Key>,
     pub(crate) then_delete: Vec<Key>,
+    pub(crate) last_delete: Vec<Key>,
     pub(crate) deleting: u32,
     /// Deletes answered `Ok`.
     pub(crate) deleted: u64,
@@ -128,6 +137,8 @@ pub(crate) struct Gc {
 pub(crate) enum DeleteJob {
     Checkpoint(SegNo, Seq),
     Summary(SegNo, Seq),
+    /// The checkpoint marker `trim/<s>-<q>-ckpt` of a deleted checkpoint.
+    Marker(SegNo, Seq),
 }
 
 /// What an outstanding storage request is for.
@@ -151,15 +162,20 @@ pub(crate) enum Purpose {
     /// Step 6: the summary's put.
     PutSummary,
     /// Step 7: thinning's listing of `sum/` (only when a doomed checkpoint's summary key is
-    /// not known), and its deletes of one checkpoint or one summary.
+    /// not known), the put of its checkpoint marker `trim/<cut>-ckpt`, and its deletes of one
+    /// checkpoint, one summary or one checkpoint marker.
     ThinSummaries,
+    ThinPutMarker,
     DeleteCheckpoint(SegNo, Seq),
     DeleteSummary(SegNo, Seq),
-    /// Garbage collection: its Lists of `sum/` and `ckpt/`, a summary's Get, a sweep's List
-    /// of one prefix of `log/` or `blob/`, and one delete of its plan.
+    DeleteMarker(SegNo, Seq),
+    /// Garbage collection: its Lists of `sum/` and `ckpt/`, a summary's Get, the put of its
+    /// history marker `trim/<F>-<q>`, a sweep's List of one prefix of `log/` or `blob/` or of
+    /// `trim/`, and one delete of its plan.
     GcListSummaries,
     GcListCheckpoints,
     GcGetSummary(SegNo, Seq),
+    GcPutMarker,
     GcSweepList,
     GcDelete,
 }
@@ -171,6 +187,7 @@ impl Purpose {
             Purpose::GcListSummaries
                 | Purpose::GcListCheckpoints
                 | Purpose::GcGetSummary(..)
+                | Purpose::GcPutMarker
                 | Purpose::GcSweepList
                 | Purpose::GcDelete
         )

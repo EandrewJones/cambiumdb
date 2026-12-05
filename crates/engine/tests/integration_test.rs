@@ -248,7 +248,7 @@ async fn cold_start_reports_phase_split_and_median() {
         .skip(1)
         .collect();
     assert_eq!(cells.len(), 8, "{median}");
-    // check_break (the 7th column) is empty: no open here meets a broken hash chain.
+    // check_trim (the 7th column) is empty: no open here meets a replay failure.
     assert_eq!(cells[6], "-", "{median}");
     for (i, c) in cells.into_iter().enumerate().filter(|(i, _)| *i != 6) {
         assert!(

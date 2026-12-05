@@ -223,6 +223,7 @@ fn gc_trims_below_floor_keeps_fences_and_pins() {
 
     let ck = |s: u64| keys::ckpt(&ns(), SegNo(s), log[s as usize - 1].segment.header.last_seq);
     let sm = |s: u64| keys::sum(&ns(), SegNo(s), log[s as usize - 1].segment.header.last_seq);
+    let mk = |s: u64| keys::trim(&ns(), SegNo(s), log[s as usize - 1].segment.header.last_seq);
     let present = [
         log_key(1), // fence
         log_key(4), // fence
@@ -231,6 +232,7 @@ fn gc_trims_below_floor_keeps_fences_and_pins() {
         blob_key(5, 2),
         ck(8),
         sm(8),
+        mk(8), // the largest history marker
     ];
     let absent = [
         log_key(2),
@@ -244,6 +246,9 @@ fn gc_trims_below_floor_keeps_fences_and_pins() {
         sm(2),
         sm(4),
         sm(6),
+        mk(2),
+        mk(4),
+        mk(6),
     ];
     for k in &present {
         assert!(h.has(k), "{} was deleted", k.as_str());
@@ -271,7 +276,9 @@ fn gc_trims_below_floor_keeps_fences_and_pins() {
     );
     assert_eq!(live_bytes, 1 + (1 << 20), "\"a\" and blob 2");
     let deleted: u64 = passes.iter().map(|p| p.1).sum();
-    assert_eq!(deleted, absent.len() as u64);
+    // The absent keys, plus the checkpoint markers of ckpt/2, 4 and 6, which never existed
+    // (deleting a missing key counts too).
+    assert_eq!(deleted, absent.len() as u64 + 3);
 }
 
 #[test]
@@ -457,8 +464,10 @@ fn no_log_retention_no_log_deletes() {
         .collect();
     assert!(!deletes.is_empty(), "thinning still deletes checkpoints");
     for k in deletes {
+        let checkpoint_marker =
+            keys::parse_trim(k).is_some_and(|(_, _, kind)| kind == keys::MarkerKind::Checkpoint);
         assert!(
-            k.as_str().contains("/ckpt/") || k.as_str().contains("/sum/"),
+            k.as_str().contains("/ckpt/") || k.as_str().contains("/sum/") || checkpoint_marker,
             "{k:?}"
         );
     }
@@ -492,6 +501,29 @@ fn witnessed(objects: &BTreeMap<Key, Bytes>, s: u64) -> bool {
         .keys()
         .filter_map(keys::parse_ckpt)
         .any(|(c, q)| c.0 > s && objects.contains_key(&keys::sum(&ns(), c, q)))
+}
+
+/// Whether a stored history marker covers `key` (spec section 3.6.1): log slots below its
+/// floor, blobs at or below it, checkpoints, summaries and markers below its pair. A marker is
+/// deleted only after a higher one is confirmed, so the largest stored one covers the most.
+fn covered(objects: &BTreeMap<Key, Bytes>, key: &Key) -> bool {
+    let Some((f, q)) =
+        cambiumdb_core::retention::largest_markers(&objects.keys().cloned().collect::<Vec<_>>())
+            .history
+    else {
+        return false;
+    };
+    if let Some((s, sq, _)) = keys::parse_trim(key) {
+        (s, sq) < (f, q)
+    } else if let Some(c) = keys::parse_ckpt(key).or_else(|| keys::parse_sum(key)) {
+        c < (f, q)
+    } else if let Some((s, _)) = keys::parse_blob(key) {
+        s <= f
+    } else if key.as_str().starts_with(keys::log_prefix(&ns()).as_str()) {
+        keys::parse_number(key).is_some_and(|s| s < f.0)
+    } else {
+        false
+    }
 }
 
 /// One interleaving; whether any log slot was deleted. Every applied delete of a log slot
@@ -629,6 +661,11 @@ fn race(seed: u64) -> bool {
                             _ => (true, Ok(())),
                         };
                         if applied {
+                            assert!(
+                                covered(&objects, key),
+                                "seed {seed}: {} deleted with no history marker covering it",
+                                key.as_str()
+                            );
                             if let Some(s) = key
                                 .as_str()
                                 .starts_with(keys::log_prefix(&ns()).as_str())
@@ -714,6 +751,281 @@ fn race(seed: u64) -> bool {
     deleted_logs > 0
 }
 
+// ---- trim markers (spec section 3.6) -------------------------------------------------------
+
+fn is_marker_put(r: &StorageRequest) -> bool {
+    matches!(r, StorageRequest::PutIfAbsent { key, .. }
+        if keys::parse_trim(key).is_some_and(|(_, _, k)| k == keys::MarkerKind::History))
+}
+
+fn is_delete(r: &StorageRequest) -> bool {
+    matches!(r, StorageRequest::Delete { .. })
+}
+
+/// The history marker of checkpoint `s` of a `log_of` log (one op per segment).
+fn marker(s: u64) -> Key {
+    keys::trim(&ns(), SegNo(s), Seq(s))
+}
+
+/// Lands `slots` with notices and answers every request in order, except a history marker's
+/// put, which is taken out and returned once nothing else is outstanding.
+fn run_to_marker(
+    h: &mut Harness,
+    c: &mut Compactor,
+    log: &[Built],
+    slots: std::ops::RangeInclusive<u64>,
+) -> (ReqId, StorageRequest) {
+    for s in slots {
+        let b = &log[s as usize - 1];
+        h.store_log(std::slice::from_ref(b));
+        h.input(c, committed(b, true));
+    }
+    let mut held = None;
+    for _ in 0..100_000 {
+        if h.grant_due {
+            h.grant_due = false;
+            h.input(c, CompactorInput::Grant);
+            continue;
+        }
+        let Some((req, request)) = h.outstanding.pop_front() else {
+            return held.expect("a history marker put");
+        };
+        if is_marker_put(&request) {
+            assert!(
+                held.is_none(),
+                "a second marker put while one is outstanding"
+            );
+            held = Some((req, request));
+            continue;
+        }
+        let resp = h.apply(&request);
+        h.input(c, CompactorInput::Storage { req, resp });
+    }
+    panic!("did not settle");
+}
+
+/// A compactor that has run one pass (floor 2) over `log_of(8)`, keeping 1, a checkpoint every
+/// 2; the next pass's marker put (floor 4) is outstanding, returned with the number of
+/// requests issued before that pass.
+fn second_pass_marker(h: &mut Harness) -> (Compactor, Vec<Built>, ReqId, StorageRequest, usize) {
+    let log = log_of(8);
+    let mut c = h.start(retaining(2, 1));
+    land(h, &mut c, &log, 1..=2);
+    assert_eq!(gc_passes(&h.notices).len(), 1);
+    let before = h.issued.len();
+    let (req, put) = run_to_marker(h, &mut c, &log, 3..=4);
+    (c, log, req, put, before)
+}
+
+#[test]
+fn gc_puts_marker_before_any_delete() {
+    let mut h = Harness::new();
+    let (mut c, _, req, put, before) = second_pass_marker(&mut h);
+    assert_eq!(
+        put,
+        StorageRequest::PutIfAbsent {
+            key: marker(4),
+            bytes: Bytes::new(),
+        },
+        "the floor's marker, empty"
+    );
+    // The floor was chosen on the last GC read; the marker put is the very next request, and
+    // nothing has been deleted since the pass began.
+    assert_eq!(h.issued.last(), Some(&put));
+    let since = &h.issued[before..];
+    assert!(!since.iter().any(is_delete), "{since:?}");
+    assert!(h.outstanding.is_empty());
+    assert_eq!(c.phase_name(), "gc");
+
+    let resp = h.apply(&put);
+    h.input(&mut c, CompactorInput::Storage { req, resp });
+    h.settle(&mut c);
+    let since = &h.issued[before..];
+    let first_delete = since.iter().position(is_delete).expect("deletes");
+    let marker_at = since.iter().position(|r| *r == put).unwrap();
+    assert!(marker_at < first_delete);
+    assert_eq!(gc_passes(&h.notices).len(), 2);
+    assert!(!h.has(&ckpt_key(2)) && h.has(&marker(4)) && !h.has(&marker(2)));
+}
+
+#[test]
+fn gc_marker_ambiguous_retries_then_deletes() {
+    let mut h = Harness::new();
+    let (mut c, _, req, put, before) = second_pass_marker(&mut h);
+    // It landed, but the answer is lost.
+    h.apply(&put);
+    h.input(
+        &mut c,
+        CompactorInput::Storage {
+            req,
+            resp: StorageResponse::Put(Err(StorageError::Ambiguous)),
+        },
+    );
+    h.settle(&mut c);
+    assert!(
+        !h.issued[before..].iter().any(is_delete),
+        "nothing meanwhile"
+    );
+    let wake = h.wake.expect("a retry timer");
+    h.advance_to(&mut c, wake.0);
+    let puts = h.issued[before..].iter().filter(|r| **r == put).count();
+    assert_eq!(puts, 2, "the same put again");
+    assert!(h.issued[before..].iter().any(is_delete));
+    assert_eq!(gc_passes(&h.notices).len(), 2);
+    assert!(h.closed.is_none());
+}
+
+#[test]
+fn gc_marker_already_exists_counts_as_confirmed() {
+    // An equal marker from an earlier attempt or a racing compactor is as good as ours.
+    let mut h = Harness::new();
+    let log = log_of(4);
+    h.objects.insert(marker(4), Bytes::new());
+    let mut c = h.start(retaining(2, 1));
+    land(&mut h, &mut c, &log, 1..=4);
+    let puts = h.issued.iter().filter(|r| is_marker_put(r)).count();
+    assert_eq!(puts, 2, "one per pass, not retried");
+    assert!(!h.has(&ckpt_key(2)), "the second pass deleted");
+    assert_eq!(gc_passes(&h.notices).len(), 2);
+}
+
+#[test]
+fn gc_marker_transient_never_deletes_meanwhile() {
+    let mut h = Harness::new();
+    let (mut c, _, req, put, before) = second_pass_marker(&mut h);
+    let mut req = req;
+    for _ in 0..3 {
+        h.input(
+            &mut c,
+            CompactorInput::Storage {
+                req,
+                resp: StorageResponse::Put(Err(StorageError::Transient)),
+            },
+        );
+        h.settle(&mut c);
+        assert!(!h.issued[before..].iter().any(is_delete));
+        let wake = h.wake.expect("a retry timer");
+        h.wake = None;
+        h.now = wake;
+        h.input(&mut c, CompactorInput::Tick);
+        let (r, again) = h.outstanding.pop_front().expect("the put again");
+        assert_eq!(again, put);
+        assert!(h.outstanding.is_empty());
+        req = r;
+    }
+    let resp = h.apply(&put);
+    h.input(&mut c, CompactorInput::Storage { req, resp });
+    h.settle(&mut c);
+    assert!(h.issued[before..].iter().any(is_delete));
+    assert_eq!(gc_passes(&h.notices).len(), 2);
+}
+
+#[test]
+fn gc_deletes_old_markers_last() {
+    let mut h = Harness::new();
+    let log = log_of(6);
+    let mut c = h.start(retaining(2, 1));
+    land(&mut h, &mut c, &log, 1..=2);
+    assert!(h.has(&marker(2)));
+    let before = h.issued.len();
+    land(&mut h, &mut c, &log, 3..=4);
+    let deletes: Vec<&Key> = h.issued[before..]
+        .iter()
+        .filter_map(|r| match r {
+            StorageRequest::Delete { key } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let last_sum = deletes
+        .iter()
+        .rposition(|k| keys::parse_sum(k).is_some())
+        .expect("sum/2 deleted");
+    let markers: Vec<usize> = deletes
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| keys::parse_trim(k).is_some())
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        markers
+            .iter()
+            .map(|&i| deletes[i].clone())
+            .collect::<Vec<_>>(),
+        vec![marker(2), keys::trim_ckpt(&ns(), SegNo(2), Seq(2))],
+        "the previous floor's markers, with no listing"
+    );
+    assert!(markers.iter().all(|&i| i > last_sum), "{deletes:?}");
+    assert_eq!(
+        h.lists_of(&keys::trim_prefix(&ns())),
+        1,
+        "only the first (sweep) pass listed trim/"
+    );
+    assert!(!h.has(&marker(2)) && h.has(&marker(4)));
+}
+
+#[test]
+fn gc_sweep_lists_trim_and_deletes_markers_below_floor() {
+    let mut h = Harness::new();
+    let log = log_of(4);
+    // Left by earlier passes (a crash between a pass's deletes and its marker deletes), and a
+    // racing compactor's higher marker.
+    let low = [
+        keys::trim(&ns(), SegNo(1), Seq(1)),
+        keys::trim_ckpt(&ns(), SegNo(1), Seq(1)),
+    ];
+    let high = [marker(40), keys::trim_ckpt(&ns(), SegNo(40), Seq(40))];
+    for k in low.iter().chain(&high) {
+        h.objects.insert(k.clone(), Bytes::new());
+    }
+    let mut c = h.start(retaining(2, 1));
+    land(&mut h, &mut c, &log, 1..=2);
+    assert_eq!(h.sweeps(), vec![true]);
+    assert_eq!(h.lists_of(&keys::trim_prefix(&ns())), 1);
+    for k in &low {
+        assert!(!h.has(k), "{} is still there", k.as_str());
+    }
+    for k in high.iter().chain([&marker(2)]) {
+        assert!(h.has(k), "{} was deleted", k.as_str());
+    }
+}
+
+#[test]
+fn thinning_skipped_with_log_retention() {
+    // Thinning would keep 2 (cut 4 at ckpt/6, deleting ckpt/2 before this pass's marker);
+    // with log retention on it is skipped, and every delete follows its pass's marker.
+    let mut h = Harness::new();
+    let log = log_of(8);
+    let mut c = h.start(retaining(2, 1));
+    assert_eq!(retaining(2, 1).checkpoint.keep_checkpoints, 2);
+    land(&mut h, &mut c, &log, 1..=8);
+    let mut marker_since_write = false;
+    for o in &h.outputs {
+        let CompactorOutput::Storage { request, .. } = o else {
+            continue;
+        };
+        match request {
+            StorageRequest::PutIfAbsent { key, .. } if key.as_str().contains("/ckpt/") => {
+                marker_since_write = false
+            }
+            r if is_marker_put(r) => marker_since_write = true,
+            StorageRequest::Delete { key } => assert!(
+                marker_since_write,
+                "{} deleted before its pass's marker",
+                key.as_str()
+            ),
+            _ => {}
+        }
+    }
+    assert!(!h
+        .issued
+        .iter()
+        .any(|r| matches!(r, StorageRequest::PutIfAbsent { key, .. }
+        if keys::parse_trim(key).is_some_and(|(_, _, k)| k == keys::MarkerKind::Checkpoint))));
+    // The same checkpoints are gone, by GC.
+    assert_eq!(ckpts_left(&h), vec![8]);
+    assert_eq!(summaries_left(&h), vec![8]);
+}
+
 #[cfg(feature = "mutation-testing")]
 mod gc_mutations {
     use super::*;
@@ -792,6 +1104,47 @@ mod gc_mutations {
         let (h, _) = with(Mutation::GcIgnoresPins, fenced_run);
         assert!(!h.has(&log_key(7)) && !h.has(&blob_key(5, 2)));
         assert!(h.has(&log_key(4)), "fences still hold");
+    }
+
+    #[test]
+    fn skip_trim_marker_deletes_without_marker() {
+        let run = |m: Option<Mutation>| {
+            mutation::set(m);
+            let mut h = Harness::new();
+            let log = log_of(4);
+            let mut c = h.start(retaining(2, 1));
+            land(&mut h, &mut c, &log, 1..=4);
+            mutation::set(None);
+            h
+        };
+        let h = run(None);
+        assert!(h.issued.iter().any(is_marker_put));
+        let h = run(Some(Mutation::SkipTrimMarker));
+        assert!(!h.issued.iter().any(is_marker_put), "no marker put");
+        assert!(h.issued.iter().any(is_delete), "yet it deletes");
+        assert!(!h.has(&ckpt_key(2)));
+    }
+
+    #[test]
+    fn delete_before_marker_sends_deletes_first() {
+        // The marker put is held: unmutated, nothing is deleted; mutated, the deletes go out
+        // with it.
+        let run = |m: Option<Mutation>| {
+            mutation::set(m);
+            let mut h = Harness::new();
+            let (_c, _, _, put, before) = second_pass_marker(&mut h);
+            mutation::set(None);
+            assert_eq!(
+                put.clone(),
+                StorageRequest::PutIfAbsent {
+                    key: marker(4),
+                    bytes: Bytes::new()
+                }
+            );
+            h.issued[before..].iter().any(is_delete)
+        };
+        assert!(!run(None));
+        assert!(run(Some(Mutation::DeleteBeforeMarker)));
     }
 
     #[test]

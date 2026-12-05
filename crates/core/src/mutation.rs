@@ -43,13 +43,20 @@ pub enum Mutation {
     /// GC eligibility counts every listed checkpoint, summarised or not, so a checkpoint
     /// whose pins are unknown can become the floor.
     GcUsesUnsummarisedFloor,
-    /// The owner serves as soon as its fence lands, without the fence witness's `ckpt/` List,
+    /// The owner serves as soon as its fence lands, without the fence witness's `trim/` List,
     /// so a fence put into a hole that log retention made is served as history.
     SkipFenceWitness,
-    /// Recovery closes `Corrupt` on a broken hash chain at once, without the break witness's
-    /// `sum/` List, so an owner that replayed a stale owner's junk fence in a GC hole closes
+    /// Recovery closes `Corrupt` on a replay failure at once, without the failure witness's
+    /// `trim/` List, so an owner that replayed a stale owner's junk fence in a GC hole closes
     /// instead of restarting.
     BreakClosesCorrupt,
+    /// A GC pass never puts its history marker: it deletes with no marker covering the keys.
+    SkipTrimMarker,
+    /// A GC pass sends its deletes together with its marker put, not after the marker is
+    /// confirmed.
+    DeleteBeforeMarker,
+    /// Thinning with log retention off deletes without putting its checkpoint marker first.
+    ThinningSkipsMarker,
 }
 
 thread_local! {

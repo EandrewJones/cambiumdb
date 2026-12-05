@@ -26,7 +26,7 @@ pub const PHASES: [&str; 8] = [
     "probe_tail",
     "write_fence",
     "check_fence",
-    "check_break",
+    "check_trim",
     "serving",
     "closed",
 ];

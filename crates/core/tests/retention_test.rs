@@ -2,7 +2,7 @@
 //! steady-state range plan and the stray sweep, on fixed examples.
 use cambiumdb_core::keys;
 use cambiumdb_core::retention::{
-    choose_floor, eligible_newest_first, plan_range, plan_sweep, GcPlan,
+    choose_floor, eligible_newest_first, largest_markers, plan_range, plan_sweep, GcPlan, Markers,
 };
 use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::*;
@@ -60,6 +60,12 @@ fn ckpt(n: u64) -> Key {
 }
 fn sum(n: u64) -> Key {
     keys::sum(&ns(), s(n), Seq(10 * n))
+}
+fn trim(n: u64) -> Key {
+    keys::trim(&ns(), s(n), Seq(10 * n))
+}
+fn trim_ckpt(n: u64) -> Key {
+    keys::trim_ckpt(&ns(), s(n), Seq(10 * n))
 }
 fn log(n: u64) -> Key {
     keys::log(&ns(), s(n))
@@ -207,7 +213,20 @@ fn range_deletes_checkpoints_below_floor_checkpoint_first() {
     // sum(3) has lost its checkpoint already.
     let sums = [sum(10), sum(3), sum(6), sum(20), sum(2)];
     let p = plan_range(&ns(), SegNo(10), &floor(), &[], &ckpts, &sums, None);
-    assert_eq!(p.delete, vec![ckpt(2), sum(2), sum(3), ckpt(6), sum(6)]);
+    assert_eq!(
+        p.delete,
+        vec![
+            ckpt(2),
+            sum(2),
+            sum(3),
+            ckpt(6),
+            sum(6),
+            trim(2),
+            trim_ckpt(2),
+            trim(6),
+            trim_ckpt(6)
+        ]
+    );
 
     // Log slots and blobs come before checkpoints and summaries.
     let p = plan_range(&ns(), SegNo(0), &floor(), &[older()], &ckpts, &sums, None);
@@ -234,7 +253,7 @@ fn sweep_deletes_strays() {
         blob(11, 7), // above the floor
         keys::blob(&other, s(2), &h(4)),
     ];
-    let p = plan_sweep(&ns(), &floor(), &listed_log, &listed_blobs);
+    let p = plan_sweep(&ns(), &floor(), &listed_log, &listed_blobs, &[]);
     assert_eq!(
         logs(&p),
         vec![2, 4, 6, 8, 9],
@@ -245,6 +264,109 @@ fn sweep_deletes_strays() {
     assert_eq!(p.pinned_segments, 2);
     let deleted: BTreeSet<&Key> = p.delete.iter().collect();
     assert!(!deleted.contains(&keys::epoch(&ns(), Epoch(1))));
+}
+
+// ---- trim markers (spec section 3.6) -------------------------------------------------------
+
+#[test]
+fn largest_markers_by_kind() {
+    let listed = [
+        trim(6),
+        trim_ckpt(20),
+        log(3),
+        trim(10),
+        trim_ckpt(2),
+        ckpt(30),
+        keys::trim_prefix(&ns()),
+    ];
+    assert_eq!(
+        largest_markers(&listed),
+        Markers {
+            history: Some((s(10), Seq(100))),
+            checkpoint: Some((s(20), Seq(200))),
+        }
+    );
+    assert_eq!(
+        largest_markers(&[ckpt(3), sum(3)]),
+        Markers {
+            history: None,
+            checkpoint: None,
+        }
+    );
+    // The pair decides, not the segment alone.
+    let same_segment = [
+        keys::trim(&ns(), s(5), Seq(9)),
+        keys::trim(&ns(), s(5), Seq(11)),
+    ];
+    assert_eq!(
+        largest_markers(&same_segment).history,
+        Some((s(5), Seq(11)))
+    );
+}
+
+/// The range plan deletes, after every summary, both markers of each checkpoint it deletes:
+/// the previous floor's among them.
+#[test]
+fn range_deletes_the_markers_of_deleted_checkpoints_after_summaries() {
+    let ckpts = [ckpt(20), ckpt(6), ckpt(10), ckpt(2)];
+    let sums = [sum(10), sum(6), sum(20), sum(2)];
+    let p = plan_range(&ns(), SegNo(6), &floor(), &[older()], &ckpts, &sums, None);
+    let last_sum = p
+        .delete
+        .iter()
+        .rposition(|k| keys::parse_sum(k).is_some())
+        .unwrap();
+    let markers: Vec<&Key> = p
+        .delete
+        .iter()
+        .filter(|k| keys::parse_trim(k).is_some())
+        .collect();
+    assert_eq!(
+        markers,
+        vec![&trim(2), &trim_ckpt(2), &trim(6), &trim_ckpt(6)]
+    );
+    let first_marker = p.delete.iter().position(|k| *k == trim(2)).unwrap();
+    assert!(last_sum < first_marker, "{:?}", p.delete);
+    // Never the floor's own markers.
+    assert!(!p.delete.contains(&trim(10)) && !p.delete.contains(&trim_ckpt(10)));
+}
+
+#[test]
+fn sweep_deletes_markers_below_floor() {
+    let other = Namespace::new("m").unwrap();
+    let listed_trim = [
+        trim(2),
+        trim_ckpt(4),
+        trim(10),      // the pass's own
+        trim_ckpt(10), // at the floor
+        trim(20),      // a racing compactor's, above
+        trim_ckpt(30),
+        keys::trim(&other, s(2), Seq(20)),
+        log(2),
+    ];
+    let p = plan_sweep(&ns(), &floor(), &[], &[], &listed_trim);
+    assert_eq!(p.delete, vec![trim(2), trim_ckpt(4)]);
+}
+
+#[test]
+fn lower_floor_pass_never_deletes_higher_marker() {
+    // A lagging compactor's pass with the floor at 10, while a higher pass's marker at 20
+    // (and its floor checkpoint) exist: it deletes only below its own floor.
+    let listed_trim = [trim(6), trim(20), trim_ckpt(20)];
+    let ckpts = [ckpt(6), ckpt(10), ckpt(20)];
+    let sums = [sum(6), sum(10), sum(20)];
+    let sweep = plan_sweep(&ns(), &floor(), &[], &[], &listed_trim);
+    let range = plan_range(&ns(), SegNo(6), &floor(), &[], &ckpts, &sums, None);
+    for p in [&sweep, &range] {
+        for k in &p.delete {
+            if let Some((m, q, _)) = keys::parse_trim(k) {
+                assert!((m, q) < (s(10), Seq(100)), "{}", k.as_str());
+            }
+        }
+        assert!(!p.delete.contains(&trim(20)));
+        assert!(!p.delete.contains(&trim_ckpt(20)));
+    }
+    assert_eq!(sweep.delete, vec![trim(6)]);
 }
 
 /// Non-vacuity: each GC mutation fails one of the tests above.
@@ -276,7 +398,7 @@ mod mutations {
             let listed: Vec<Key> = (1..=12).map(log).collect();
             (
                 plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[], None),
-                plan_sweep(&ns(), &floor(), &listed, &[]),
+                plan_sweep(&ns(), &floor(), &listed, &[], &[]),
             )
         });
         assert_eq!(logs(&range), vec![1, 2, 4, 5, 6, 8, 9]);
@@ -291,7 +413,7 @@ mod mutations {
             let listed: Vec<Key> = (1..=12).map(log).collect();
             (
                 plan_range(&ns(), SegNo(0), &floor(), &[older()], &[], &[], None),
-                plan_sweep(&ns(), &floor(), &listed, &[blob(4, 1), blob(9, 2)]),
+                plan_sweep(&ns(), &floor(), &listed, &[blob(4, 1), blob(9, 2)], &[]),
             )
         });
         assert_eq!(logs(&range), vec![2, 3, 4, 6, 7, 8, 9]);

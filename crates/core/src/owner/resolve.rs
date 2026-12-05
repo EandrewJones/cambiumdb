@@ -195,13 +195,16 @@ impl Owner {
     }
 
     /// A predecessor won our fence's slot: replay its segment as history (progress; entering
-    /// the new fence phase resets the backoff), then freeze a new fence at the next slot.
+    /// the new fence phase resets the backoff), then freeze a new fence at the next slot. A
+    /// segment that does not chain on, or does not apply, is a replay failure: the failure
+    /// witness decides between a restart and `Corrupt` (the suspect of a break is the slot
+    /// before, as in the probe).
     fn absorb(&mut self, slot: SegNo, seg: Box<Segment>, bytes: Bytes, hash: [u8; 32]) {
         if let Some(reason) = self.hash_break(&seg) {
-            return self.check_break(slot, reason, Transition::T24);
+            return self.check_trim(SegNo(slot.0.saturating_sub(1)), reason, Transition::T24);
         }
         if let Err(e) = self.index.apply_chained(&seg, hash) {
-            return self.close(corrupt(e.reason));
+            return self.check_trim(slot, e.reason, Transition::T24);
         }
         self.coverage.record(Transition::T22);
         self.outbox.push_back(Output::Committed {

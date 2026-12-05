@@ -315,6 +315,8 @@ impl Totals {
                     self.gc_passes += 1;
                     self.gc_deleted += deleted;
                 }
+                // Only owners restart recovery.
+                Notice::RecoveryRestarted { .. } => {}
             }
         }
         for (_, o, _) in &r.acks {
@@ -497,7 +499,9 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
                 Notice::CompactorReloaded { reason } => {
                     println!("notice owner {owner}: compactor reloaded: {reason}");
                 }
-                Notice::GcPass { .. } => println!("notice owner {owner}: {n:?}"),
+                Notice::GcPass { .. } | Notice::RecoveryRestarted { .. } => {
+                    println!("notice owner {owner}: {n:?}")
+                }
             }
         }
         for (c, n) in &run.report.compactor_notices {
@@ -513,7 +517,9 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
                 Notice::CompactorReloaded { reason } => {
                     println!("notice compactor {c}: reloaded: {reason}");
                 }
-                Notice::GcPass { .. } => println!("notice compactor {c}: {n:?}"),
+                Notice::GcPass { .. } | Notice::RecoveryRestarted { .. } => {
+                    println!("notice compactor {c}: {n:?}")
+                }
             }
         }
     }

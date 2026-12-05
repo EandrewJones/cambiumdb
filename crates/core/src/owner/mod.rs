@@ -52,8 +52,10 @@ pub enum CloseReason {
     Fenced,
     Corrupt(String),
     StoragePermanent(String),
-    /// Recovery restarted `max_recovery_restarts` times and still found no readable checkpoint
-    /// covering the log history that retention deleted (spec section 3.2, rule 2).
+    /// Log retention deleted the history this open was reading more than
+    /// `max_recovery_restarts` times: each restart was proven by a trim marker whose floor lay
+    /// above the failure (spec section 3.6.7), and the next one would have exceeded the cap.
+    /// Never damage: damage closes `Corrupt`. Retrying the open is safe.
     HistoryTrimmed,
 }
 
@@ -94,12 +96,23 @@ pub enum Notice {
     /// The compactor dropped its index: a segment it followed failed its CRC, did not decode,
     /// broke the hash chain, or was missing. The next build reloads from storage.
     CompactorReloaded { reason: String },
+    /// Recovery restarted at `LoadCheckpoint` (spec section 3.6.7): a failure suspecting
+    /// slot `suspect` lies below the floor of the history marker `marker` (its `(segment,
+    /// last_seq)`), listed after the failure, so the history it read was deliberately deleted.
+    /// `cause` is the transition counted: T27 (the fence witness; `suspect` is the fence's
+    /// slot), T28 (a replay failure; the slot the failure suspects) or T29 (no checkpoint at or
+    /// above the restart floor loaded; `suspect` is that floor). Emitted on every restart.
+    RecoveryRestarted {
+        cause: crate::coverage::Transition,
+        suspect: SegNo,
+        marker: (SegNo, Seq),
+    },
     /// The compactor finished a garbage-collection pass (spec section 3.3).
     GcPass {
         /// The floor: GC deleted below this checkpoint's segment.
         floor: SegNo,
-        /// Objects this pass deleted (log slots, blobs, checkpoints and summaries; a delete of
-        /// an object already gone counts too).
+        /// Objects this pass deleted (log slots, blobs, checkpoints, summaries and old trim
+        /// markers; a delete of an object already gone counts too).
         deleted: u64,
         /// Segments at or below the floor that the floor's summary pins (live inline entries).
         pinned_segments: u64,
@@ -173,20 +186,13 @@ pub struct Owner {
     coverage: Coverage,
     /// What recovery loaded and read, for [`Owner::compactor_seed`].
     recovered: Recovered,
-    /// Recovery restarts so far (T27, T28 and the re-lists after them), less those refunded;
-    /// at `max_recovery_restarts` the next one closes `HistoryTrimmed` instead.
+    /// Recovery restarts so far (T27, T28 and T29), each proven by a trim marker; at
+    /// `max_recovery_restarts` the next one closes `HistoryTrimmed` instead.
     restarts: u32,
-    /// Benign restarts refunded so far (at most `recovery::MAX_REFUNDS`).
-    refunds: u32,
-    /// The slot and hash of the fence the last restart abandoned. Recovery after a restart
-    /// tries only checkpoints at or above that slot, and a checkpoint of our epoch is history
-    /// only when it ends at exactly this fence. Cleared once such a load consumes it.
-    abandoned: Option<(SegNo, [u8; 32])>,
-    /// After a restart, the lowest segment a checkpoint must reach to be tried: the abandoned
-    /// fence's slot, or the slot of a hash break a summary witnessed, whichever is higher.
-    /// With none at or above it loadable, recovery restarts again instead of replaying from
-    /// older history.
-    restart_floor: Option<SegNo>,
+    /// After a restart, the largest history marker `(F, q)` that proved one. Recovery then
+    /// tries only checkpoints at segment `F` or above, and when none of them loads lists
+    /// `trim/` again instead of replaying from older history.
+    restart_marker: Option<(SegNo, Seq)>,
 }
 
 /// What recovery loaded and read: the seed of the compactor started beside the owner. It never
@@ -288,9 +294,7 @@ impl Owner {
             coverage: Coverage::default(),
             recovered: Recovered::default(),
             restarts: 0,
-            refunds: 0,
-            abandoned: None,
-            restart_floor: None,
+            restart_marker: None,
         }
     }
 
@@ -309,8 +313,8 @@ impl Owner {
         }
     }
 
-    /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `check_fence`, `serving`
-    /// or `closed`.
+    /// `claim_epoch`, `load_checkpoint`, `probe_tail`, `write_fence`, `check_fence`,
+    /// `check_trim`, `serving` or `closed`.
     pub fn phase_name(&self) -> &'static str {
         self.phase.name()
     }

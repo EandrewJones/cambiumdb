@@ -503,7 +503,8 @@ impl State {
         };
         let listed_log = below(keys::log_prefix(&ns));
         let listed_blobs = below(keys::blob_prefix(&ns));
-        let mut plan = plan_sweep(&ns, &floor, &listed_log, &listed_blobs).delete;
+        let listed_trim = self.list(&keys::trim_prefix(&ns));
+        let mut plan = plan_sweep(&ns, &floor, &listed_log, &listed_blobs, &listed_trim).delete;
         plan.extend(plan_range(&ns, floor.segment, &floor, &[], &ckpts, &sums, None).delete);
         Some((plan, floor_bytes))
     }
@@ -791,7 +792,7 @@ impl OwnerModel {
             state.slots[slot].on_junk_fence = false;
             if self.bounds.keep.is_some() {
                 state.reached.fence_witness |= phase_before == "check_fence";
-                state.reached.break_witness |= phase_before == "check_break";
+                state.reached.break_witness |= phase_before == "check_trim";
             }
         }
         // `start_probe` from the checkpoint: past loading, its index ends at `ckpt/<n>`.

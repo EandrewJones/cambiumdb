@@ -2,7 +2,8 @@
 mod support;
 
 use bytes::Bytes;
-use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, segment_hash};
+use cambiumdb_core::coverage::Transition;
+use cambiumdb_core::encoding::{decode_segment, encode_checkpoint, encode_summary, segment_hash};
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner, SkipKind};
@@ -810,8 +811,9 @@ fn flipped_last_byte(b: Bytes) -> Bytes {
 fn skipped_segments(s: &ScriptedStorage) -> Vec<SegNo> {
     s.notices
         .iter()
-        .map(|n| match n {
-            Notice::CheckpointSkipped { segment, .. } => *segment,
+        .filter_map(|n| match n {
+            Notice::CheckpointSkipped { segment, .. } => Some(*segment),
+            Notice::RecoveryRestarted { .. } => None,
             other => panic!("an owner emitted {other:?}"),
         })
         .collect()
@@ -1179,14 +1181,13 @@ fn a_listed_checkpoint_that_is_gone_is_skipped_as_missing() {
     assert_eq!(*kind, SkipKind::Missing);
 }
 
-// ---- the fence witness (T27) ----------------------------------------------------------------
+// ---- the fence witness (T27) and the failure witness (T28, T29) -----------------------------
 
-/// Matches the `n`th List of `ckpt/` (1-based): the first is recovery's, the second the fence
-/// witness.
-fn nth_ckpt_list(n: usize) -> impl FnMut(&StorageRequest) -> bool {
+/// Matches the `n`th List of `trim/` (1-based).
+fn nth_trim_list(n: usize) -> impl FnMut(&StorageRequest) -> bool {
     let mut seen = 0;
     move |r| {
-        if is_list_of(r, &keys::ckpt_prefix(&ns())) {
+        if is_list_of(r, &keys::trim_prefix(&ns())) {
             seen += 1;
             seen == n
         } else {
@@ -1199,21 +1200,45 @@ fn ckpt_lists(s: &ScriptedStorage) -> usize {
     s.count_issued(|r| is_list_of(r, &keys::ckpt_prefix(&ns())))
 }
 
-fn sum_lists(s: &ScriptedStorage) -> usize {
-    s.count_issued(|r| is_list_of(r, &keys::sum_prefix(&ns())))
+fn trim_lists(s: &ScriptedStorage) -> usize {
+    s.count_issued(|r| is_list_of(r, &keys::trim_prefix(&ns())))
 }
 
-/// The summary key of a checkpoint key. The owner only lists summaries, so any bytes do.
-fn sum_of(ckpt: &cambiumdb_core::storage::Key) -> cambiumdb_core::storage::Key {
-    let (s, seq) = keys::parse_ckpt(ckpt).expect("a checkpoint key");
-    keys::sum(&ns(), s, seq)
+/// The owner never lists `sum/` (spec section 3.6.7).
+fn assert_no_sum_lists(s: &ScriptedStorage) {
+    assert_eq!(
+        s.count_issued(|r| is_list_of(r, &keys::sum_prefix(&ns()))),
+        0
+    );
 }
 
-fn summarise(
-    objs: &mut BTreeMap<cambiumdb_core::storage::Key, Bytes>,
-    ckpt: &cambiumdb_core::storage::Key,
-) {
-    objs.insert(sum_of(ckpt), Bytes::from_static(b"a summary"));
+/// The history marker of the fixture's checkpoint after segment `n`.
+fn marker(n: u64) -> cambiumdb_core::storage::Key {
+    let (s, q) = keys::parse_ckpt(&ckpt_key(n)).expect("a checkpoint key");
+    keys::trim(&ns(), s, q)
+}
+
+fn mark(objs: &mut BTreeMap<cambiumdb_core::storage::Key, Bytes>, n: u64) {
+    objs.insert(marker(n), Bytes::new());
+}
+
+fn pair(n: u64) -> (SegNo, Seq) {
+    keys::parse_ckpt(&ckpt_key(n)).expect("a checkpoint key")
+}
+
+/// Every `RecoveryRestarted` notice: cause, suspect slot, proving marker.
+fn restarts(s: &ScriptedStorage) -> Vec<(Transition, SegNo, (SegNo, Seq))> {
+    s.notices
+        .iter()
+        .filter_map(|n| match n {
+            Notice::RecoveryRestarted {
+                cause,
+                suspect,
+                marker,
+            } => Some((*cause, *suspect, *marker)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn committed_slots(s: &ScriptedStorage) -> Vec<SegNo> {
@@ -1230,17 +1255,32 @@ fn delete_op(n: u8) -> Op {
     }
 }
 
+fn assert_corrupt(s: &ScriptedStorage, owner: &Owner, contains: &str) {
+    match &s.closed {
+        Some(CloseReason::Corrupt(why)) => assert!(why.contains(contains), "{why}"),
+        other => panic!("closed {other:?}, not Corrupt({contains})"),
+    }
+    assert_eq!(owner.phase_name(), "closed");
+}
+
+#[cfg(feature = "coverage")]
+fn count(owner: &Owner, t: Transition) -> u64 {
+    owner
+        .coverage()
+        .count(cambiumdb_core::coverage::Item::Transition(t))
+}
+
 #[test]
-fn fence_created_lists_ckpt_before_serving() {
+fn fence_created_lists_trim_before_serving() {
     let mut s = ScriptedStorage::new();
-    s.on(nth_ckpt_list(2), Action::Hold);
+    s.on(nth_trim_list(1), Action::Hold);
     let mut owner = s.start(cfg(), &ns(), US);
 
-    // The fence landed, and the witness List is the very next request.
+    // The fence landed, and the witness List of `trim/` is the very next request.
     assert_eq!(owner.phase_name(), "check_fence");
     let n = s.issued.len();
     assert!(is_put_to(&s.issued[n - 2], &keys::log(&ns(), SegNo(1))));
-    assert!(is_list_of(&s.issued[n - 1], &keys::ckpt_prefix(&ns())));
+    assert!(is_list_of(&s.issued[n - 1], &keys::trim_prefix(&ns())));
     assert!(s.objects.contains_key(&keys::log(&ns(), SegNo(1))));
     // Nothing is served or forwarded from an unwitnessed view.
     assert!(s.committed.is_empty(), "{:?}", committed_slots(&s));
@@ -1257,20 +1297,14 @@ fn fence_created_lists_ckpt_before_serving() {
         s.acks.as_slice(),
         [(ClientTag(1), Outcome::Committed { .. })]
     ));
-    assert_eq!(ckpt_lists(&s), 2);
-    assert_eq!(
-        sum_lists(&s),
-        0,
-        "no checkpoint at or above the fence: no summary List"
-    );
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (1, 1));
+    assert_no_sum_lists(&s);
 }
 
-#[test]
-fn stale_probe_hole_restarts() {
-    // The owner lists ckpt/1 and loads it. Meanwhile a compactor writes ckpt/3 and its
-    // summary, and GC deletes log/2 and log/3 below that floor, so the probe meets a hole at
-    // slot 2 and the fence lands there: a junk fence in deleted history. The witness lists
-    // ckpt/3 and sum/3, so the owner restarts from it.
+/// The fixture with `ckpt/1` stored. Just before its Get, a compactor writes `ckpt/3` (damaged
+/// when `damaged`) and GC, with its marker `trim/3-4` confirmed, deletes `log/2` (and `log/3`):
+/// the probe meets a hole at slot 2, where the fence lands.
+fn hole_under_marker(damaged: bool) -> (Vec<Built>, ScriptedStorage) {
     let CkptFixture {
         log,
         ck1,
@@ -1278,17 +1312,26 @@ fn stale_probe_hole_restarts() {
         mut s,
     } = ckpt_fixture();
     s.insert(ckpt_key(1), encode_checkpoint(&ck1));
-    let (k3, b3) = (ckpt_key(3), encode_checkpoint(&ck3));
+    let b3 = encode_checkpoint(&ck3);
+    let b3 = if damaged { flipped_last_byte(b3) } else { b3 };
     let k1 = ckpt_key(1);
     s.on(
         move |r| is_get_of(r, &k1),
         Action::Before(Box::new(move |objs| {
-            summarise(objs, &k3);
-            objs.insert(k3, b3);
+            objs.insert(ckpt_key(3), b3);
+            mark(objs, 3);
             objs.remove(&keys::log(&ns(), SegNo(2)));
             objs.remove(&keys::log(&ns(), SegNo(3)));
         })),
     );
+    (log, s)
+}
+
+#[test]
+fn stale_probe_hole_restarts() {
+    // The owner lists ckpt/1 and loads it; meanwhile GC trims below ckpt/3. The junk fence at
+    // slot 2 lies below the marker's floor 3, so the witness restarts recovery from ckpt/3.
+    let (log, mut s) = hole_under_marker(false);
     let owner = s.start(cfg(), &ns(), US);
     assert_recovered(&owner, &s, &log);
 
@@ -1301,10 +1344,9 @@ fn stale_probe_hole_restarts() {
     assert_eq!(owner.index().last_segment(), SegNo(6));
     // The stale view was never served: only the real fence reached the compactor.
     assert_eq!(committed_slots(&s), vec![SegNo(6)]);
-    // The initial List, the junk fence's witness, the restart's List and the real fence's
-    // witness; one summary List, for the junk fence.
-    assert_eq!(ckpt_lists(&s), 4);
-    assert_eq!(sum_lists(&s), 1);
+    // The initial List and the restart's; the junk fence's witness and the real fence's.
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (2, 2));
+    assert_no_sum_lists(&s);
     assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(3))), 1);
     assert_eq!(
         log_gets(&s, 2),
@@ -1318,37 +1360,84 @@ fn stale_probe_hole_restarts() {
 }
 
 #[test]
-fn all_retained_bad_after_trim_closes_history_trimmed() {
-    // GC deleted log/2 and log/3 below ckpt/3, the only checkpoint, which has since been
-    // damaged (its summary says it was intact when written). The first pass replays from
-    // log/1 and fences in the hole at slot 2; every restart finds only the damaged ckpt/3 at
-    // or above it.
-    let CkptFixture {
-        log, ck3, mut s, ..
-    } = ckpt_fixture();
-    s.objects.remove(&keys::log(&ns(), SegNo(2)));
-    s.objects.remove(&keys::log(&ns(), SegNo(3)));
-    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
-    s.insert(sum_of(&ckpt_key(3)), Bytes::from_static(b"a summary"));
-    let mut owner = s.start(cfg(), &ns(), US);
-    assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
-    assert_eq!(owner.phase_name(), "closed");
+fn witness_lists_trim_and_restarts_below_marker() {
+    let (_, mut s) = hole_under_marker(false);
+    let owner = s.start(cfg(), &ns(), US);
+    assert_serving(&owner, &s);
+    // The List right after the junk fence's put is the witness's `trim/` List.
+    let put = s
+        .issued
+        .iter()
+        .position(|r| is_put_to(r, &keys::log(&ns(), SegNo(2))))
+        .expect("the junk fence");
+    assert!(is_list_of(&s.issued[put + 1], &keys::trim_prefix(&ns())));
+    // Restarted at the marker's floor: ckpt/1, below it, is never fetched again.
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(1))), 1);
+    assert_eq!(restarts(&s).len(), 1);
+    #[cfg(feature = "coverage")]
+    {
+        assert_eq!(count(&owner, Transition::T27), 1);
+        assert_eq!(count(&owner, Transition::T28), 0);
+        assert_eq!(count(&owner, Transition::T29), 0);
+    }
+}
 
-    // One pass and 3 restarts, each skipping ckpt/3.
-    assert_eq!(skipped_segments(&s), vec![SegNo(3); 4]);
-    // The initial List, the witness, then each restart's List.
-    assert_eq!(ckpt_lists(&s), 5);
-    assert_eq!(sum_lists(&s), 1);
-    // Never fell back below the witnessed fence: log/1 read once, one fence put only.
-    assert_eq!(log_gets(&s, 1), 1);
-    let fence_puts = s.count_issued(
-        |r| matches!(r, StorageRequest::PutIfAbsent { key, .. } if key.as_str().contains("/log/")),
+#[test]
+fn restart_emits_recovery_restarted_notice() {
+    let (_, mut s) = hole_under_marker(false);
+    let owner = s.start(cfg(), &ns(), US);
+    assert_serving(&owner, &s);
+    assert_eq!(
+        restarts(&s),
+        vec![(Transition::T27, SegNo(2), pair(3))],
+        "the fence slot 2, proven by trim/3-4"
     );
-    assert_eq!(fence_puts, 1);
-    assert!(s.committed.is_empty());
-    assert_eq!(s.objects[&keys::log(&ns(), SegNo(4))], log[3].bytes);
-    s.submit(&mut owner, delete_op(2), ClientTag(2));
-    assert_eq!(s.acks, vec![(ClientTag(2), Outcome::NotCommitted)]);
+}
+
+#[test]
+fn witness_serves_at_or_above_marker() {
+    // A marker below the fence: an earlier pass's floor at 1. The fence at 6 stands.
+    let CkptFixture {
+        log, ck1, mut s, ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    s.insert(marker(1), Bytes::new());
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.index().last_segment(), SegNo(6));
+    assert!(restarts(&s).is_empty());
+    assert_eq!(trim_lists(&s), 1);
+
+    // A compactor checkpoints history through our own fence at 6, summarises it, and GC puts
+    // its marker `trim/6-q`, all before the witness List: the floor is at the fence, not above
+    // it, so nothing we read was deleted (ruling R47's benign restart cannot happen).
+    let CkptFixture { log, mut s, .. } = ckpt_fixture();
+    s.on(
+        nth_trim_list(1),
+        Action::Before(Box::new(move |objs| {
+            let segs = (1..=6).map(|n| {
+                let b = &objs[&keys::log(&ns(), SegNo(n))];
+                (decode_segment(b).expect("decodes"), segment_hash(b))
+            });
+            let index = replay(None, segs).expect("chains");
+            let ck = index.to_checkpoint(&ns());
+            assert_eq!(ck.epoch, Epoch(2), "ours");
+            let bytes = encode_checkpoint(&ck);
+            let sha = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+            objs.insert(
+                keys::sum(&ns(), SegNo(6), ck.last_seq),
+                encode_summary(&index.summary(sha, SegNo(0), vec![])),
+            );
+            objs.insert(keys::ckpt(&ns(), SegNo(6), ck.last_seq), bytes);
+            objs.insert(keys::trim(&ns(), SegNo(6), ck.last_seq), Bytes::new());
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.index().last_segment(), SegNo(6), "no restart");
+    assert_eq!(committed_slots(&s), vec![SegNo(6)]);
+    assert!(restarts(&s).is_empty());
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (1, 1));
 }
 
 #[test]
@@ -1357,7 +1446,7 @@ fn no_restarts_left_closes_history_trimmed_at_the_witness() {
     s.objects.remove(&keys::log(&ns(), SegNo(2)));
     s.objects.remove(&keys::log(&ns(), SegNo(3)));
     s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
-    s.insert(sum_of(&ckpt_key(3)), Bytes::from_static(b"a summary"));
+    s.insert(marker(3), Bytes::new());
     let config = OwnerConfig {
         max_recovery_restarts: 0,
         ..cfg()
@@ -1365,21 +1454,21 @@ fn no_restarts_left_closes_history_trimmed_at_the_witness() {
     let owner = s.start(config, &ns(), US);
     assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
     assert_eq!(owner.phase_name(), "closed");
-    assert_eq!(ckpt_lists(&s), 2, "the initial List and the witness");
-    assert_eq!(sum_lists(&s), 1);
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (1, 1));
     assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    assert!(restarts(&s).is_empty(), "the cap closes instead");
 }
 
 #[test]
 fn witness_transient_retries() {
     let mut s = ScriptedStorage::new();
     s.on(
-        nth_ckpt_list(2),
+        nth_trim_list(1),
         Action::Respond(StorageResponse::List(Err(StorageError::Transient))),
     );
     let owner = s.start(cfg(), &ns(), US);
     assert_serving(&owner, &s);
-    assert_eq!(ckpt_lists(&s), 3, "the witness was retried");
+    assert_eq!(trim_lists(&s), 2, "the witness was retried");
     assert!(!s.wakes.is_empty(), "after backoff");
     assert_eq!(committed_slots(&s), vec![SegNo(1)]);
     assert_eq!(owner.index().last_segment(), SegNo(1));
@@ -1402,13 +1491,13 @@ fn absorbed_then_created_also_checked() {
     s.insert_epochs(&ns(), &[1]);
     s.insert_log(&ns(), &log);
     zombie_lands(&mut s, &log, zombie);
-    s.on(nth_ckpt_list(2), Action::Hold);
+    s.on(nth_trim_list(1), Action::Hold);
     let mut owner = s.start(cfg(), &ns(), US);
 
     assert_eq!(owner.phase_name(), "check_fence");
     let n = s.issued.len();
     assert!(is_put_to(&s.issued[n - 2], &keys::log(&ns(), SegNo(3))));
-    assert!(is_list_of(&s.issued[n - 1], &keys::ckpt_prefix(&ns())));
+    assert!(is_list_of(&s.issued[n - 1], &keys::trim_prefix(&ns())));
     assert_eq!(
         committed_slots(&s),
         vec![SegNo(2)],
@@ -1419,95 +1508,38 @@ fn absorbed_then_created_also_checked() {
     s.run(&mut owner);
     assert_serving(&owner, &s);
     assert_eq!(committed_slots(&s), vec![SegNo(2), SegNo(3)]);
-    assert_eq!(ckpt_lists(&s), 2);
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (1, 1));
 }
 
-/// Before the witness List of `ckpt/` runs, a compactor checkpoints history through our fence
-/// at slot 6 (and, with `summarised`, puts its summary).
-fn checkpoint_our_fence_before_the_witness(s: &mut ScriptedStorage, summarised: bool) {
+#[test]
+fn checkpoint_with_our_epoch_closes_corrupt_after_restart() {
+    // After a restart, a checkpoint at or above the marker's floor that holds our own epoch
+    // cannot be history: no own-epoch exception remains (ruling R47 superseded).
+    let CkptFixture {
+        ck1, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    let mut ours = ck3;
+    ours.epoch = Epoch(2);
+    let b3 = encode_checkpoint(&ours);
+    let k1 = ckpt_key(1);
     s.on(
-        nth_ckpt_list(2),
+        move |r| is_get_of(r, &k1),
         Action::Before(Box::new(move |objs| {
-            let segs = (1..=6).map(|n| {
-                let b = &objs[&keys::log(&ns(), SegNo(n))];
-                (decode_segment(b).expect("decodes"), segment_hash(b))
-            });
-            let ck = replay(None, segs).expect("chains").to_checkpoint(&ns());
-            assert_eq!(ck.epoch, Epoch(2), "ours");
-            let key = keys::ckpt(&ns(), SegNo(6), ck.last_seq);
-            if summarised {
-                summarise(objs, &key);
-            }
-            objs.insert(key, encode_checkpoint(&ck));
-        })),
-    );
-}
-
-#[test]
-fn unsummarised_checkpoint_of_our_fence_is_not_evidence() {
-    // The checkpoint at our fence slot has no summary, so it cannot have been a GC floor:
-    // the fence stands without a restart. (A damaged checkpoint put is never summarised.)
-    let CkptFixture { log, mut s, .. } = ckpt_fixture();
-    checkpoint_our_fence_before_the_witness(&mut s, false);
-    let owner = s.start(cfg(), &ns(), US);
-    assert_recovered(&owner, &s, &log);
-    assert_eq!(owner.index().last_segment(), SegNo(6));
-    assert_eq!(committed_slots(&s), vec![SegNo(6)]);
-    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (2, 1));
-    assert_eq!(owner.compactor_seed().newest_listed, SegNo(6));
-}
-
-#[test]
-fn checkpoint_of_our_own_fence_is_not_a_trim() {
-    // Summarised, the checkpoint at our fence slot cannot be told from a GC floor at slot 6,
-    // so the owner restarts; it loads that checkpoint (our epoch, our fence's hash) as
-    // history, fences at slot 7 and serves.
-    let CkptFixture { log, mut s, .. } = ckpt_fixture();
-    checkpoint_our_fence_before_the_witness(&mut s, true);
-    let owner = s.start(cfg(), &ns(), US);
-    assert_recovered(&owner, &s, &log);
-    assert_eq!(owner.index().last_segment(), SegNo(7));
-    assert_eq!(fence_at(&s, 7).header.epoch, Epoch(2));
-    assert_eq!(
-        fence_at(&s, 7).header.prev_hash,
-        segment_hash(&s.objects[&keys::log(&ns(), SegNo(6))])
-    );
-    assert_eq!(committed_slots(&s), vec![SegNo(7)]);
-    assert_eq!(owner.compactor_seed().checkpoint, SegNo(6));
-}
-
-#[test]
-fn checkpoint_with_our_epoch_but_another_hash_still_closes_corrupt_after_restart() {
-    // The same race, but the checkpoint at our fence slot holds our epoch with another hash:
-    // not our fence, so still corrupt.
-    let CkptFixture { mut s, .. } = ckpt_fixture();
-    s.on(
-        nth_ckpt_list(2),
-        Action::Before(Box::new(|objs| {
-            let segs = (1..=5).map(|n| {
-                let b = &objs[&keys::log(&ns(), SegNo(n))];
-                (decode_segment(b).expect("decodes"), segment_hash(b))
-            });
-            let mut ck = replay(None, segs).expect("chains").to_checkpoint(&ns());
-            ck.segment = SegNo(6);
-            ck.epoch = Epoch(2);
-            let key = keys::ckpt(&ns(), SegNo(6), ck.last_seq);
-            summarise(objs, &key);
-            objs.insert(key, encode_checkpoint(&ck));
+            objs.insert(ckpt_key(3), b3);
+            mark(objs, 3);
+            objs.remove(&keys::log(&ns(), SegNo(2)));
         })),
     );
     let owner = s.start(cfg(), &ns(), US);
-    assert!(
-        matches!(s.closed, Some(CloseReason::Corrupt(_))),
-        "{:?}",
-        s.closed
-    );
-    assert_eq!(owner.phase_name(), "closed");
+    assert_corrupt(&s, &owner, "our epoch");
+    assert_eq!(restarts(&s).len(), 1);
 }
 
-/// Non-vacuity: GC deleted log/2 and log/3 below the summarised (later damaged) ckpt/3. The
-/// unmutated owner never serves on its junk fence at slot 2 (it closes `HistoryTrimmed`); with
-/// the witness skipped, it serves that stale view.
+/// Non-vacuity: GC deleted log/2 and log/3 below the later damaged ckpt/3, under its marker.
+/// The unmutated owner never serves on its junk fence at slot 2 (it restarts once, finds no
+/// checkpoint at or above the floor that loads, and closes `Corrupt`); with the witness
+/// skipped, it serves that stale view.
 #[cfg(feature = "mutation-testing")]
 #[test]
 fn skip_fence_witness_serves_the_junk_fence() {
@@ -1517,7 +1549,7 @@ fn skip_fence_witness_serves_the_junk_fence() {
         s.objects.remove(&keys::log(&ns(), SegNo(2)));
         s.objects.remove(&keys::log(&ns(), SegNo(3)));
         s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
-        s.insert(sum_of(&ckpt_key(3)), Bytes::from_static(b"a summary"));
+        s.insert(marker(3), Bytes::new());
         mutation::set(m);
         let owner = s.start(cfg(), &ns(), US);
         mutation::set(None);
@@ -1525,8 +1557,7 @@ fn skip_fence_witness_serves_the_junk_fence() {
     };
 
     let (owner, s) = start(None);
-    assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
-    assert_eq!(owner.phase_name(), "closed");
+    assert_corrupt(&s, &owner, "no checkpoint at or above segment 3");
     assert!(s.committed.is_empty());
 
     let (owner, s) = start(Some(Mutation::SkipFenceWitness));
@@ -1537,27 +1568,26 @@ fn skip_fence_witness_serves_the_junk_fence() {
         "served on the junk fence"
     );
     assert_eq!(committed_slots(&s), vec![SegNo(2)]);
-    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (1, 0), "no witness");
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (1, 0), "no witness");
 }
 
 /// The fixture's log with a stale owner's junk fence (epoch 2) at slot 2, which GC had
-/// deleted, and our epoch 3. With `witnessed`, a compactor's `ckpt/3` and its summary appear
-/// once the first `ckpt/` List has run (so replay starts from `log/1`): GC deleted slot 2
-/// below that floor.
-fn junk_in_hole(witnessed: bool) -> (Vec<Built>, ScriptedStorage) {
+/// deleted, and our epoch 3. With `marked`, a compactor's `ckpt/3` and GC's marker `trim/3-4`
+/// appear once the first `ckpt/` List has run (so replay starts from `log/1`).
+fn junk_in_hole(marked: bool) -> (Vec<Built>, ScriptedStorage) {
     let CkptFixture {
         log, ck3, mut s, ..
     } = ckpt_fixture();
     s.insert_epochs(&ns(), &[1, 2]);
     let junk = build_next(&ns(), 2, 2, log[0].hash, &SegSpec::puts(2, vec![]), 9);
     s.insert(keys::log(&ns(), SegNo(2)), junk.bytes);
-    if witnessed {
+    if marked {
         let (k3, b3) = (ckpt_key(3), encode_checkpoint(&ck3));
         let l1 = keys::log(&ns(), SegNo(1));
         s.on(
             move |r| is_get_of(r, &l1),
             Action::Before(Box::new(move |objs| {
-                summarise(objs, &k3);
+                mark(objs, 3);
                 objs.insert(k3, b3);
             })),
         );
@@ -1568,16 +1598,17 @@ fn junk_in_hole(witnessed: bool) -> (Vec<Built>, ScriptedStorage) {
 #[test]
 fn hash_break_below_a_witnessed_floor_restarts() {
     // Replay from log/1 reads the junk fence at 2 as history; log/3 does not chain onto it.
-    // sum/3 witnesses a floor at the break, so recovery restarts from ckpt/3 instead of
-    // closing Corrupt, and serves the real history.
+    // The suspect, slot 2, is below the marker's floor 3, so recovery restarts from ckpt/3
+    // instead of closing Corrupt, and serves the real history.
     let (log, s) = junk_in_hole(true);
     let mut s = s;
     let owner = s.start(cfg(), &ns(), US);
     assert_recovered(&owner, &s, &log);
     assert_eq!(fence_at(&s, 6).header.prev_hash, log[4].hash);
     assert_eq!(committed_slots(&s), vec![SegNo(6)]);
-    // The first List, the restart's and the fence witness's; one summary List, at the break.
-    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (3, 1));
+    // The first List and the restart's; the failure witness and the fence witness.
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (2, 2));
+    assert_no_sum_lists(&s);
     assert_eq!(
         log_gets(&s, 2),
         1,
@@ -1586,19 +1617,40 @@ fn hash_break_below_a_witnessed_floor_restarts() {
     assert_eq!(owner.compactor_seed().checkpoint, SegNo(3));
     #[cfg(feature = "coverage")]
     {
-        use cambiumdb_core::coverage::{Item, Transition};
-        let cov = owner.coverage();
-        assert_eq!(cov.count(Item::Transition(Transition::T28)), 1);
-        assert_eq!(cov.count(Item::Transition(Transition::T27)), 0);
+        assert_eq!(count(&owner, Transition::T28), 1);
+        assert_eq!(count(&owner, Transition::T27), 0);
     }
 }
 
 #[test]
-fn hash_break_in_the_slot_rules_absorb_restarts() {
-    // GC deleted log/2 under ckpt/3 and its summary. The probe ends at the hole, and just
-    // before our fence put there a stale owner's junk fence (epoch 2) lands in it. The slot
-    // rule absorbs the junk (a lower epoch while fencing) and fences at 3, where the real
-    // log/3 does not chain onto the junk: the break witness restarts from ckpt/3.
+fn break_below_marker_restarts() {
+    // The junk refill of ruling R39: junk at F - 1 = 2, the break noticed reading log/F = 3.
+    // The suspect is the earlier slot, 2.
+    let (_, mut s) = junk_in_hole(true);
+    let owner = s.start(cfg(), &ns(), US);
+    assert_serving(&owner, &s);
+    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
+}
+
+#[test]
+fn break_at_or_above_marker_closes_corrupt() {
+    // The same break with the largest marker's floor at 2: the suspect is not below it, so
+    // the log itself is broken.
+    let (_, mut s) = junk_in_hole(false);
+    s.insert(marker(2), Bytes::new());
+    s.insert(marker(1), Bytes::new());
+    let owner = s.start(cfg(), &ns(), US);
+    assert_corrupt(&s, &owner, "prev_hash mismatch at segment 3");
+    assert_eq!(trim_lists(&s), 1, "the failure witness asked first");
+    assert!(restarts(&s).is_empty());
+    assert!(s.committed.is_empty());
+}
+
+/// GC deleted log/2 under ckpt/3 and its marker. The probe ends at the hole, and just before
+/// our fence put there a stale owner's junk fence (epoch 2) lands in it. The slot rule absorbs
+/// the junk (a lower epoch while fencing) and fences at 3, where the real log/3 does not chain
+/// onto the junk.
+fn junk_absorbed() -> (Vec<Built>, ScriptedStorage) {
     let CkptFixture {
         log, ck3, mut s, ..
     } = ckpt_fixture();
@@ -1615,54 +1667,50 @@ fn hash_break_in_the_slot_rules_absorb_restarts() {
         move |r| is_put_to(r, &k2c),
         Action::Before(Box::new(move |objs| {
             objs.insert(k2, junk.bytes);
-            summarise(objs, &k3);
+            mark(objs, 3);
             objs.insert(k3, b3);
         })),
     );
+    (log, s)
+}
+
+#[test]
+fn hash_break_in_the_slot_rules_absorb_restarts() {
+    let (log, mut s) = junk_absorbed();
     let owner = s.start(cfg(), &ns(), US);
     assert_recovered(&owner, &s, &log);
     assert_eq!(fence_at(&s, 6).header.prev_hash, log[4].hash);
     // The absorbed junk was forwarded to the compactor before the break (it chain-checks
     // notices); only the real fence after it is served.
     assert_eq!(committed_slots(&s), vec![SegNo(2), SegNo(6)]);
-    assert_eq!(sum_lists(&s), 1);
+    assert_eq!(
+        trim_lists(&s),
+        2,
+        "the failure witness and the fence witness"
+    );
     assert_eq!(owner.compactor_seed().checkpoint, SegNo(3));
 }
 
 #[test]
-fn break_restarts_use_up_the_restarts_and_close_history_trimmed() {
-    // The witnessed break of `junk_in_hole`, but ckpt/3 (summarised when written) is damaged:
-    // the first pass skips it and meets the break; every restart finds only the damaged
-    // ckpt/3 at or above the broken slot.
-    let CkptFixture { ck3, mut s, .. } = ckpt_fixture();
-    s.insert_epochs(&ns(), &[1, 2]);
-    let junk = build_next(
-        &ns(),
-        2,
-        2,
-        s.objects
-            .get(&keys::log(&ns(), SegNo(1)))
-            .map(|b| segment_hash(b))
-            .unwrap(),
-        &SegSpec::puts(2, vec![]),
-        9,
-    );
-    s.insert(keys::log(&ns(), SegNo(2)), junk.bytes);
-    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
-    s.insert(sum_of(&ckpt_key(3)), Bytes::from_static(b"a summary"));
+fn absorbed_junk_break_restarts() {
+    // The break the absorb meets at slot 3 suspects the absorbed junk at 2, below the floor.
+    let (_, mut s) = junk_absorbed();
     let owner = s.start(cfg(), &ns(), US);
-    assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
-    assert_eq!(owner.phase_name(), "closed");
-    // The first pass and 3 restarts each skip ckpt/3; one break witness List.
-    assert_eq!(skipped_segments(&s), vec![SegNo(3); 4]);
-    assert_eq!(sum_lists(&s), 1);
-    assert_eq!(log_gets(&s, 2), 1, "never replayed through the junk again");
-    assert!(s.committed.is_empty());
+    assert_serving(&owner, &s);
+    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
+    #[cfg(feature = "coverage")]
+    {
+        // The slot rule found an older epoch twice: the junk at 2 (absorbed, T22), then the
+        // real log/3 at the next fence slot, whose absorb breaks the chain.
+        assert_eq!(count(&owner, Transition::T21), 2);
+        assert_eq!(count(&owner, Transition::T22), 1);
+        assert_eq!(count(&owner, Transition::T28), 1);
+    }
 }
 
 #[test]
 fn hash_break_with_no_witnessed_floor_closes_corrupt() {
-    // The same break with no summary at or above it: the log itself is broken.
+    // The same break with no marker at all: the log itself is broken.
     let (_, mut s) = junk_in_hole(false);
     let owner = s.start(cfg(), &ns(), US);
     assert_eq!(
@@ -1672,11 +1720,57 @@ fn hash_break_with_no_witnessed_floor_closes_corrupt() {
         ))
     );
     assert_eq!(owner.phase_name(), "closed");
-    assert_eq!(sum_lists(&s), 1, "the break witness asked first");
+    assert_eq!(trim_lists(&s), 1, "the failure witness asked first");
+    assert_no_sum_lists(&s);
     assert!(s.committed.is_empty());
 }
 
-/// Non-vacuity: without the break witness, the witnessed break closes Corrupt.
+#[test]
+fn bad_slot_below_marker_restarts() {
+    // log/2 fails its CRC, but GC trimmed below ckpt/3 (its marker landed once replay began):
+    // a failure at slot 2 is below the floor, so recovery restarts from ckpt/3.
+    let CkptFixture {
+        log, ck3, mut s, ..
+    } = ckpt_fixture();
+    let k2 = keys::log(&ns(), SegNo(2));
+    let bad = flipped_last_byte(s.objects[&k2].clone());
+    s.insert(k2, bad);
+    let (k3, b3) = (ckpt_key(3), encode_checkpoint(&ck3));
+    let l1 = keys::log(&ns(), SegNo(1));
+    s.on(
+        move |r| is_get_of(r, &l1),
+        Action::Before(Box::new(move |objs| {
+            mark(objs, 3);
+            objs.insert(k3, b3);
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
+}
+
+#[test]
+fn bad_slot_above_marker_closes_corrupt() {
+    // The same CRC failure with the floor at 1: damage at or above the floor is Corrupt.
+    let CkptFixture { mut s, .. } = ckpt_fixture();
+    let k2 = keys::log(&ns(), SegNo(2));
+    let bad = flipped_last_byte(s.objects[&k2].clone());
+    s.insert(k2, bad);
+    s.insert(marker(1), Bytes::new());
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert_eq!(trim_lists(&s), 1);
+    assert!(restarts(&s).is_empty());
+    #[cfg(feature = "coverage")]
+    assert_eq!(count(&owner, Transition::T6), 1);
+}
+
+/// Non-vacuity: without the failure witness, the witnessed break closes Corrupt.
 #[cfg(feature = "mutation-testing")]
 #[test]
 fn break_closes_corrupt_is_caught() {
@@ -1691,84 +1785,185 @@ fn break_closes_corrupt_is_caught() {
         s.closed
     );
     assert_eq!(owner.phase_name(), "closed");
-    assert_eq!(sum_lists(&s), 0);
-}
-
-/// Before each of the first `cycles` fence witnesses (the 2nd, 4th, ... List of `ckpt/`), a
-/// compactor checkpoints and summarises history through the owner's newest fence: every
-/// restart is benign, since the checkpoint it loads ends at the fence it abandoned.
-fn checkpoint_every_fence(s: &mut ScriptedStorage, cycles: usize) {
-    let lists = std::rc::Rc::new(std::cell::Cell::new(0));
-    let count = lists.clone();
-    // Never matches: only counts the `ckpt/` Lists, for the hooks below.
-    s.on(
-        move |r| {
-            if is_list_of(r, &keys::ckpt_prefix(&ns())) {
-                count.set(count.get() + 1);
-            }
-            false
-        },
-        Action::Hold,
-    );
-    for k in 1..=cycles {
-        let lists = lists.clone();
-        s.on(
-            move |r| is_list_of(r, &keys::ckpt_prefix(&ns())) && lists.get() == 2 * k,
-            Action::Before(Box::new(|objs| {
-                let last = (1..)
-                    .take_while(|&n| objs.contains_key(&keys::log(&ns(), SegNo(n))))
-                    .last()
-                    .expect("a log");
-                let segs = (1..=last).map(|n| {
-                    let b = &objs[&keys::log(&ns(), SegNo(n))];
-                    (decode_segment(b).expect("decodes"), segment_hash(b))
-                });
-                let ck = replay(None, segs).expect("chains").to_checkpoint(&ns());
-                assert_eq!(ck.epoch, Epoch(2), "ours");
-                let key = keys::ckpt(&ns(), SegNo(last), ck.last_seq);
-                summarise(objs, &key);
-                objs.insert(key, encode_checkpoint(&ck));
-            })),
-        );
-    }
+    assert_eq!(trim_lists(&s), 0);
 }
 
 #[test]
-fn benign_restarts_are_refunded() {
-    // Three times in a row a compactor checkpoints and summarises our fence before its
-    // witness List: each restart loads history ending at the fence it abandoned, so none
-    // counts, and one allowed restart is enough to serve (ruling R47).
-    let CkptFixture { log, mut s, .. } = ckpt_fixture();
-    checkpoint_every_fence(&mut s, 3);
+fn restart_tries_only_checkpoints_at_or_above_marker() {
+    // ckpt/1 is good but below the floor 3; ckpt/3 is damaged. After the restart only ckpt/3
+    // is tried: ckpt/1's tail leads back into the deleted range.
+    let (_, mut s) = hole_under_marker(true);
+    let owner = s.start(cfg(), &ns(), US);
+    assert!(
+        matches!(s.closed, Some(CloseReason::Corrupt(_))),
+        "{:?}",
+        s.closed
+    );
+    assert_eq!(owner.phase_name(), "closed");
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(1))), 1);
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(3))), 1);
+    assert_eq!(skipped_segments(&s), vec![SegNo(3)]);
+    assert_eq!(log_gets(&s, 2), 1, "the hole only, before the restart");
+}
+
+#[test]
+fn no_checkpoint_above_marker_loads_closes_corrupt() {
+    // After the restart ckpt/3 is listed but gone when fetched (missing), and the marker has
+    // not moved: every checkpoint at or above the floor is lost, which is damage.
+    let (_, mut s) = hole_under_marker(false);
+    let k3 = ckpt_key(3);
+    s.on(
+        move |r| is_get_of(r, &k3),
+        Action::Before(Box::new(|objs| {
+            objs.remove(&ckpt_key(3));
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_corrupt(&s, &owner, "no checkpoint at or above segment 3");
+    assert_eq!(restarts(&s).len(), 1);
+    assert_eq!(trim_lists(&s), 2, "the fence witness, then the floor check");
+    assert_eq!(ckpt_lists(&s), 2);
+    assert!(matches!(
+        s.notices.as_slice(),
+        [
+            Notice::RecoveryRestarted { .. },
+            Notice::CheckpointSkipped {
+                kind: SkipKind::Missing,
+                ..
+            }
+        ]
+    ));
+}
+
+/// [`hole_under_marker`] with ckpt/3 damaged; at the floor check (the second `trim/` List) GC
+/// has moved on: `ckpt/5` with its marker, `log/3` and `log/4` deleted.
+fn floor_moves_past_damage() -> (Vec<Built>, ScriptedStorage) {
+    let (log, mut s) = hole_under_marker(true);
+    let ck5 = replay_all(&log).to_checkpoint(&ns());
+    let b5 = encode_checkpoint(&ck5);
+    s.on(
+        nth_trim_list(2),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(ckpt_key(5), b5);
+            mark(objs, 5);
+            objs.remove(&keys::log(&ns(), SegNo(4)));
+        })),
+    );
+    (log, s)
+}
+
+#[test]
+fn no_checkpoint_above_marker_loads_restarts_when_marker_moved() {
+    let (log, mut s) = floor_moves_past_damage();
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.index().last_segment(), SegNo(6));
+    assert_eq!(
+        restarts(&s),
+        vec![
+            (Transition::T27, SegNo(2), pair(3)),
+            (Transition::T29, SegNo(3), pair(5)),
+        ]
+    );
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(5));
+    #[cfg(feature = "coverage")]
+    assert_eq!(count(&owner, Transition::T29), 1);
+}
+
+#[test]
+fn history_trimmed_after_cap_of_proven_restarts() {
+    // The same moving floor with one restart allowed: the first restart (proven by trim/3)
+    // uses it, and the floor moving again (trim/5) closes `HistoryTrimmed`.
+    let (_, mut s) = floor_moves_past_damage();
     let config = OwnerConfig {
         max_recovery_restarts: 1,
         ..cfg()
     };
     let owner = s.start(config, &ns(), US);
-    assert_recovered(&owner, &s, &log);
-    assert_eq!(owner.index().last_segment(), SegNo(9));
-    assert_eq!(committed_slots(&s), vec![SegNo(9)]);
-    assert_eq!(owner.compactor_seed().checkpoint, SegNo(8));
-    // Four witnesses, three restarts.
-    assert_eq!((ckpt_lists(&s), sum_lists(&s)), (8, 3));
+    assert_eq!(s.closed, Some(CloseReason::HistoryTrimmed));
+    assert_eq!(owner.phase_name(), "closed");
+    assert_eq!(restarts(&s), vec![(Transition::T27, SegNo(2), pair(3))]);
 }
 
 #[test]
-fn refunds_stop_at_the_backstop() {
-    // Eight benign restarts are refunded; the ninth counts, using up the one allowed, and
-    // the tenth closes `HistoryTrimmed`.
-    let run = |cycles| {
-        let CkptFixture { mut s, .. } = ckpt_fixture();
-        checkpoint_every_fence(&mut s, cycles);
-        let config = OwnerConfig {
-            max_recovery_restarts: 1,
-            ..cfg()
-        };
-        let owner = s.start(config, &ns(), US);
-        (s.closed, owner.phase_name(), owner.index().last_segment())
-    };
-    assert_eq!(run(9), (None, "serving", SegNo(15)));
-    let (closed, phase, _) = run(10);
-    assert_eq!(closed, Some(CloseReason::HistoryTrimmed));
-    assert_eq!(phase, "closed");
+fn restarts_need_rising_markers() {
+    // After a restart proven by trim/3 the owner reads only at or above slot 3. A stale
+    // owner's junk at slot 4 then breaks the chain at 5: the suspect, 4, is not below the
+    // same marker, so there is no second restart, only `Corrupt`.
+    let CkptFixture {
+        log,
+        ck1,
+        ck3,
+        mut s,
+    } = ckpt_fixture();
+    s.insert_epochs(&ns(), &[1, 2]);
+    s.insert(ckpt_key(1), encode_checkpoint(&ck1));
+    let junk = build_next(&ns(), 4, 4, log[2].hash, &SegSpec::puts(2, vec![]), 9);
+    let b3 = encode_checkpoint(&ck3);
+    let k1 = ckpt_key(1);
+    s.on(
+        move |r| is_get_of(r, &k1),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(ckpt_key(3), b3);
+            mark(objs, 3);
+            objs.remove(&keys::log(&ns(), SegNo(2)));
+            objs.insert(keys::log(&ns(), SegNo(4)), junk.bytes);
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_corrupt(&s, &owner, "prev_hash mismatch at segment 5");
+    assert_eq!(restarts(&s), vec![(Transition::T27, SegNo(2), pair(3))]);
+    assert_eq!(
+        trim_lists(&s),
+        2,
+        "the fence witness, then the failure witness"
+    );
+}
+
+#[test]
+fn all_retained_bad_after_trim_closes_corrupt_not_history_trimmed() {
+    // GC deleted log/2 and log/3 below ckpt/3, the only checkpoint, which has since been
+    // damaged. The first pass replays from log/1 and fences in the hole at slot 2; the one
+    // restart finds only the damaged ckpt/3 at or above the floor, and the marker has not
+    // moved: damage costs one restart, then `Corrupt`, never `HistoryTrimmed`.
+    let CkptFixture {
+        log, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.objects.remove(&keys::log(&ns(), SegNo(2)));
+    s.objects.remove(&keys::log(&ns(), SegNo(3)));
+    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
+    s.insert(marker(3), Bytes::new());
+    let mut owner = s.start(cfg(), &ns(), US);
+    assert_corrupt(&s, &owner, "no checkpoint at or above segment 3");
+
+    assert_eq!(skipped_segments(&s), vec![SegNo(3); 2]);
+    assert_eq!(restarts(&s), vec![(Transition::T27, SegNo(2), pair(3))]);
+    assert_eq!((ckpt_lists(&s), trim_lists(&s)), (2, 2));
+    // Never fell back below the floor: log/1 read once, one fence put only.
+    assert_eq!(log_gets(&s, 1), 1);
+    let fence_puts = s.count_issued(
+        |r| matches!(r, StorageRequest::PutIfAbsent { key, .. } if key.as_str().contains("/log/")),
+    );
+    assert_eq!(fence_puts, 1);
+    assert!(s.committed.is_empty());
+    assert_eq!(s.objects[&keys::log(&ns(), SegNo(4))], log[3].bytes);
+    s.submit(&mut owner, delete_op(2), ClientTag(2));
+    assert_eq!(s.acks, vec![(ClientTag(2), Outcome::NotCommitted)]);
+}
+
+#[test]
+fn break_restart_then_damaged_floor_closes_corrupt() {
+    // The marked break of `junk_in_hole`, but ckpt/3 is damaged: the first pass skips it and
+    // meets the break (one restart, T28); the restart finds only the damaged ckpt/3 at or
+    // above the floor, and the marker has not moved: `Corrupt`.
+    let (_, mut s) = junk_in_hole(false);
+    let CkptFixture { ck3, .. } = ckpt_fixture();
+    s.insert(ckpt_key(3), flipped_last_byte(encode_checkpoint(&ck3)));
+    s.insert(marker(3), Bytes::new());
+    let owner = s.start(cfg(), &ns(), US);
+    assert_corrupt(&s, &owner, "no checkpoint at or above segment 3");
+    assert_eq!(skipped_segments(&s), vec![SegNo(3); 2]);
+    assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
+    assert_eq!(log_gets(&s, 2), 1, "never replayed through the junk again");
+    assert!(s.committed.is_empty());
 }

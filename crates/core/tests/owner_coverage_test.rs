@@ -1,4 +1,4 @@
-//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T28), slot-rule
+//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T29), slot-rule
 //! cases and ack outcomes it reaches, and the transition pairs it takes; the compactor counts
 //! its transitions (C1-C14).
 mod support;
@@ -246,13 +246,14 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 28 + 7 + 5 + 14);
+    assert_eq!(all.len(), 29 + 7 + 5 + 14);
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::Transition(T27));
     assert_eq!(all[27], Item::Transition(T28));
-    assert_eq!(all[28], Item::SlotCase(SlotCase::Ours));
-    assert_eq!(all[35], Item::Outcome(OutcomeKind::Committed));
-    assert_eq!(all[40], Item::Compactor(CompactorTransition::C1));
+    assert_eq!(all[28], Item::Transition(T29));
+    assert_eq!(all[29], Item::SlotCase(SlotCase::Ours));
+    assert_eq!(all[36], Item::Outcome(OutcomeKind::Committed));
+    assert_eq!(all[41], Item::Compactor(CompactorTransition::C1));
     assert_eq!(Item::Compactor(CompactorTransition::C10).to_string(), "C10");
     assert!(CompactorTransition::C8.describe().contains("reload"));
     assert_eq!(Item::Transition(T7).to_string(), "T7");
@@ -267,12 +268,13 @@ fn items_list_and_display() {
     );
     assert!(T26.describe().contains("checkpoint"));
     assert!(T27.describe().contains("fence slot"));
-    assert!(T28.describe().contains("hash chain"));
+    assert!(T28.describe().contains("replay failure"));
+    assert!(T29.describe().contains("restart floor"));
 }
 
-/// GC deleted `log/2` under `ckpt/2` (summarised), which the owner's listing missed: the fence
-/// lands in the hole, the witness lists `ckpt/2` (T27), and the restart loads it and serves (T3
-/// again).
+/// GC deleted `log/2` under `ckpt/3` and its marker `trim/3`, which the owner's listing
+/// missed: the fence lands in the hole, the witness lists `trim/` (T27), and the restart loads
+/// `ckpt/3` and serves (T3 again).
 #[test]
 fn witness_restart_counts_t27() {
     let log = build_log(
@@ -286,10 +288,11 @@ fn witness_restart_counts_t27() {
     let mut s = ScriptedStorage::new();
     s.insert_epochs(&ns(), &[1]);
     s.insert_log(&ns(), &log);
-    let ck2 = replay_all(&log[..2]).to_checkpoint(&ns());
-    let (k2, b2) = (
-        keys::ckpt(&ns(), SegNo(2), ck2.last_seq),
-        encode_checkpoint(&ck2),
+    let ck3 = replay_all(&log[..3]).to_checkpoint(&ns());
+    let (k3, b3, m3) = (
+        keys::ckpt(&ns(), SegNo(3), ck3.last_seq),
+        encode_checkpoint(&ck3),
+        keys::trim(&ns(), SegNo(3), ck3.last_seq),
     );
     let prefix = keys::ckpt_prefix(&ns());
     s.on(
@@ -300,11 +303,8 @@ fn witness_restart_counts_t27() {
     s.on(
         move |r| is_get_of(r, &slot2),
         Action::Before(Box::new(move |objs| {
-            objs.insert(
-                keys::sum(&ns(), SegNo(2), ck2.last_seq),
-                Bytes::from_static(b"sum"),
-            );
-            objs.insert(k2, b2);
+            objs.insert(m3, Bytes::new());
+            objs.insert(k3, b3);
             objs.remove(&keys::log(&ns(), SegNo(2)));
         })),
     );
@@ -313,7 +313,7 @@ fn witness_restart_counts_t27() {
     assert_eq!(owner.index().last_segment(), SegNo(4));
     assert_transitions(
         owner.coverage(),
-        &[(T2, 1), (T3, 2), (T4, 2), (T5, 2), (T7, 1), (T27, 1)],
+        &[(T2, 1), (T3, 2), (T4, 1), (T5, 2), (T7, 1), (T27, 1)],
     );
     assert_eq!(owner.coverage().pair(T5, T27), 1);
     assert_eq!(owner.coverage().pair(T27, T3), 1);
@@ -322,14 +322,11 @@ fn witness_restart_counts_t27() {
 /// With no restarts allowed, the witness closes `HistoryTrimmed`, counted as T24.
 #[test]
 fn history_trimmed_counts_t24() {
-    // ckpt/1 is damaged and log/1 is gone: the fence lands at slot 1, below the checkpoint
-    // (summarised before its damage).
+    // ckpt/1 is damaged and log/1 is gone under GC's marker at 2: the fence lands at slot 1,
+    // below the marker's floor.
     let mut s = ScriptedStorage::new();
     s.insert_epochs(&ns(), &[1]);
-    s.insert(
-        keys::sum(&ns(), SegNo(1), Seq(1)),
-        Bytes::from_static(b"sum"),
-    );
+    s.insert(keys::trim(&ns(), SegNo(2), Seq(2)), Bytes::new());
     s.insert(
         keys::ckpt(&ns(), SegNo(1), Seq(1)),
         Bytes::from_static(b"CDBC garbage"),

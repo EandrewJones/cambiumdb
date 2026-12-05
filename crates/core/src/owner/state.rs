@@ -1,9 +1,10 @@
 //! The owner's phases and the bookkeeping each one carries.
 //!
 //! Recovery walks `ClaimEpoch -> LoadCheckpoint -> ProbeTail -> WriteFence -> CheckFence ->
-//! Serving`, and `CheckFence` may restart it at `LoadCheckpoint` (T27), as may `CheckBreak`
-//! (entered from `ProbeTail` or `WriteFence` on a broken hash chain, T28); any phase may end in
-//! `Closed`, which is terminal. Entering a phase forgets every outstanding request and
+//! Serving`, and `CheckFence` may restart it at `LoadCheckpoint` (T27), as may `CheckTrim`
+//! (entered from `ProbeTail` or `WriteFence` on a replay failure, T28, or from
+//! `LoadCheckpoint` when no checkpoint at or above the restart floor loads, T29); any phase may
+//! end in `Closed`, which is terminal. Entering a phase forgets every outstanding request and
 //! retry timer of the previous one, so a late response to an abandoned request is ignored.
 use crate::storage::StorageRequest;
 use crate::tail::TailReader;
@@ -22,15 +23,15 @@ pub(crate) enum Phase {
     ProbeTail(TailReader),
     /// S4: put our empty fence segment at the next slot.
     WriteFence(FenceState),
-    /// The fence witness: our fence landed; list `ckpt/` (and, if that shows a checkpoint at or
-    /// above the fence, `sum/`) before applying it. A summarised checkpoint at or above its
-    /// slot means the history we read may have been deleted under us (spec section 3.2).
+    /// The fence witness: our fence landed; list `trim/` before applying it. A history marker
+    /// whose floor is above the fence's slot means the slot was deleted history and the fence
+    /// sits in a hole (spec section 3.6.7): recovery restarts (T27).
     CheckFence(FenceState),
-    /// The break witness: replay met a segment whose `prev_hash` is not our last hash; list
-    /// `sum/` before closing. A summary at or above the broken slot means log retention
-    /// deleted history there and what we replayed before the break may be a stale owner's
-    /// junk fence in the hole, so recovery restarts (T28) instead of closing `Corrupt`.
-    CheckBreak(BreakState),
+    /// The failure witness: recovery met a failure that would close it `Corrupt`; list `trim/`
+    /// first. A history marker whose floor is above the suspect slot means the failure is in
+    /// deliberately deleted history, so recovery restarts (T28, or T29 when no checkpoint at or
+    /// above the restart floor loaded); otherwise it is damage, and the owner closes.
+    CheckTrim(TrimCheck),
     /// S5-S8: group commit (see `commit`).
     Serving(Box<ServingState>),
     Closed,
@@ -44,7 +45,7 @@ impl Phase {
             Phase::ProbeTail(_) => "probe_tail",
             Phase::WriteFence(_) => "write_fence",
             Phase::CheckFence(_) => "check_fence",
-            Phase::CheckBreak(_) => "check_break",
+            Phase::CheckTrim(_) => "check_trim",
             Phase::Serving(_) => "serving",
             Phase::Closed => "closed",
         }
@@ -74,24 +75,25 @@ pub(crate) enum Purpose {
     PutBlob([u8; 32]),
     /// The slot rule's Get after a non-`Created` segment put.
     GetSlot(SegNo),
-    /// The fence witness's List of `ckpt/`.
+    /// The fence witness's List of `trim/`.
     ListWitness,
-    /// The fence witness's List of `sum/`, after `ckpt/` showed a checkpoint at or above the
-    /// fence.
-    ListWitnessSummaries,
-    /// The break witness's List of `sum/`, after replay met a broken hash chain.
-    ListBreakWitness,
+    /// The failure witness's List of `trim/`.
+    ListTrim,
 }
 
-/// A hash break met in recovery, while its witness List runs.
+/// A failure met in recovery, while the failure witness's `trim/` List runs.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct BreakState {
-    /// The slot whose segment does not chain onto what was replayed before it.
-    pub(crate) slot: SegNo,
-    /// The close if no summary witnesses a floor at or above `slot`, and how it is counted
-    /// (T6 from the tail probe, T24 from the slot rule's absorb).
+pub(crate) struct TrimCheck {
+    /// The slot the failure suspects: for a `prev_hash` break between `t - 1` and `t`, `t - 1`;
+    /// for a segment that fails its own checks, its slot; after no checkpoint at or above the
+    /// restart floor loaded, that floor.
+    pub(crate) suspect: SegNo,
+    /// The close if no history marker's floor is above `suspect`, and how it is counted (T6
+    /// from the tail probe, T24 otherwise).
     pub(crate) reason: String,
     pub(crate) close_as: crate::coverage::Transition,
+    /// How a restart is counted: T28 for a replay failure, T29 for the floor check.
+    pub(crate) restart_as: crate::coverage::Transition,
 }
 
 /// A request to (re)issue once `due` has passed.

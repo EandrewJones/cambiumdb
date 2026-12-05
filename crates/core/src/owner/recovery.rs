@@ -1,60 +1,54 @@
 //! Recovery, S1-S4 (spec section 5.5): claim an epoch, load the latest checkpoint, probe and
 //! replay the log tail, then write a fence segment and witness it.
 //!
-//! **The fence witness** (retention spec section 3.2, rule 2). Log retention deletes slots at
-//! or below a checkpoint, so a probe can meet a hole where history was, and our fence then
-//! lands `Created` in deleted history. After the fence lands the owner lists `ckpt/`. GC
-//! deletes a log slot only below an eligible floor (a checkpoint with its summary), and keeps
-//! the newest eligible checkpoint and its summary, so a fence at slot P that landed in a hole
-//! always finds an eligible checkpoint at segment `>= P`. With no checkpoint at or above P
-//! listed, the owner applies the fence and serves (T7).
+//! **Trim markers** (retention spec section 3.6.7). Log retention deletes history below a
+//! floor, so recovery can read into a hole where history was. Before any delete, the deleting
+//! GC pass confirms its history marker `trim/<F>-<q>`, and nothing at or above the largest
+//! marker's floor `F_g` is ever deleted (`log/F_g` included). So recovery decides by one exact
+//! rule, with no inference from configuration or summaries: **a failure that suspects slot `s`
+//! restarts recovery iff `s < F_g`** for the largest history marker listed after the failure;
+//! otherwise it is damage. Checkpoint markers (thinning's) never make recovery restart.
 //!
-//! A checkpoint at or above P is not proof on its own: a compactor may have checkpointed our
-//! own fence before the witness List ran. So the owner then lists `sum/` and restarts at
-//! `LoadCheckpoint` (T27) only if a summary at or above P exists. A checkpoint without one
-//! cannot have been a floor yet, and P now holds our fence, a kept fence, so no later floor
-//! deletes it. Without this check, a compactor's checkpoint of our fence that was damaged on
-//! its put (never summarised, never loadable) restarts recovery until it closes
-//! `HistoryTrimmed` on a namespace that lost nothing.
+//! - **The fence witness (T27).** After the fence lands at slot P, the owner lists `trim/`.
+//!   `P < F_g`: P lies below a floor, so it was written once and is empty only because it was
+//!   deleted; the fence sits in a hole, which looks exactly like the log's end to the probe,
+//!   and recovery restarts. Otherwise nothing at P was ever deleted, the replay that reached
+//!   `P - 1` chained through history that is kept, and the owner serves (T7). A compactor that
+//!   checkpoints our own fence before the witness List raises the floor to at most P, never
+//!   above it.
+//! - **The failure witness (T28).** A replay failure that would close `Corrupt` (in the tail
+//!   probe, or while the slot rule absorbs a predecessor's segment during fencing) lists
+//!   `trim/` first (`Phase::CheckTrim`). The suspect of a `prev_hash` break between slots
+//!   `t - 1` and `t` is `t - 1` (the slot whose bytes `t` rejects: a stale owner's junk fence
+//!   in a hole at `F_g - 1`, noticed reading the kept `log/F_g`, suspects `F_g - 1`); of a
+//!   segment that does not decode, fails its CRC, names another namespace or slot, or breaks
+//!   epoch order, its own slot. An epoch above ours is still `Fenced`, not a failure.
+//! - **After a restart** the owner tries only checkpoints at or above the proving marker's
+//!   floor (the restart floor): older ones would replay back into the deleted range. If none
+//!   of them loads, it lists `trim/` again: a larger history marker means the floor moved past
+//!   them (T29, a restart with the new floor); the same marker means every checkpoint at or
+//!   above the floor is damaged, and it closes `Corrupt`.
 //!
-//! A summary at or above P may still be of our own fence. After a restart the owner therefore:
-//!
-//! - tries only checkpoints at or above the abandoned fence's slot, never older ones, whose
-//!   tail would lead back into the deleted range (and to our own junk fence);
-//! - loads a checkpoint of our own epoch only when it ends at the abandoned fence, by segment
-//!   and hash: then it is history ending at that fence, which was not junk after all;
-//! - when none of those loads, re-lists, as one more restart.
-//!
-//! A restart counts toward `max_recovery_restarts` unless its next load accepts the
-//! checkpoint ending at the fence it abandoned: then nothing was trimmed, and the restart is
-//! refunded (ruling R47), at most [`MAX_REFUNDS`] times per open, after which benign restarts
-//! count like any other. Once `max_recovery_restarts` counted restarts have been taken, the
-//! next closes `CloseReason::HistoryTrimmed`.
-//!
-//! **The break witness** (ruling R39). A stale owner's junk fence in a hole is read as history
-//! by another owner whose replay passes through the hole (its tail probe, or the slot rule
-//! absorbing it while fencing). The floor's own slot is never deleted, so the next real slot
-//! does not chain onto the junk: a `prev_hash` break. Before closing `Corrupt` on such a
-//! break, the owner lists `sum/`. A summary at or above the broken slot means a GC floor may
-//! stand there, so recovery restarts (T28, counted like the fence witness's T27), trying only
-//! checkpoints at or above that slot. Without one, the log itself is broken: `Corrupt`.
-use super::state::{BreakState, FenceState, LoadState, Phase, Purpose, ServingState};
+//! Every restart emits `Notice::RecoveryRestarted` with its suspect and marker, and counts
+//! toward `max_recovery_restarts`; once those are taken, the next closes
+//! `CloseReason::HistoryTrimmed`. Every restart after the first needs a strictly larger marker
+//! (the owner reads only at or above the previous floor, so every later suspect is at or
+//! above it), so the count is bounded by the GC passes that overtook this open. Damage costs
+//! at most one restart (the first attempt is unfiltered and may fall below the floor), then
+//! `Corrupt`, never `HistoryTrimmed`.
+use super::state::{FenceState, LoadState, Phase, Purpose, ServingState, TrimCheck};
 use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
 use crate::coverage::Transition;
 use crate::encoding::{classify_checkpoint, decode_segment_at, encode_segment, segment_hash};
 use crate::index::Index;
 use crate::keys;
+use crate::retention::largest_markers;
 use crate::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
 
 const EPOCH_MAGIC: &[u8; 4] = b"CDBE";
-
-/// The most benign restarts refunded per open (ruling R47). Each needs a compactor to
-/// checkpoint and summarise our newest fence before its witness List, so compactor progress
-/// bounds the loop; this backstop bounds it even with a very eager compactor.
-pub(super) const MAX_REFUNDS: u32 = 8;
 const EPOCH_VERSION: u8 = 1;
 
 /// The bytes of an `epoch/<e>` object: `"CDBE" | version u8 | instance id [u8; 16]`.
@@ -68,14 +62,19 @@ fn epoch_record(instance: InstanceId) -> Bytes {
 
 /// Why tail replay stopped short.
 enum Stop {
+    /// Not a failure of the log: closes at once (`Fenced`).
     Close(CloseReason),
-    /// A segment at this slot does not chain onto the one before: see `check_break`.
-    Break(SegNo, String),
+    /// A failure that would close `Corrupt`, suspecting this slot: see `check_trim`.
+    Fail(SegNo, String),
 }
 
-impl From<CloseReason> for Stop {
-    fn from(r: CloseReason) -> Stop {
-        Stop::Close(r)
+impl Stop {
+    /// `reason`, met at `slot`: a `Corrupt` is a failure suspecting `slot`.
+    fn at(slot: SegNo, reason: CloseReason) -> Stop {
+        match reason {
+            CloseReason::Corrupt(why) => Stop::Fail(slot, why),
+            other => Stop::Close(other),
+        }
     }
 }
 
@@ -128,7 +127,7 @@ impl Owner {
             (Purpose::ListCheckpoints, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
                     let found = self.listed_checkpoints(&keys);
-                    if found.is_empty() && self.restart_floor.is_none() {
+                    if found.is_empty() && self.restart_marker.is_none() {
                         self.coverage.record(Transition::T3);
                     }
                     self.load_from(found);
@@ -138,10 +137,7 @@ impl Owner {
                 if let Some(got) = self.take_read(purpose, request, r) {
                     let len = got.as_ref().map_or(0, |b| b.len() as u64);
                     match self.load_checkpoint(s, seq, got) {
-                        Ok((index, ours)) => {
-                            if ours {
-                                self.refund_restart();
-                            }
+                        Ok(index) => {
                             self.coverage.record(Transition::T3);
                             self.recovered.checkpoint = s.0;
                             self.recovered.checkpoint_bytes = len;
@@ -179,14 +175,9 @@ impl Owner {
                     self.on_witness(&keys);
                 }
             }
-            (Purpose::ListWitnessSummaries, StorageResponse::List(r)) => {
+            (Purpose::ListTrim, StorageResponse::List(r)) => {
                 if let Some(keys) = self.take_read(purpose, request, r) {
-                    self.on_witness_summaries(&keys);
-                }
-            }
-            (Purpose::ListBreakWitness, StorageResponse::List(r)) => {
-                if let Some(keys) = self.take_read(purpose, request, r) {
-                    self.on_break_witness(&keys);
+                    self.on_trim_listed(&keys);
                 }
             }
             // PutSegment and GetSlot go to the slot rule (resolve.rs) before this dispatch.
@@ -277,7 +268,7 @@ impl Owner {
 
     /// Starts loading from `found` (ascending), dropping those below the restart floor.
     fn load_from(&mut self, mut found: Vec<(SegNo, Seq)>) {
-        if let Some(floor) = self.restart_floor {
+        if let Some((floor, _)) = self.restart_marker {
             found.retain(|&(s, _)| s >= floor);
         }
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
@@ -289,15 +280,22 @@ impl Owner {
     }
 
     /// Gets the newest checkpoint not yet tried. With none left, replays from `log/1`; after a
-    /// restart, when that would lead back into deleted history, restarts again instead.
+    /// restart, when that would lead back into deleted history, checks the markers instead.
     fn try_next_checkpoint(&mut self) {
         let Phase::LoadCheckpoint(l) = &mut self.phase else {
             debug_assert!(false, "try_next_checkpoint outside LoadCheckpoint");
             return;
         };
         match l.remaining.pop() {
-            None if self.restart_floor.is_some() => self.restart(None),
-            None => self.start_probe(Index::empty()),
+            None => match self.restart_marker {
+                Some((floor, _)) => self.enter_check_trim(TrimCheck {
+                    suspect: floor,
+                    reason: format!("no checkpoint at or above segment {} loads", floor.0),
+                    close_as: Transition::T24,
+                    restart_as: Transition::T29,
+                }),
+                None => self.start_probe(Index::empty()),
+            },
             Some((s, seq)) => self.send(
                 Purpose::GetCheckpoint(s, seq),
                 StorageRequest::Get {
@@ -311,36 +309,15 @@ impl Owner {
     /// A checkpoint that is missing, does not decode, or does not match its key is `Bad`:
     /// recovery skips it. One that decodes and matches but whose epoch cannot be in history
     /// closes the owner, since that is a newer owner or a bug, not damage.
-    /// With the index, whether it is history ending at the fence a restart abandoned.
-    fn load_checkpoint(
-        &self,
-        s: SegNo,
-        seq: Seq,
-        got: Option<Bytes>,
-    ) -> Result<(Index, bool), CkptError> {
+    fn load_checkpoint(&self, s: SegNo, seq: Seq, got: Option<Bytes>) -> Result<Index, CkptError> {
         let kind = match got {
             None => SkipKind::Missing,
             Some(_) => SkipKind::Damaged,
         };
         let ck = classify_checkpoint(&self.ns, s, seq, got.as_deref())
             .map_err(|reason| CkptError::Bad(kind, reason))?;
-        // History ending at the fence a restart abandoned: a compactor checkpointed it.
-        let ours = self.abandoned == Some((ck.segment, ck.last_hash)) && ck.epoch == self.epoch;
-        if !ours {
-            self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
-        }
-        Ok((Index::from_checkpoint(&ck), ours))
-    }
-
-    /// The restart that abandoned our fence was benign: the checkpoint just loaded is history
-    /// ending at that fence, so nothing was trimmed. Up to [`MAX_REFUNDS`] such restarts per
-    /// open are given back; the fence is consumed, so it cannot be matched twice.
-    fn refund_restart(&mut self) {
-        self.abandoned = None;
-        if self.refunds < MAX_REFUNDS {
-            self.refunds += 1;
-            self.restarts = self.restarts.saturating_sub(1);
-        }
+        self.check_epoch(ck.epoch).map_err(CkptError::Close)?;
+        Ok(Index::from_checkpoint(&ck))
     }
 
     /// A history epoch above ours means a newer owner exists. Ours cannot appear in history:
@@ -398,8 +375,8 @@ impl Owner {
         match self.drain_probe_buffer() {
             Ok(()) => {}
             Err(Stop::Close(reason)) => return self.close_as(Transition::T6, reason),
-            Err(Stop::Break(slot, reason)) => {
-                return self.check_break(slot, reason, Transition::T6)
+            Err(Stop::Fail(suspect, reason)) => {
+                return self.check_trim(suspect, reason, Transition::T6)
             }
         }
         let next_replay = self.next_replay();
@@ -434,16 +411,19 @@ impl Owner {
     }
 
     /// Applies the segment at `next_replay` to the index, checking epoch order and the chain.
-    /// A segment that does not chain onto the last one replayed is a `Stop::Break`.
+    /// A segment that fails a check is a `Stop::Fail` suspecting its slot; one that does not
+    /// chain onto the last one replayed suspects the slot before it (see the module docs).
     fn replay_slot(&mut self, slot: u64, bytes: &[u8]) -> Result<(), Stop> {
-        let seg = self.decode_slot(slot, bytes)?;
-        self.check_epoch(seg.header.epoch)?;
+        let at = SegNo(slot);
+        let seg = self.decode_slot(slot, bytes).map_err(|r| Stop::at(at, r))?;
+        self.check_epoch(seg.header.epoch)
+            .map_err(|r| Stop::at(at, r))?;
         if let Some(reason) = self.hash_break(&seg) {
-            return Err(Stop::Break(SegNo(slot), reason));
+            return Err(Stop::Fail(SegNo(slot.saturating_sub(1)), reason));
         }
         self.index
             .apply_chained(&seg, segment_hash(bytes))
-            .map_err(|e| corrupt(e.reason))?;
+            .map_err(|e| Stop::Fail(at, e.reason))?;
         self.recovered.tail_bytes += bytes.len() as u64;
         self.backoff.reset();
         self.coverage.record(Transition::T4);
@@ -508,66 +488,48 @@ impl Owner {
             return self.serve_on_fence();
         }
         self.enter(Phase::CheckFence(f));
+        self.list_trim(Purpose::ListWitness);
+    }
+
+    fn list_trim(&mut self, purpose: Purpose) {
         self.send(
-            Purpose::ListWitness,
+            purpose,
             StorageRequest::List {
-                prefix: keys::ckpt_prefix(&self.ns),
+                prefix: keys::trim_prefix(&self.ns),
             },
         );
     }
 
-    /// The witness's `ckpt/` listing. No checkpoint at or above our fence's slot: the fence
-    /// stands. Otherwise ask whether one of those is eligible (summarised).
+    /// The fence witness's `trim/` listing: the fence's slot below the largest history marker's
+    /// floor means it sits in deleted history, so recovery restarts (T27); otherwise the fence
+    /// stands.
     fn on_witness(&mut self, listed: &[crate::storage::Key]) {
         let Phase::CheckFence(f) = &self.phase else {
             return;
         };
         let slot = f.slot;
-        let found = self.listed_checkpoints(listed);
-        if found.iter().any(|&(s, _)| s >= slot) {
-            self.send(
-                Purpose::ListWitnessSummaries,
-                StorageRequest::List {
-                    prefix: keys::sum_prefix(&self.ns),
-                },
-            );
-        } else {
-            self.serve_on_fence();
+        match largest_markers(listed).history {
+            Some(marker) if slot < marker.0 => self.restart(Transition::T27, slot, marker),
+            _ => self.serve_on_fence(),
         }
     }
 
-    /// The witness's `sum/` listing: a summary at or above our fence's slot means history may
-    /// have been deleted there, so recovery restarts (T27); none lets the fence stand.
-    fn on_witness_summaries(&mut self, listed: &[crate::storage::Key]) {
-        let Phase::CheckFence(f) = &self.phase else {
-            return;
-        };
-        let (slot, hash) = (f.slot, f.hash);
-        if listed
-            .iter()
-            .filter_map(keys::parse_sum)
-            .any(|(s, _)| s >= slot)
-        {
-            self.abandoned = Some((slot, hash));
-            self.raise_restart_floor(slot);
-            self.restart(Some(Transition::T27));
-        } else {
-            self.serve_on_fence();
-        }
-    }
-
-    /// Restarts recovery at `LoadCheckpoint` with a fresh List (`witnessed`: on a witness's
-    /// word, counted as that transition, T27 for the fence witness and T28 for the break
-    /// witness; `None` after the checkpoints at or above the restart floor all failed); or,
-    /// with `max_recovery_restarts` taken, closes `HistoryTrimmed`.
-    fn restart(&mut self, witnessed: Option<Transition>) {
+    /// Restarts recovery at `LoadCheckpoint` with a fresh List, proven by `marker` above
+    /// `suspect` and counted as `cause`; or, with `max_recovery_restarts` taken, closes
+    /// `HistoryTrimmed`.
+    fn restart(&mut self, cause: Transition, suspect: SegNo, marker: (SegNo, Seq)) {
         if self.restarts >= self.config.max_recovery_restarts {
             return self.close(CloseReason::HistoryTrimmed);
         }
         self.restarts += 1;
-        if let Some(t) = witnessed {
-            self.coverage.record(t);
-        }
+        self.coverage.record(cause);
+        self.restart_marker = Some(self.restart_marker.map_or(marker, |m| m.max(marker)));
+        self.outbox
+            .push_back(Output::Notice(Notice::RecoveryRestarted {
+                cause,
+                suspect,
+                marker,
+            }));
         // The compactor's seed describes the final pass only.
         self.recovered.checkpoint = 0;
         self.recovered.checkpoint_bytes = 0;
@@ -587,53 +549,43 @@ impl Owner {
             .then(|| format!("prev_hash mismatch at segment {}", seg.header.segment.0))
     }
 
-    /// Replay met a broken hash chain at `slot`. Before closing `Corrupt` (counted as `t`),
-    /// list `sum/`: see [`Phase::CheckBreak`] and the module docs.
-    pub(super) fn check_break(&mut self, slot: SegNo, reason: String, t: Transition) {
+    /// A replay failure suspecting `suspect`: before closing `Corrupt` (counted as `close_as`),
+    /// the failure witness lists `trim/` (see the module docs).
+    pub(super) fn check_trim(&mut self, suspect: SegNo, reason: String, close_as: Transition) {
         #[cfg(feature = "mutation-testing")]
         if crate::mutation::on(crate::mutation::Mutation::BreakClosesCorrupt) {
-            return self.close_as(t, corrupt(reason));
+            return self.close_as(close_as, corrupt(reason));
         }
-        self.enter(Phase::CheckBreak(BreakState {
-            slot,
+        self.enter_check_trim(TrimCheck {
+            suspect,
             reason,
-            close_as: t,
-        }));
-        self.send(
-            Purpose::ListBreakWitness,
-            StorageRequest::List {
-                prefix: keys::sum_prefix(&self.ns),
-            },
-        );
+            close_as,
+            restart_as: Transition::T28,
+        });
     }
 
-    /// The break witness's `sum/` listing. A summary at or above the broken slot: a GC floor
-    /// may stand there, so the segments replayed before the break may include a stale owner's
-    /// junk fence in a hole below it; restart and try only checkpoints at or above the slot
-    /// (T28, counted against `max_recovery_restarts`). None: the log itself is broken, and
-    /// the owner closes `Corrupt` as it always did.
-    fn on_break_witness(&mut self, listed: &[crate::storage::Key]) {
-        let Phase::CheckBreak(b) = &self.phase else {
+    fn enter_check_trim(&mut self, check: TrimCheck) {
+        self.enter(Phase::CheckTrim(check));
+        self.list_trim(Purpose::ListTrim);
+    }
+
+    /// The failure witness's `trim/` listing: the suspect below the largest history marker's
+    /// floor restarts recovery; otherwise the failure is damage, and the owner closes.
+    fn on_trim_listed(&mut self, listed: &[crate::storage::Key]) {
+        let Phase::CheckTrim(c) = &self.phase else {
             return;
         };
-        let (slot, reason, t) = (b.slot, b.reason.clone(), b.close_as);
-        if listed
-            .iter()
-            .filter_map(keys::parse_sum)
-            .any(|(s, _)| s >= slot)
-        {
-            self.raise_restart_floor(slot);
-            self.restart(Some(Transition::T28));
-        } else {
-            self.close_as(t, corrupt(reason));
+        let (suspect, restart_as, close_as) = (c.suspect, c.restart_as, c.close_as);
+        match largest_markers(listed).history {
+            Some(marker) if suspect < marker.0 => self.restart(restart_as, suspect, marker),
+            _ => {
+                let reason = c.reason.clone();
+                self.close_as(close_as, corrupt(reason))
+            }
         }
     }
 
-    fn raise_restart_floor(&mut self, slot: SegNo) {
-        self.restart_floor = Some(self.restart_floor.map_or(slot, |f| f.max(slot)));
-    }
-
-    /// The witness shows no checkpoint at or above our fence: apply it and start serving.
+    /// The witness shows no marker above our fence: apply it and start serving.
     fn serve_on_fence(&mut self) {
         let Phase::CheckFence(f) = &self.phase else {
             return;

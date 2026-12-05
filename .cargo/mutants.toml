@@ -89,9 +89,10 @@ exclude_re = [
   '^crates/core/src/compactor/gc\.rs:\d+:\d+: replace && with \|\| in Compactor::on_gc_summary$',
   # `Purpose::is_gc` decides which requests and timers `end_gc` drops. With `false` it drops
   # none, but none of GC's is left by then: a pass plans only once its last summary Get has
-  # answered and finishes only once its last delete has, and a GC request answered
-  # `Transient` is re-sent from its timer before that. (`true`, which would drop the resident
-  # index's reads too, is caught by `gc_pass_keeps_the_resident_index_reads`.) Equivalent.
+  # answered, deletes only once its marker put has, and finishes only once its last delete
+  # has, and a GC request answered `Transient` is re-sent from its timer before that. (`true`,
+  # which would drop the resident index's reads too, is caught by
+  # `gc_pass_keeps_the_resident_index_reads`.) Equivalent.
   '^crates/core/src/compactor/state\.rs:\d+:\d+: replace Purpose::is_gc -> bool with false$',
   # `Compactor::on_existing` takes stored bytes equal to ours as present at once
   # (`Some(b) if *b == w.bytes`). With `false`, those bytes go to `classify_checkpoint`,

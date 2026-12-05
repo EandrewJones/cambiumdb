@@ -12,9 +12,15 @@
 //! at F + 1, where no checkpoint at or above its fence witnesses the hole. With `log/F` kept, a
 //! hole is always strictly below a checkpoint, so any fence in one, and any fence built on a replay
 //! through one, is witnessed. Strictly below the floor's checkpoint it deletes checkpoints and
-//! summaries, each checkpoint before its summary. Nothing outside the namespace's `log/`, `blob/`,
-//! `ckpt/` and `sum/` is ever planned, so `epoch/` objects are never deleted.
-use crate::keys;
+//! summaries, each checkpoint before its summary, and last the `trim/` markers of the checkpoints
+//! it deleted (spec section 3.6.4). Nothing outside the namespace's `log/`, `blob/`, `ckpt/`,
+//! `sum/` and `trim/` is ever planned, so `epoch/` objects are never deleted.
+//!
+//! **Trim markers** (spec section 3.6). The compactor puts the history marker `trim/F-q` of the
+//! floor it chose, and has it confirmed, before it sends any delete of a plan. A plan never
+//! deletes a marker at or above its own floor, so the largest marker of each kind is never
+//! deleted. [`largest_markers`] reads a `trim/` listing as readers and recovery do.
+use crate::keys::{self, MarkerKind};
 use crate::storage::Key;
 use crate::types::{CheckpointSummary, Namespace, SegNo, Seq};
 use std::collections::BTreeSet;
@@ -24,6 +30,48 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LogRetention {
     pub keep_checkpoints: u32,
+}
+
+/// The largest marker of each kind in one `trim/` listing, as `(segment, last_seq)` pairs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Markers {
+    /// G: the largest history marker, the floor of the highest GC pass that confirmed one.
+    pub history: Option<(SegNo, Seq)>,
+    /// K: the largest checkpoint marker, the highest cut of a thinning with log retention off.
+    pub checkpoint: Option<(SegNo, Seq)>,
+}
+
+/// The maximum parsed pair of each kind in `listed`. Order-independent (S3 Express lists
+/// unordered); keys that are not markers are ignored.
+pub fn largest_markers(listed: &[Key]) -> Markers {
+    let mut out = Markers::default();
+    for (s, q, kind) in listed.iter().filter_map(keys::parse_trim) {
+        let slot = match kind {
+            MarkerKind::History => &mut out.history,
+            MarkerKind::Checkpoint => &mut out.checkpoint,
+        };
+        *slot = (*slot).max(Some((s, q)));
+    }
+    out
+}
+
+/// The listed markers of either kind strictly below `floor`, in key order.
+fn markers_below(ns: &Namespace, listed: &[Key], floor: (SegNo, Seq)) -> BTreeSet<Key> {
+    let prefix = keys::trim_prefix(ns);
+    listed
+        .iter()
+        .filter(|k| k.as_str().starts_with(prefix.as_str()))
+        .filter(|k| keys::parse_trim(k).is_some_and(|(s, q, _)| (s, q) < floor))
+        .cloned()
+        .collect()
+}
+
+/// Both markers of each checkpoint in `deleted`, ascending: deleting a missing one is free.
+fn markers_of(ns: &Namespace, deleted: impl IntoIterator<Item = (SegNo, Seq)>) -> Vec<Key> {
+    deleted
+        .into_iter()
+        .flat_map(|(s, q)| [keys::trim(ns, s, q), keys::trim_ckpt(ns, s, q)])
+        .collect()
 }
 
 /// The listed checkpoints that have a summary, newest first: the eligible ones, given that
@@ -123,7 +171,8 @@ impl Keep {
 /// Steady state: slots in `[prev_floor, floor)` by number (the previous floor's own slot was
 /// kept while it was the floor; this floor's is kept now), blobs from summaries'
 /// `blobs_written` in `(prev_floor, floor]`, then checkpoints and summaries below the floor
-/// (checkpoint before its summary).
+/// (checkpoint before its summary), then both `trim/` markers of each checkpoint it deletes
+/// (spec section 3.6.4: the previous floor's marker goes this way, with no listing).
 ///
 /// `written` are the summaries whose `blobs_written` cover the range (the floor's own is read
 /// too). Blobs orphaned by owners that lost their slot are in no summary; the sweep finds them.
@@ -184,6 +233,11 @@ pub fn plan_range(
                 .map(|c| (c, true)),
         )
         .collect();
+    let deleted_ckpts: Vec<(SegNo, Seq)> = old
+        .iter()
+        .filter(|(_, is_sum)| !is_sum)
+        .map(|(c, _)| *c)
+        .collect();
     delete.extend(old.into_iter().map(|((s, q), is_sum)| {
         if is_sum {
             keys::sum(ns, s, q)
@@ -191,20 +245,24 @@ pub fn plan_range(
             keys::ckpt(ns, s, q)
         }
     }));
+    delete.extend(markers_of(ns, deleted_ckpts));
     keep.plan(delete, floor)
 }
 
 /// Sweep: every log slot listed below the floor, and every blob listed at or below it, that is
-/// neither pinned nor an epoch start.
+/// neither pinned nor an epoch start; then every listed marker of either kind strictly below
+/// the floor's `(segment, last_seq)` (never the pass's own, nor a racing pass's higher one).
 ///
 /// `listed_log` and `listed_blobs` are what Lists of [`prefixes_at_or_below`] on `log/` and
-/// `blob/` returned. Log slots come first, then blobs, each ascending. Listed keys that are
-/// not this namespace's log slots or blobs are ignored.
+/// `blob/` returned, `listed_trim` a List of `trim/`. Log slots come first, then blobs, each
+/// ascending, then the markers. Listed keys that are not this namespace's log slots, blobs or
+/// markers are ignored.
 pub fn plan_sweep(
     ns: &Namespace,
     floor: &CheckpointSummary,
     listed_log: &[Key],
     listed_blobs: &[Key],
+    listed_trim: &[Key],
 ) -> GcPlan {
     let keep = Keep::new(floor);
     let log_prefix = keys::log_prefix(ns);
@@ -224,6 +282,11 @@ pub fn plan_sweep(
         .collect();
     let mut delete: Vec<Key> = slots.into_iter().map(|s| keys::log(ns, s)).collect();
     delete.extend(blobs.iter().map(|(s, h)| keys::blob(ns, *s, h)));
+    delete.extend(markers_below(
+        ns,
+        listed_trim,
+        (floor.segment, floor.last_seq),
+    ));
     keep.plan(delete, floor)
 }
 

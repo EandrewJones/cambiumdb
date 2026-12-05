@@ -22,9 +22,11 @@
 //!   idle, and the tail reaches past every checkpoint known to exist, it emits `WantGrant`.
 //! - **Writing** (module `write`) follows a build that finds the trigger due: encode, verify
 //!   the encoding, List `ckpt/` (reload instead if one at or above ours exists), put, read
-//!   back, put the summary, thin, then `Released`.
+//!   back, put the summary, thin (log retention off only, after a checkpoint marker), then
+//!   `Released`.
 //! - **Garbage collection** (module `gc`) follows a finished write when `log_retention` is
-//!   set: choose a summary-witnessed floor and delete what is below it.
+//!   set: choose a summary-witnessed floor, confirm its trim marker, and delete what is below
+//!   it.
 //! - **Errors.** Storage errors retry with backoff; `Permanent` closes the compactor, handing
 //!   back a held grant first. An encoding that does not decode to itself closes it `Corrupt`.
 //!   A segment that fails its checks, or a slot a notice named that turns out empty, emits

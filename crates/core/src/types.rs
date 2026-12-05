@@ -422,10 +422,10 @@ pub struct OwnerConfig {
     ///
     /// Trades: tolerance for fast client clocks against how long a wild id is held.
     pub max_future_ms: u64,
-    /// How many times recovery restarts when its fence witness (a `ckpt/` List after the
-    /// fence lands) shows that log history it read was deleted, before closing
-    /// `CloseReason::HistoryTrimmed`. A restart whose next load accepts the checkpoint ending
-    /// at the fence it abandoned was benign and is not counted, up to 8 per open.
+    /// How many times recovery restarts because log history it read was deleted under it,
+    /// before closing `CloseReason::HistoryTrimmed`. Each restart is proven by a `trim/` marker
+    /// whose floor lies above the failure (spec section 3.6.7), and each after the first needs
+    /// a larger one, so the count is bounded by the GC passes that overtake one open.
     ///
     /// Unit: count. Default: 3. Safe range: 1 to 10.
     ///

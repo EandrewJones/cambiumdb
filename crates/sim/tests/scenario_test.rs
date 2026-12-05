@@ -183,7 +183,7 @@ fn phase_names_are_triggerable() {
             }
         }
     }
-    // `check_break` (the break witness) needs a stale owner replaying another's junk fence in a
+    // `check_trim` (the failure witness) needs a stale owner replaying another's junk fence in a
     // GC hole: the corpus genome kept for it.
     let genome = include_str!("../corpus/0015.genome");
     let json = serde_json::json!({"schema": 1, "run": {"genome": genome}});
