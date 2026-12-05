@@ -102,11 +102,39 @@ impl Storage for Split {
         self.rec.execute_as(self.name, req).await
     }
 
-    fn independent_client(&self) -> Option<Arc<dyn Storage>> {
-        Some(Arc::new(Split {
+    fn independent_client(&self) -> Result<Option<Arc<dyn Storage>>, String> {
+        Ok(Some(Arc::new(Split {
             rec: self.rec.clone(),
             name: "independent",
-        }))
+        })))
+    }
+}
+
+/// A client that needs an independent second one but cannot build it.
+struct Unbuildable(Arc<Recording>);
+
+#[async_trait::async_trait]
+impl Storage for Unbuildable {
+    async fn execute(&self, req: StorageRequest) -> StorageResponse {
+        self.0.execute(req).await
+    }
+
+    fn independent_client(&self) -> Result<Option<Arc<dyn Storage>>, String> {
+        Err("no second client today".into())
+    }
+}
+
+/// A `tracing` writer into a shared buffer.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -527,6 +555,41 @@ async fn workers_use_an_independent_client() {
         let by_worker = s.thread.starts_with("cambiumdb-compactor");
         assert_eq!(by_worker, s.client == "independent", "{s:?}");
     }
+}
+
+/// A second client that fails to build is logged, and the workers fall back to the shared
+/// one: compaction still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unbuildable_independent_client_warns_and_shares() {
+    let rec = Arc::new(Recording::default());
+    let log = Captured::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let engine = tracing::subscriber::with_default(subscriber, || {
+        Engine::with_config(
+            Arc::new(Unbuildable(rec.clone())),
+            EngineConfig {
+                compactor: Some(every_segment(2)),
+                ..EngineConfig::default()
+            },
+        )
+    });
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("WARN"), "{text}");
+    assert!(text.contains("no second client today"), "{text}");
+
+    let h = engine.open("unbuildable").await.unwrap();
+    for i in 0..3 {
+        h.submit(put("a", &i.to_string())).await.unwrap();
+    }
+    let name = ns("unbuildable");
+    wait_for(30, "a checkpoint", async || {
+        !rec.keys(keys::sum_prefix(&name)).await.is_empty()
+    })
+    .await;
 }
 
 /// Opening a namespace whose tail is below the trigger costs one recovery, not two: the

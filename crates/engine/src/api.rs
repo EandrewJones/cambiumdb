@@ -1,11 +1,11 @@
 //! The public Rust API (spec section 5.6): open a namespace, submit ops, read committed state,
 //! build read-tracking transactions, look up outcomes and load past snapshots.
 //!
-//! Each open namespace runs one `Owner` in its own driver task, shared by every handle the
-//! engine gives out for it, and one compactor on the engine's compaction pool (`compaction`),
-//! which the owner's driver feeds every committed segment. Reads take the entry from the owner's index and fetch its bytes from
-//! storage through the engine's shared content cache. Every object the cache holds is written
-//! once (put-if-absent), so cached bytes never go stale.
+//! Each open namespace runs one `Owner` in its own driver task, shared by every handle the engine
+//! gives out for it, and one compactor on the engine's compaction pool (`compaction`), which the
+//! owner's driver feeds every committed segment. Reads take the entry from the owner's index and
+//! fetch its bytes from storage through the engine's shared content cache. Every object the cache
+//! holds is written once (put-if-absent), so cached bytes never go stale.
 use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
@@ -438,14 +438,13 @@ impl Fetcher {
                 listed = relisted;
                 continue;
             }
-            return Err(self.trimmed_or(seq, &relisted, err).await);
+            return Err(self.trimmed_or(seq, err).await);
         }
-        let relisted = self.list_checkpoints().await?;
         let err = ReadError::Corrupt(format!(
             "state at seq {} kept moving under {READ_ATTEMPTS} attempts",
             seq.0
         ));
-        Err(self.trimmed_or(seq, &relisted, err).await)
+        Err(self.trimmed_or(seq, err).await)
     }
 
     async fn replay_to(&self, listed: &[(SegNo, Seq)], seq: Seq) -> Result<Index, ReadError> {
@@ -482,17 +481,22 @@ impl Fetcher {
         Ok(index)
     }
 
-    /// A read at `seq` met a missing object or failed check (`err`): `Trimmed` if a re-list
-    /// shows the floor has passed `seq`, else `err` (spec section 3.5).
+    /// A read at `seq` met a missing object or failed check (`err`): `Trimmed` if a `sum/`
+    /// List shows the floor has passed `seq`, else `err` (spec section 3.5).
     ///
-    /// The floor, as a reader can see it: the `keep_checkpoints`-th newest listed checkpoint
-    /// whose summary is listed too. GC's floor is the same choice over the checkpoints whose
-    /// summaries it verified, a subset of these, so this estimate is at or above the floor
-    /// that trimmed anything. GC deletes only what no state at or above its floor needs, so a
-    /// read at or above the estimate that fails met damage, reported as such; below it, the
-    /// failure is the trim. (Damage below the floor reads as `Trimmed`: that history is gone
-    /// either way.)
-    async fn trimmed_or(&self, seq: Seq, ckpts: &[(SegNo, Seq)], err: ReadError) -> ReadError {
+    /// The floor, as a reader can see it: the checkpoint of the `keep_checkpoints`-th newest
+    /// listed summary. A summary is put only after its checkpoint's read-back, so the listed
+    /// summaries are a superset of GC's eligible set, and the extra ones (orphans whose
+    /// checkpoint a pass deleted first) are older than the newest `keep`. This estimate is
+    /// therefore at or above the floor that trimmed anything. GC deletes only what no state at
+    /// or above its floor needs, so a read at or above the estimate that fails met damage,
+    /// reported as such; below it, the failure is the trim. (Damage below the floor reads as
+    /// `Trimmed`: that history is gone either way.) One List, so a GC pass between two Lists
+    /// cannot leave the estimate short.
+    ///
+    /// The estimate uses this engine's own `keep_checkpoints`: every engine opening a
+    /// namespace should configure the same `log_retention` (docs/operations.md).
+    async fn trimmed_or(&self, seq: Seq, err: ReadError) -> ReadError {
         let Some(keep) = self.retention_keep else {
             return err;
         };
@@ -502,12 +506,7 @@ impl Fetcher {
         let sums: std::collections::BTreeSet<(SegNo, Seq)> =
             sums.iter().filter_map(keys::parse_sum).collect();
         let keep = usize::try_from(keep.max(1)).unwrap_or(usize::MAX);
-        let floor = ckpts
-            .iter()
-            .rev()
-            .filter(|c| sums.contains(c))
-            .nth(keep - 1);
-        match floor {
+        match sums.iter().rev().nth(keep - 1) {
             Some(&(_, oldest)) if seq < oldest => ReadError::Trimmed { oldest },
             _ => err,
         }
@@ -516,10 +515,7 @@ impl Fetcher {
     /// A snapshot's read at `seq`: its value, or `Trimmed` when retention deleted it.
     async fn value_at(&self, seq: Seq, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
         match self.value(entry).await {
-            Err(err @ ReadError::Corrupt(_)) if self.retention_keep.is_some() => {
-                let ckpts = self.list_checkpoints().await?;
-                Err(self.trimmed_or(seq, &ckpts, err).await)
-            }
+            Err(err @ ReadError::Corrupt(_)) => Err(self.trimmed_or(seq, err).await),
             other => other,
         }
     }
@@ -673,7 +669,7 @@ struct Opener {
     storage: Arc<dyn Storage>,
     owner: OwnerConfig,
     compactor: Option<CompactorConfig>,
-    /// `Some` exactly when `compactor` is.
+    /// `Some` exactly when `compactor` is and the config is valid.
     pool: Option<CompactionPool>,
     idle_close_after: Option<Duration>,
     cache: Arc<Mutex<ContentCache>>,
@@ -752,10 +748,10 @@ impl Engine {
 
     /// An engine with `config`. Starts the compaction worker threads, if any. An invalid
     /// `config` ([`EngineConfig::validate`]) builds an engine whose every `open` fails
-    /// `OpenError::InvalidConfig`.
+    /// `OpenError::InvalidConfig`, and starts no threads.
     pub fn with_config(storage: Arc<dyn Storage>, config: EngineConfig) -> Engine {
         let invalid = config.validate().err();
-        let pool = config.compactor.map(|_| {
+        let pool = config.compactor.filter(|_| invalid.is_none()).map(|_| {
             CompactionPool::new(
                 config.compactor_workers,
                 config.compactor_memory_bytes,
@@ -892,7 +888,8 @@ impl OpBuilder {
         self
     }
 
-    /// Use this id instead of the random one, to resubmit safely across processes.
+    /// Use this id instead of the fresh time-stamped one (`OpId::new`), to resubmit safely
+    /// across processes.
     pub fn op_id(mut self, id: OpId) -> OpBuilder {
         self.op_id = id;
         self
@@ -1282,7 +1279,8 @@ impl Txn<'_> {
     }
 
     /// Submits the op, like `NamespaceHandle::submit`: an op with no updates is
-    /// `SubmitError::Invalid` and nothing is sent.
+    /// `SubmitError::Invalid` and nothing is sent. Its id is always a fresh `new_op_id`, never
+    /// caller-supplied, so it skips `NamespaceHandle::submit`'s future-stamp check.
     pub async fn commit(self) -> Result<Outcome, SubmitError> {
         self.op.validate().map_err(SubmitError::Invalid)?;
         self.ns.submit_op(self.op).await

@@ -275,9 +275,9 @@ impl S3Storage {
 #[async_trait::async_trait]
 impl Storage for S3Storage {
     /// A second `S3Storage` from the same config: its own HTTP client and connection pool.
-    fn independent_client(&self) -> Option<std::sync::Arc<dyn Storage>> {
-        let s = S3Storage::new(self.cfg.clone()).ok()?;
-        Some(std::sync::Arc::new(s))
+    fn independent_client(&self) -> Result<Option<std::sync::Arc<dyn Storage>>, String> {
+        let s = S3Storage::new(self.cfg.clone()).map_err(|e| format!("{e:?}"))?;
+        Ok(Some(std::sync::Arc::new(s)))
     }
 
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
@@ -329,8 +329,11 @@ mod tests {
             request_timeout: Duration::from_secs(1),
         })
         .unwrap();
-        assert!(s.independent_client().is_some());
-        assert!(crate::MemoryStorage::new().independent_client().is_none());
+        assert!(matches!(s.independent_client(), Ok(Some(_))));
+        assert!(matches!(
+            crate::MemoryStorage::new().independent_client(),
+            Ok(None)
+        ));
     }
 
     #[test]

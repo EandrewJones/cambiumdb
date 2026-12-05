@@ -19,7 +19,8 @@
 //!   handle's channel.
 //! - **Storage.** The workers use their own client (`Storage::independent_client`, a second
 //!   S3 connection pool), so the owner's requests never ride a connection that a worker's
-//!   runtime drives while it is busy building.
+//!   runtime drives while it is busy building. If that client cannot be built, the pool logs
+//!   a warning and shares the owner's.
 //! - **Lifetime.** A compactor stops when its handle is dropped or stopped (the owner's driver
 //!   owns the handle, so the compactor stops with the owner). A stopped or closed compactor
 //!   gives back its grant and leaves the queue.
@@ -271,7 +272,17 @@ impl CompactionPool {
         // Worker threads get their own client; on the caller's runtime the owner's will do.
         let storage = match workers.is_empty() {
             true => storage,
-            false => storage.independent_client().unwrap_or(storage),
+            false => match storage.independent_client() {
+                Ok(independent) => independent.unwrap_or(storage),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "no independent storage client for the compaction workers; \
+                         sharing the owner's"
+                    );
+                    storage
+                }
+            },
         };
         CompactionPool {
             shared: Arc::new(Shared {

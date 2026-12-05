@@ -475,6 +475,12 @@ struct CountingStorage {
 
 #[async_trait::async_trait]
 impl Storage for CountingStorage {
+    /// The inner client's, uncounted: cold-start reports the owner's recovery reads, and a
+    /// seeded compactor reads nothing at open.
+    fn independent_client(&self) -> Result<Option<Arc<dyn Storage>>, String> {
+        self.inner.independent_client()
+    }
+
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
         let key = match &req {
             StorageRequest::Get { key, .. } => Some(key.as_str().to_string()),

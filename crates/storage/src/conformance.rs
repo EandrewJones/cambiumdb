@@ -59,7 +59,7 @@ impl Storage for Arc<dyn Storage> {
 
     // Method lookup on an `Arc<dyn Storage>` finds this impl first: forward, or the default
     // would hide the backend's own client.
-    fn independent_client(&self) -> Option<Arc<dyn Storage>> {
+    fn independent_client(&self) -> Result<Option<Arc<dyn Storage>>, String> {
         (**self).independent_client()
     }
 }

@@ -26,6 +26,9 @@ struct TestStorage {
     slow_log_puts: AtomicBool,
     corrupt_keys: Mutex<BTreeSet<String>>,
     replaced: Mutex<BTreeMap<String, Bytes>>,
+    /// Requests run against the store just before the next List of a `sum/` prefix (a GC pass
+    /// racing a reader).
+    before_sum_list: Mutex<Option<Vec<StorageRequest>>>,
 }
 
 impl TestStorage {
@@ -72,6 +75,12 @@ impl Storage for TestStorage {
                 if key.as_str().contains("/log/") && self.slow_log_puts.load(Ordering::SeqCst) =>
             {
                 tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            StorageRequest::List { prefix } if prefix.as_str().ends_with("/sum/") => {
+                let racing = self.before_sum_list.lock().unwrap().take();
+                for r in racing.into_iter().flatten() {
+                    self.inner.execute(r).await;
+                }
             }
             _ => {}
         }
@@ -1202,6 +1211,60 @@ async fn missing_slot_at_floor_is_corrupt_not_trimmed() {
         ns.state_at(seqs[0]).await,
         Err(ReadError::Trimmed { oldest }) if oldest == floor_seq
     ));
+}
+
+/// A GC pass between the reader's `ckpt/` re-list and its `sum/` List (a new checkpoint and
+/// summary put, the old floor's deleted) still reads as trimming: the floor is estimated from
+/// the `sum/` listing alone.
+#[tokio::test]
+async fn gc_between_reader_lists_still_trimmed() {
+    let (engine, storage) = engine_retaining(2);
+    let ns = engine_open(&engine, "racing").await;
+    let seqs = put_a(&ns, 0..8).await;
+    let name = Namespace::new("racing").unwrap();
+    let settled = || async {
+        let ckpts = list(&storage.inner, keys::ckpt_prefix(&name)).await;
+        let sums = list(&storage.inner, keys::sum_prefix(&name)).await;
+        ckpts.len() == 2
+            && sums.len() == 2
+            && ckpts[1] == keys::ckpt(&name, SegNo(9), seqs[7]).as_str()
+    };
+    let mut waited = 0;
+    while !settled().await {
+        waited += 1;
+        assert!(waited < 1000, "checkpoints never settled at 8 and 9");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_trimmed(&storage, "racing", 7).await;
+    // The racing pass: a checkpoint at 10 and its summary land, and the floor moves from 8 to
+    // 9, deleting ckpt/8 and sum/8. Only listed, never read, so any bytes do.
+    let next = Seq(seqs[7].0 + 1);
+    let put = |key| StorageRequest::PutIfAbsent {
+        key,
+        bytes: Bytes::from_static(b"x"),
+    };
+    let delete = |key| StorageRequest::Delete { key };
+    *storage.before_sum_list.lock().unwrap() = Some(vec![
+        put(keys::ckpt(&name, SegNo(10), next)),
+        put(keys::sum(&name, SegNo(10), next)),
+        delete(keys::ckpt(&name, SegNo(8), seqs[6])),
+        delete(keys::sum(&name, SegNo(8), seqs[6])),
+    ]);
+    match ns.state_at(seqs[0]).await {
+        Err(ReadError::Trimmed { oldest }) => assert_eq!(oldest, seqs[7]),
+        Err(e) => panic!("expected Trimmed, got {e:?}"),
+        Ok(_) => panic!("expected Trimmed, got a snapshot"),
+    }
+    assert!(storage.before_sum_list.lock().unwrap().is_none(), "raced");
+}
+
+/// An invalid config starts no compaction workers: every open fails anyway.
+#[tokio::test]
+async fn invalid_config_starts_no_pool() {
+    let (engine, _) = engine_retaining(0);
+    assert!(engine.compaction_stats().is_none());
+    let (engine, _) = engine_retaining(1);
+    assert!(engine.compaction_stats().is_some());
 }
 
 #[tokio::test]
