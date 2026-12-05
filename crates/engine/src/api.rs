@@ -9,10 +9,9 @@
 use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
-use cambiumdb_core::encoding::{classify_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::{fetch_for, Index};
-use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Owner};
+use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader, ValueRead};
 use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use cambiumdb_storage::Storage;
@@ -36,7 +35,8 @@ const CAPTURE_READS: bool = true;
 pub const DEFAULT_CACHE_BYTES: u64 = 256 << 20;
 
 /// Attempts per storage read (Get or List) on the API read path, retrying `Transient` (and
-/// `Ambiguous`, which is harmless for a read) with the owner config's backoff timings.
+/// `Ambiguous`, which is harmless for a read) with the owner config's backoff timings. (Not
+/// core's `reader::READ_ATTEMPTS`, the attempts of one `state_at`, though both are 3.)
 const READ_ATTEMPTS: u32 = 3;
 
 /// How often `open` re-checks the owner's phase while it recovers: starts here, doubles, caps.
@@ -106,6 +106,10 @@ pub enum SubmitError {
     Closed(Closed),
 }
 
+/// Why a read failed. A failed read is classified by the `trim/` markers that log retention
+/// writes before it deletes anything (spec section 3.6.6), never by this engine's own
+/// configuration: `Trimmed` means history was deliberately deleted, `Corrupt` that the store
+/// is damaged, `Busy` that a `state_at`'s checkpoints kept changing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     #[error(transparent)]
@@ -116,24 +120,40 @@ pub enum ReadError {
     /// for good (`Permanent`).
     #[error("storage error: {0:?}")]
     Storage(StorageError),
-    /// Stored bytes do not match what the index or log says they are.
+    /// The store is damaged: stored bytes are missing or do not match what the index or log
+    /// says they are, and no trim marker shows they were deleted on purpose. Never caused by
+    /// log retention, whichever engine runs it.
     #[error("corrupt data: {0}")]
     Corrupt(String),
     /// `state_at` was asked for a seq this owner has not committed.
     #[error("seq {requested:?} is beyond the last committed seq {last:?}")]
     BeyondLastSeq { requested: Seq, last: Seq },
-    /// Log retention deleted history this read needed: the floor has passed its seq (spec
-    /// section 3.5). `oldest` is the floor's `last_seq` as the reader sees it (the
-    /// `keep_checkpoints`-th newest checkpoint with a summary); a `state_at` at or above it
-    /// does not meet trimmed history. Only an engine whose compactor runs log retention
-    /// reports it; otherwise a missing object is damage, `Corrupt`.
+    /// Log retention deliberately deleted history this read needed. `oldest` is the
+    /// `last_seq` of the largest trim marker that proves it: reads at or above it do not meet
+    /// that trim. Exact for any reader, whatever its own `log_retention`: the marker is put
+    /// before anything below it is deleted, and the reader lists markers only after its read
+    /// failed. A snapshot the floor overtook, or a stale owner's live read, gets it too.
     #[error("history before seq {oldest:?} was trimmed by log retention")]
     Trimmed { oldest: Seq },
+    /// The checkpoints a `state_at` at `seq` depends on changed under every one of its
+    /// `attempts` (a compactor checkpointing or thinning faster than the read could fetch).
+    /// Never damage. Retry with backoff; if it persists, the namespace is checkpointing very
+    /// often (raise `checkpoint_min_segments`).
+    #[error("state at seq {} changed under {attempts} attempts; retry", seq.0)]
+    Busy { seq: Seq, attempts: u32 },
 }
 
-impl From<CorruptError> for ReadError {
-    fn from(e: CorruptError) -> Self {
-        ReadError::Corrupt(e.reason)
+impl From<ReadFailure> for ReadError {
+    fn from(f: ReadFailure) -> Self {
+        match f {
+            ReadFailure::Trimmed { oldest } => ReadError::Trimmed { oldest },
+            ReadFailure::Busy { seq, attempts } => ReadError::Busy { seq, attempts },
+            ReadFailure::Corrupt(m) => ReadError::Corrupt(m),
+            ReadFailure::Storage(e) => ReadError::Storage(e),
+            ReadFailure::BeyondLastSeq { requested, last } => {
+                ReadError::BeyondLastSeq { requested, last }
+            }
+        }
     }
 }
 
@@ -237,7 +257,8 @@ impl ContentCache {
 
 // ---- storage reads shared by handles and snapshots --------------------------------------
 
-/// Reads one namespace's objects directly from storage, with the engine's content cache.
+/// Reads one namespace's objects directly from storage, with the engine's content cache, by
+/// driving core's readers (`cambiumdb_core::reader`), which classify every failure.
 #[derive(Clone)]
 struct Fetcher {
     ns: Namespace,
@@ -245,10 +266,6 @@ struct Fetcher {
     cache: Arc<Mutex<ContentCache>>,
     backoff_initial_us: u64,
     backoff_max_us: u64,
-    /// The `keep_checkpoints` of this engine's log retention, if it runs it: a missing
-    /// object or failed check below the floor is `ReadError::Trimmed`. Without retention
-    /// nothing is trimmed, so such a failure is damage.
-    retention_keep: Option<u32>,
 }
 
 fn retryable(resp: &StorageResponse) -> bool {
@@ -257,12 +274,6 @@ fn retryable(resp: &StorageResponse) -> bool {
         StorageResponse::Get(Err(StorageError::Transient | StorageError::Ambiguous))
             | StorageResponse::List(Err(StorageError::Transient | StorageError::Ambiguous))
     )
-}
-
-fn mismatched() -> ReadError {
-    ReadError::Storage(StorageError::Permanent(
-        "response kind does not match request".into(),
-    ))
 }
 
 impl Fetcher {
@@ -281,243 +292,60 @@ impl Fetcher {
         }
     }
 
-    async fn get(&self, key: Key, range: Option<Range<u64>>) -> Result<Option<Bytes>, ReadError> {
-        match self.execute(StorageRequest::Get { key, range }).await {
-            StorageResponse::Get(r) => r.map_err(ReadError::Storage),
-            _ => Err(mismatched()),
-        }
-    }
-
-    async fn get_present(&self, key: Key, range: Option<Range<u64>>) -> Result<Bytes, ReadError> {
-        let name = key.as_str().to_string();
-        self.get(key, range)
-            .await?
-            .ok_or_else(|| ReadError::Corrupt(format!("{name} is missing")))
-    }
-
-    async fn list(&self, prefix: Key) -> Result<Vec<Key>, ReadError> {
-        match self.execute(StorageRequest::List { prefix }).await {
-            StorageResponse::List(r) => r.map_err(ReadError::Storage),
-            _ => Err(mismatched()),
-        }
-    }
-
-    /// The entry's bytes, or `None` for a tombstone. Inline content is a ranged Get on its
-    /// segment; blob content is the whole blob, checked against its hash.
-    async fn content(&self, entry: &Entry) -> Result<Option<Bytes>, ReadError> {
-        let Some((key, range)) = fetch_for(&self.ns, entry) else {
-            return Ok(None);
-        };
-        let ck = (key, range);
-        if let Some(b) = self.cache.lock().unwrap().get(&ck) {
-            return Ok(Some(b));
-        }
-        let bytes = self.get_present(ck.0.clone(), ck.1.clone()).await?;
-        if bytes.len() as u64 != entry.size {
-            return Err(ReadError::Corrupt(format!(
-                "{} returned {} bytes, entry says {}",
-                ck.0.as_str(),
-                bytes.len(),
-                entry.size
-            )));
-        }
-        match &entry.location {
-            Location::Blob { hash, .. } => {
-                if segment_hash(&bytes) != *hash {
-                    return Err(ReadError::Corrupt(format!(
-                        "{} does not match its hash",
-                        ck.0.as_str()
-                    )));
+    /// Runs `reader` to completion against storage.
+    async fn drive<R: Reader>(&self, reader: &mut R) -> Result<R::Output, ReadError> {
+        loop {
+            match reader.poll() {
+                ReaderStep::Request(req) => {
+                    let resp = self.execute(req).await;
+                    reader.answer(resp);
                 }
+                ReaderStep::Done(out) => return out.map_err(ReadError::from),
             }
-            Location::Inline {
-                segment,
-                range,
-                crc32c,
-            } => {
-                if crc32c::crc32c(&bytes) != *crc32c {
-                    return Err(ReadError::Corrupt(format!(
-                        "log segment {} inline range {range:?} fails its CRC32C",
-                        segment.0
-                    )));
-                }
-            }
-            Location::Tombstone => {}
         }
-        self.cache.lock().unwrap().insert(ck, bytes.clone());
-        Ok(Some(bytes))
     }
 
-    /// The `Value` for a live entry; `None` for none or a tombstone.
-    async fn value(&self, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
+    /// The committed state as of `seq`, given the owner's last committed seq `last`
+    /// (core's `StateReader`).
+    async fn index_at(&self, seq: Seq, last: Seq) -> Result<Index, ReadError> {
+        let mut reader = StateReader::new(&self.ns, seq, last);
+        let out = self.drive(&mut reader).await;
+        for reason in reader.skipped_checkpoints() {
+            tracing::warn!(%reason, "skipped a bad checkpoint");
+        }
+        out
+    }
+
+    /// `entry`'s value as of `seq`: a snapshot's own seq, or for a live read the owner's
+    /// index `last_seq`, which a failure is classified at (core's `ValueRead`). `None` for
+    /// none or a tombstone. Bytes are cached only once checked; cached bytes are served
+    /// without a request.
+    async fn value(&self, seq: Seq, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        Ok(self.content(&entry).await?.map(|content| Value {
+        let Some(ck) = fetch_for(&self.ns, &entry) else {
+            return Ok(None);
+        };
+        let cached = self.cache.lock().unwrap().get(&ck);
+        let content = match cached {
+            Some(b) => b,
+            None => match self
+                .drive(&mut ValueRead::new(&self.ns, seq, &entry))
+                .await?
+            {
+                Some(b) => {
+                    self.cache.lock().unwrap().insert(ck, b.clone());
+                    b
+                }
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(Value {
             version: entry.version,
             metadata: entry.metadata,
             content,
         }))
-    }
-
-    /// Log segment `s`, decoded, with its SHA-256.
-    async fn segment(&self, s: SegNo) -> Result<(Segment, [u8; 32]), ReadError> {
-        let bytes = self.get_present(keys::log(&self.ns, s), None).await?;
-        let seg = decode_segment(&bytes)?;
-        if seg.header.namespace != self.ns || seg.header.segment != s {
-            return Err(ReadError::Corrupt(format!(
-                "log segment {} names another namespace or segment",
-                s.0
-            )));
-        }
-        Ok((seg, segment_hash(&bytes)))
-    }
-
-    /// The `ckpt/` keys, as (segment, last_seq), ascending.
-    async fn list_checkpoints(&self) -> Result<Vec<(SegNo, Seq)>, ReadError> {
-        let mut listed: Vec<(SegNo, Seq)> = self
-            .list(keys::ckpt_prefix(&self.ns))
-            .await?
-            .iter()
-            .filter_map(keys::parse_ckpt)
-            .collect();
-        listed.sort_unstable();
-        listed.dedup();
-        Ok(listed)
-    }
-
-    /// The newest intact checkpoint among `listed` with `last_seq <= seq`, downloading only
-    /// that one (and older ones while they are bad).
-    ///
-    /// A checkpoint's key is `ckpt/<segment>-<last_seq>`, and `last_seq` never decreases with
-    /// the segment, so the listing alone locates it: no segment is read to decide which
-    /// checkpoint to fetch.
-    async fn checkpoint_at(
-        &self,
-        listed: &[(SegNo, Seq)],
-        seq: Seq,
-    ) -> Result<Option<Checkpoint>, ReadError> {
-        let qualifying = listed.partition_point(|(_, last)| *last <= seq);
-        // Walk down from the newest qualifying checkpoint to the newest that is intact.
-        for &(s, last) in listed[..qualifying].iter().rev() {
-            let key = keys::ckpt(&self.ns, s, last);
-            let got = self.get(key, None).await?;
-            match classify_checkpoint(&self.ns, s, last, got.as_deref()) {
-                Ok(ck) => return Ok(Some(ck)),
-                Err(reason) => {
-                    tracing::warn!(segment = s.0, %reason, "skipped a bad checkpoint")
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
-    /// log replayed up to the segment containing `seq`, whose later entries are dropped.
-    ///
-    /// With log retention a replay can meet a deleted slot in two ways. A compactor may have
-    /// checkpointed past the checkpoint used and trimmed below its new floor meanwhile: a
-    /// re-list then shows a newer qualifying checkpoint, and the read starts again from it.
-    /// Or `seq` is below the floor: `ReadError::Trimmed`.
-    async fn index_at(&self, seq: Seq) -> Result<Index, ReadError> {
-        let mut listed = self.list_checkpoints().await?;
-        for _ in 0..READ_ATTEMPTS {
-            let newest = listed[..listed.partition_point(|(_, last)| *last <= seq)]
-                .last()
-                .copied();
-            let err = match self.replay_to(&listed, seq).await {
-                Ok(index) => return Ok(index),
-                Err(e @ ReadError::Corrupt(_)) => e,
-                Err(e) => return Err(e),
-            };
-            let relisted = self.list_checkpoints().await?;
-            let renewed = relisted[..relisted.partition_point(|(_, last)| *last <= seq)]
-                .last()
-                .copied();
-            if renewed > newest {
-                listed = relisted;
-                continue;
-            }
-            return Err(self.trimmed_or(seq, err).await);
-        }
-        let err = ReadError::Corrupt(format!(
-            "state at seq {} kept moving under {READ_ATTEMPTS} attempts",
-            seq.0
-        ));
-        Err(self.trimmed_or(seq, err).await)
-    }
-
-    async fn replay_to(&self, listed: &[(SegNo, Seq)], seq: Seq) -> Result<Index, ReadError> {
-        let mut index = self
-            .checkpoint_at(listed, seq)
-            .await?
-            .as_ref()
-            .map_or_else(Index::empty, Index::from_checkpoint);
-        while index.last_seq() < seq {
-            let s = SegNo(index.last_segment().0 + 1);
-            let (seg, hash) = self.segment(s).await?;
-            if seg.header.last_seq <= seq {
-                index.apply_chained(&seg, hash)?;
-                continue;
-            }
-            // `seq` is inside this segment: apply only the entries up to it. Committed seqs
-            // ascend in entry order, so everything from the first one beyond `seq` is cut.
-            if seg.header.prev_hash != index.last_hash() {
-                return Err(ReadError::Corrupt(format!(
-                    "prev_hash mismatch at segment {}",
-                    s.0
-                )));
-            }
-            let mut cut = seg;
-            let end = cut
-                .entries
-                .iter()
-                .position(|e| matches!(e.status, LogStatus::Committed { seq: c } if c > seq))
-                .unwrap_or(cut.entries.len());
-            cut.entries.truncate(end);
-            cut.header.last_seq = seq;
-            index.apply_segment(&cut)?;
-        }
-        Ok(index)
-    }
-
-    /// A read at `seq` met a missing object or failed check (`err`): `Trimmed` if a `sum/`
-    /// List shows the floor has passed `seq`, else `err` (spec section 3.5).
-    ///
-    /// The floor, as a reader can see it: the checkpoint of the `keep_checkpoints`-th newest
-    /// listed summary. A summary is put only after its checkpoint's read-back, so the listed
-    /// summaries are a superset of GC's eligible set, and the extra ones (orphans whose
-    /// checkpoint a pass deleted first) are older than the newest `keep`. This estimate is
-    /// therefore at or above the floor that trimmed anything. GC deletes only what no state at
-    /// or above its floor needs, so a read at or above the estimate that fails met damage,
-    /// reported as such; below it, the failure is the trim. (Damage below the floor reads as
-    /// `Trimmed`: that history is gone either way.) One List, so a GC pass between two Lists
-    /// cannot leave the estimate short.
-    ///
-    /// The estimate uses this engine's own `keep_checkpoints`: every engine opening a
-    /// namespace should configure the same `log_retention` (docs/operations.md).
-    async fn trimmed_or(&self, seq: Seq, err: ReadError) -> ReadError {
-        let Some(keep) = self.retention_keep else {
-            return err;
-        };
-        let Ok(sums) = self.list(keys::sum_prefix(&self.ns)).await else {
-            return err;
-        };
-        let sums: std::collections::BTreeSet<(SegNo, Seq)> =
-            sums.iter().filter_map(keys::parse_sum).collect();
-        let keep = usize::try_from(keep.max(1)).unwrap_or(usize::MAX);
-        match sums.iter().rev().nth(keep - 1) {
-            Some(&(_, oldest)) if seq < oldest => ReadError::Trimmed { oldest },
-            _ => err,
-        }
-    }
-
-    /// A snapshot's read at `seq`: its value, or `Trimmed` when retention deleted it.
-    async fn value_at(&self, seq: Seq, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
-        match self.value(entry).await {
-            Err(err @ ReadError::Corrupt(_)) => Err(self.trimmed_or(seq, err).await),
-            other => other,
-        }
     }
 }
 
@@ -686,10 +514,6 @@ impl Opener {
             cache: self.cache.clone(),
             backoff_initial_us: self.owner.backoff_initial_us,
             backoff_max_us: self.owner.backoff_max_us,
-            retention_keep: self
-                .compactor
-                .and_then(|c| c.log_retention)
-                .map(|r| r.keep_checkpoints),
         }
     }
 
@@ -1157,16 +981,18 @@ impl NamespaceHandle {
         self.query(move |o| o.outcome(&op_id)).await
     }
 
-    /// The live value at `path`; `None` if never written or deleted.
+    /// The live value at `path`; `None` if never written or deleted. A failure is classified
+    /// at the owner's last committed seq, so a stale owner whose view log retention has
+    /// overtaken reads `ReadError::Trimmed`, not `Corrupt`.
     pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        let entry = self.entry(path).await?;
-        self.inner.fetch.value(entry).await
+        let (entry, last) = self.entry(path).await?;
+        self.inner.fetch.value(last, entry).await
     }
 
-    /// The index entry at `path`, tombstones included.
-    async fn entry(&self, path: Path) -> Result<Option<Entry>, ReadError> {
-        self.query(move |o| o.index().get(&path).cloned())
+    /// The index entry at `path`, tombstones included, and the index's `last_seq`.
+    async fn entry(&self, path: Path) -> Result<(Option<Entry>, Seq), ReadError> {
+        self.query(move |o| (o.index().get(&path).cloned(), o.index().last_seq()))
             .await
             .map_err(ReadError::Closed)
     }
@@ -1185,21 +1011,21 @@ impl NamespaceHandle {
         }
     }
 
-    /// The committed state as of `seq`, rebuilt from storage. `seq` must not be beyond this
-    /// owner's last committed seq. With log retention on, `ReadError::Trimmed` when `seq` is
-    /// below the floor.
+    /// The committed state as of `seq`, rebuilt from storage: the newest checkpoint at or
+    /// below `seq` that reads intact, then the log up to `seq`. `seq` must not be beyond this
+    /// owner's last committed seq (`ReadError::BeyondLastSeq`).
+    ///
+    /// A failed read re-lists the checkpoints and retries while they changed (at most 3
+    /// attempts), then lists the trim markers once and classifies (spec section 3.6.6):
+    /// `ReadError::Trimmed` when log retention, run by any engine, deliberately deleted the
+    /// history `seq` needs; `ReadError::Busy` when the checkpoints changed under every attempt
+    /// (retry); otherwise `ReadError::Corrupt`.
     pub async fn state_at(&self, seq: Seq) -> Result<Snapshot, ReadError> {
         let last = self
             .query(|o| o.index().last_seq())
             .await
             .map_err(ReadError::Closed)?;
-        if seq > last {
-            return Err(ReadError::BeyondLastSeq {
-                requested: seq,
-                last,
-            });
-        }
-        let index = self.inner.fetch.index_at(seq).await?;
+        let index = self.inner.fetch.index_at(seq, last).await?;
         Ok(Snapshot {
             seq,
             index,
@@ -1245,9 +1071,9 @@ impl Txn<'_> {
     /// version.
     pub async fn read(&mut self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        let entry = self.ns.entry(path.clone()).await?;
+        let (entry, last) = self.ns.entry(path.clone()).await?;
         let version = entry.as_ref().map_or(Seq(0), |e| e.version);
-        let got = self.ns.inner.fetch.value(entry).await?;
+        let got = self.ns.inner.fetch.value(last, entry).await?;
         if CAPTURE_READS {
             self.op.reads.entry(path).or_insert(version);
         }
@@ -1312,7 +1138,7 @@ impl Snapshot {
     pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
         self.fetch
-            .value_at(self.seq, self.index.get(&path).cloned())
+            .value(self.seq, self.index.get(&path).cloned())
             .await
     }
 }

@@ -149,6 +149,14 @@
 //!
 //! One per ack actually emitted: in `Owner::ack` (a tag acked twice counts once) and for a
 //! submission acked `NotCommitted` because the owner is already closed.
+//!
+//! # Reader items
+//!
+//! Counted by core's `reader` (spec section 3.6.6), each reader in its own `Coverage`:
+//! `Retried` once per `state_at` attempt started after a re-list that differed; one of
+//! `TrimmedByHistory` (clause 1), `TrimmedByCheckpoint` (clause 2), `Busy` (clause 3) or
+//! `Corrupt` (clause 4) per failed read that listed `trim/` (a `state_at` or a value read). A
+//! read that ends on a storage error records nothing.
 use crate::types::Outcome;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -358,6 +366,32 @@ impl OutcomeKind {
     }
 }
 
+/// A reader event (module docs, "Reader items").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReaderItem {
+    /// A `state_at` attempt started after a re-list showed other qualifying checkpoints.
+    Retried,
+    /// A failed read below the largest history marker's `last_seq`: `Trimmed` (clause 1).
+    TrimmedByHistory,
+    /// A failed `state_at` whose floor checkpoint thinning deleted under a checkpoint marker
+    /// above the read: `Trimmed` (clause 2).
+    TrimmedByCheckpoint,
+    /// A `state_at` whose re-list differed after every attempt: `Busy` (clause 3).
+    Busy,
+    /// A failed read no marker explains: `Corrupt` (clause 4).
+    Corrupt,
+}
+
+impl ReaderItem {
+    pub const ALL: [ReaderItem; 5] = [
+        ReaderItem::Retried,
+        ReaderItem::TrimmedByHistory,
+        ReaderItem::TrimmedByCheckpoint,
+        ReaderItem::Busy,
+        ReaderItem::Corrupt,
+    ];
+}
+
 /// Anything counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Item {
@@ -365,10 +399,12 @@ pub enum Item {
     SlotCase(SlotCase),
     Outcome(OutcomeKind),
     Compactor(CompactorTransition),
+    Reader(ReaderItem),
 }
 
 impl Item {
-    /// Every item: transitions, then slot cases, outcome kinds, then compactor transitions.
+    /// Every item: transitions, then slot cases, outcome kinds, compactor transitions, then
+    /// reader items.
     pub fn all() -> Vec<Item> {
         Transition::ALL
             .into_iter()
@@ -376,6 +412,7 @@ impl Item {
             .chain(SlotCase::ALL.into_iter().map(Item::SlotCase))
             .chain(OutcomeKind::ALL.into_iter().map(Item::Outcome))
             .chain(CompactorTransition::ALL.into_iter().map(Item::Compactor))
+            .chain(ReaderItem::ALL.into_iter().map(Item::Reader))
             .collect()
     }
 }
@@ -387,6 +424,7 @@ impl fmt::Display for Item {
             Item::SlotCase(c) => write!(f, "slot:{c:?}"),
             Item::Outcome(o) => write!(f, "outcome:{o:?}"),
             Item::Compactor(c) => write!(f, "{c:?}"),
+            Item::Reader(r) => write!(f, "reader:{r:?}"),
         }
     }
 }
@@ -490,6 +528,16 @@ impl Coverage {
         }
         #[cfg(not(feature = "coverage"))]
         let _ = c;
+    }
+
+    #[inline]
+    pub(crate) fn record_reader(&mut self, r: ReaderItem) {
+        #[cfg(feature = "coverage")]
+        {
+            *self.counts.entry(Item::Reader(r)).or_default() += 1;
+        }
+        #[cfg(not(feature = "coverage"))]
+        let _ = r;
     }
 
     #[inline]

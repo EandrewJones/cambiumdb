@@ -57,6 +57,13 @@ pub enum Mutation {
     DeleteBeforeMarker,
     /// Thinning with log retention off deletes without putting its checkpoint marker first.
     ThinningSkipsMarker,
+    /// The core reader classifies every failed read `Corrupt`, whatever the `trim/` listing
+    /// shows.
+    ReaderIgnoresMarker,
+    /// The core reader compares a read's seq with the largest history marker's segment `F_g`
+    /// instead of its `last_seq` `q_g`, so a read at a seq in `[q_g, F_g)` that meets damage
+    /// reads `Trimmed`.
+    ReaderTrimmedAbove,
 }
 
 thread_local! {

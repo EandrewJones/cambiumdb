@@ -26,9 +26,11 @@ struct TestStorage {
     slow_log_puts: AtomicBool,
     corrupt_keys: Mutex<BTreeSet<String>>,
     replaced: Mutex<BTreeMap<String, Bytes>>,
-    /// Requests run against the store just before the next List of a `sum/` prefix (a GC pass
-    /// racing a reader).
-    before_sum_list: Mutex<Option<Vec<StorageRequest>>>,
+    /// While set, before every List of a `ckpt/` prefix this key is put (with junk bytes) if
+    /// absent, else deleted: a qualifying checkpoint that comes and goes (checkpoint churn).
+    churn_ckpt: Mutex<Option<cambiumdb_core::storage::Key>>,
+    /// `ckpt/` Lists answered while `churn_ckpt` was set.
+    churned_lists: AtomicUsize,
 }
 
 impl TestStorage {
@@ -76,10 +78,25 @@ impl Storage for TestStorage {
             {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            StorageRequest::List { prefix } if prefix.as_str().ends_with("/sum/") => {
-                let racing = self.before_sum_list.lock().unwrap().take();
-                for r in racing.into_iter().flatten() {
-                    self.inner.execute(r).await;
+            StorageRequest::List { prefix } if prefix.as_str().ends_with("/ckpt/") => {
+                let churn = self.churn_ckpt.lock().unwrap().clone();
+                if let Some(key) = churn {
+                    self.churned_lists.fetch_add(1, Ordering::SeqCst);
+                    let got = self
+                        .inner
+                        .execute(StorageRequest::Delete { key: key.clone() })
+                        .await;
+                    assert!(matches!(got, StorageResponse::Delete(Ok(()))));
+                    // MemoryStorage deletes a missing key as Ok: put it back when it was
+                    // absent, which the churn tracks by parity.
+                    if self.churned_lists.load(Ordering::SeqCst) % 2 == 1 {
+                        self.inner
+                            .execute(StorageRequest::PutIfAbsent {
+                                key,
+                                bytes: Bytes::from_static(b"x"),
+                            })
+                            .await;
+                    }
                 }
             }
             _ => {}
@@ -1213,49 +1230,144 @@ async fn missing_slot_at_floor_is_corrupt_not_trimmed() {
     ));
 }
 
-/// A GC pass between the reader's `ckpt/` re-list and its `sum/` List (a new checkpoint and
-/// summary put, the old floor's deleted) still reads as trimming: the floor is estimated from
-/// the `sum/` listing alone.
-#[tokio::test]
-async fn gc_between_reader_lists_still_trimmed() {
-    let (engine, storage) = engine_retaining(2);
-    let ns = engine_open(&engine, "racing").await;
-    let seqs = put_a(&ns, 0..8).await;
-    let name = Namespace::new("racing").unwrap();
-    let settled = || async {
-        let ckpts = list(&storage.inner, keys::ckpt_prefix(&name)).await;
-        let sums = list(&storage.inner, keys::sum_prefix(&name)).await;
-        ckpts.len() == 2
-            && sums.len() == 2
-            && ckpts[1] == keys::ckpt(&name, SegNo(9), seqs[7]).as_str()
-    };
-    let mut waited = 0;
-    while !settled().await {
-        waited += 1;
-        assert!(waited < 1000, "checkpoints never settled at 8 and 9");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+/// An engine whose compactor (if `compactor`) checkpoints every segment with `log_retention`
+/// keeping `keep` (or off).
+fn engine_on(storage: &Arc<TestStorage>, keep: Option<u32>, compactor: bool) -> Engine {
+    let mut config = config_checkpointing(CheckpointPolicy {
+        min_segments: 1,
+        max_segments: 1,
+        ..CheckpointPolicy::default()
+    });
+    match config.compactor.as_mut() {
+        Some(c) if compactor => {
+            c.log_retention = keep.map(|keep_checkpoints| LogRetention { keep_checkpoints })
+        }
+        _ => config.compactor = None,
     }
-    wait_trimmed(&storage, "racing", 7).await;
-    // The racing pass: a checkpoint at 10 and its summary land, and the floor moves from 8 to
-    // 9, deleting ckpt/8 and sum/8. Only listed, never read, so any bytes do.
-    let next = Seq(seqs[7].0 + 1);
-    let put = |key| StorageRequest::PutIfAbsent {
-        key,
-        bytes: Bytes::from_static(b"x"),
-    };
-    let delete = |key| StorageRequest::Delete { key };
-    *storage.before_sum_list.lock().unwrap() = Some(vec![
-        put(keys::ckpt(&name, SegNo(10), next)),
-        put(keys::sum(&name, SegNo(10), next)),
-        delete(keys::ckpt(&name, SegNo(8), seqs[6])),
-        delete(keys::sum(&name, SegNo(8), seqs[6])),
-    ]);
+    Engine::with_config(storage.clone(), config)
+}
+
+/// A keep-1 trimmer commits "a" eight times and trims, then closes; returns the seqs.
+async fn trimmed_by_keep_1(storage: &Arc<TestStorage>, name: &str) -> Vec<Seq> {
+    let trimmer = engine_on(storage, Some(1), true);
+    let ns = engine_open(&trimmer, name).await;
+    let seqs = put_a(&ns, 0..8).await;
+    // Slot 1 is the fence; slots 2..9 hold the eight "a"s. Slot 7 holds seqs[5].
+    wait_trimmed(storage, name, 7).await;
+    drop(ns);
+    drop(trimmer);
+    seqs
+}
+
+/// The largest history marker's `last_seq`, from the store.
+async fn history_floor(storage: &TestStorage, name: &str) -> Seq {
+    let ns = Namespace::new(name).unwrap();
+    list(&storage.inner, keys::trim_prefix(&ns))
+        .await
+        .iter()
+        .filter_map(|k| keys::parse_trim(&cambiumdb_core::storage::Key::new(k.clone()).unwrap()))
+        .filter(|(_, _, kind)| *kind == keys::MarkerKind::History)
+        .map(|(_, q, _)| q)
+        .max()
+        .expect("a history marker")
+}
+
+/// A reader whose engine runs no log retention classifies another engine's trim by its
+/// marker: `Trimmed`, not `Corrupt`.
+#[tokio::test]
+async fn reader_without_retention_classifies_by_marker() {
+    let storage = Arc::new(TestStorage::default());
+    let seqs = trimmed_by_keep_1(&storage, "plain").await;
+    let floor = history_floor(&storage, "plain").await;
+    let reader = engine_on(&storage, None, false);
+    let ns = engine_open(&reader, "plain").await;
     match ns.state_at(seqs[0]).await {
-        Err(ReadError::Trimmed { oldest }) => assert_eq!(oldest, seqs[7]),
+        Err(ReadError::Trimmed { oldest }) => assert_eq!(oldest, floor),
         Err(e) => panic!("expected Trimmed, got {e:?}"),
         Ok(_) => panic!("expected Trimmed, got a snapshot"),
     }
-    assert!(storage.before_sum_list.lock().unwrap().is_none(), "raced");
+}
+
+/// A reader keeping 5 reads the band between a keep-1 trimmer's floor and where its own
+/// floor would be as `Trimmed`: classification uses the marker, not the reader's own keep.
+#[tokio::test]
+async fn reader_with_other_keep_classifies_by_marker() {
+    let storage = Arc::new(TestStorage::default());
+    let seqs = trimmed_by_keep_1(&storage, "band").await;
+    let floor = history_floor(&storage, "band").await;
+    assert!(seqs[5] < floor);
+    let reader = engine_on(&storage, Some(5), true);
+    let ns = engine_open(&reader, "band").await;
+    match ns.state_at(seqs[5]).await {
+        Err(ReadError::Trimmed { oldest }) => assert!(oldest >= floor, "{oldest:?}"),
+        Err(e) => panic!("expected Trimmed, got {e:?}"),
+        Ok(_) => panic!("expected Trimmed, got a snapshot"),
+    }
+}
+
+/// A stale serving owner whose view the floor has overtaken reads `Trimmed`: a live read is
+/// classified at the owner's index `last_seq`.
+#[tokio::test]
+async fn stale_live_read_below_floor_is_trimmed() {
+    let storage = Arc::new(TestStorage::default());
+    let stale = engine_on(&storage, None, false);
+    let old = engine_open(&stale, "stale").await;
+    let first = seq_of(&old.submit(put("a", b"old")).await.unwrap());
+    // Another engine opens the namespace (fencing `old`, which does not know yet), overwrites
+    // "a" and trims the slot that held the old value.
+    let trimmer = engine_on(&storage, Some(1), true);
+    let new = engine_open(&trimmer, "stale").await;
+    put_a(&new, 0..8).await;
+    wait_trimmed(&storage, "stale", 2).await;
+    assert!(history_floor(&storage, "stale").await > first);
+    match old.read("a").await {
+        Err(ReadError::Trimmed { oldest }) => assert!(oldest > first, "{oldest:?}"),
+        other => panic!("expected Trimmed, got {other:?}"),
+    }
+    let mut txn = old.txn();
+    assert!(matches!(
+        txn.read("a").await,
+        Err(ReadError::Trimmed { .. })
+    ));
+}
+
+/// Checkpoints that change between every List make a failing `state_at` `Busy`, never
+/// `Corrupt`.
+#[tokio::test]
+async fn state_at_busy_under_checkpoint_churn() {
+    let storage = Arc::new(TestStorage::default());
+    let engine = engine_on(&storage, None, false);
+    let ns = engine_open(&engine, "churn").await;
+    let seqs = put_a(&ns, 0..3).await;
+    let name = Namespace::new("churn").unwrap();
+    // The read fails every attempt (slot 2 is gone), and a qualifying checkpoint comes and
+    // goes before every List.
+    let gone = keys::log(&name, SegNo(2));
+    assert!(matches!(
+        storage
+            .inner
+            .execute(StorageRequest::Delete { key: gone })
+            .await,
+        StorageResponse::Delete(Ok(()))
+    ));
+    *storage.churn_ckpt.lock().unwrap() = Some(keys::ckpt(&name, SegNo(1), Seq(0)));
+    match ns.state_at(seqs[2]).await {
+        Err(ReadError::Busy { seq, attempts }) => {
+            assert_eq!(seq, seqs[2]);
+            assert_eq!(attempts, 3);
+        }
+        Err(e) => panic!("expected Busy, got {e:?}"),
+        Ok(_) => panic!("expected Busy, got a snapshot"),
+    }
+    assert_eq!(storage.churned_lists.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        ReadError::Busy {
+            seq: Seq(7),
+            attempts: 3
+        }
+        .to_string(),
+        "state at seq 7 changed under 3 attempts; retry"
+    );
 }
 
 /// An invalid config starts no compaction workers: every open fails anyway.

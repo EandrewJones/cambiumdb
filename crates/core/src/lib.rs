@@ -11,6 +11,7 @@ pub mod keys;
 #[cfg(feature = "mutation-testing")]
 pub mod mutation;
 pub mod owner;
+pub mod reader;
 pub mod retention;
 pub mod storage;
 pub mod tail;
