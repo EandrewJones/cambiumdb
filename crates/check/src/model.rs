@@ -707,17 +707,20 @@ impl State {
     }
 
     /// Records whether a delete of `key`, about to run, is covered by the largest stored
-    /// history marker and outside its `Needed(G)`.
+    /// history marker and outside its `Needed(G)`. The largest marker's floor checkpoint is
+    /// never deleted, so a `Needed(G)` that cannot be computed (that checkpoint gone) is a
+    /// violation too.
     fn judge_delete(&mut self, key: &Key) {
-        let ok = self
-            .history_marker()
-            .is_some_and(|g| covered_by(key, g) && self.needed(g).is_none_or(|n| !n.contains(key)));
+        let ok = self.history_marker().is_some_and(|g| {
+            covered_by(key, g) && self.needed(g).is_some_and(|n| !n.contains(key))
+        });
         self.violations.uncovered_delete |= !ok;
     }
 
-    /// The seqs a `Read` is offered at, with history marker `g`: the last committed seq, and
-    /// the newest segment boundary below `q_g` (above 0), if any. Segment boundaries only, so
-    /// [`State::entries_at`] knows the state there.
+    /// The seqs a `Read` is offered at, with history marker `g`: the newest segment boundary
+    /// below `q_g` (above 0), if any, `q_g` itself (the floor checkpoint's, a boundary), and the
+    /// last committed seq. Segment boundaries only, so [`State::entries_at`] knows the state
+    /// there.
     fn read_seqs(&self, g: (SegNo, Seq)) -> Vec<Seq> {
         let ends: Vec<Seq> = self
             .history_log()
@@ -726,7 +729,12 @@ impl State {
             .map(|seg| seg.header.last_seq)
             .collect();
         let below = ends.iter().copied().filter(|&q| q.0 > 0 && q < g.1).max();
-        let mut seqs: Vec<Seq> = below.into_iter().chain(ends.last().copied()).collect();
+        let mut seqs: Vec<Seq> = below
+            .into_iter()
+            .chain([g.1])
+            .chain(ends.last().copied())
+            .collect();
+        seqs.sort_unstable();
         seqs.dedup();
         seqs
     }

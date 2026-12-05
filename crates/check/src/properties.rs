@@ -175,11 +175,11 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
                 |_, s: &State| s.reached.fence_witness,
             ),
         ]);
-        // At the trim bounds the stale serving owner needs two checkpoints, and the junk
-        // replay a crash (a third owner): see `Bounds::trim_ci_two_checkpoints` and the README.
-        // Revision 3 removed the benign T27 that made an owner's second fence deletable at
-        // three slots, so only a crash (a third owner) leaves a hole below a kept fence there.
-        if bounds.checkpoints > 1 && bounds.crashes > 0 {
+        // Rule 1 across a hole needs a fourth slot: revision 3 removed the benign T27 that made
+        // an owner's second fence deletable at three slots, and a 300 s search of the weekly
+        // three-slot bound found none (README). `trim_reaches_stale_put_at_kept_fence` shows
+        // it per PR. The junk replay needs a crash (a third owner).
+        if bounds.slots > 3 {
             properties.push(Property::sometimes(
                 STALE_PUT_AT_KEPT_FENCE,
                 |_, s: &State| s.reached.stale_put_at_kept_fence,

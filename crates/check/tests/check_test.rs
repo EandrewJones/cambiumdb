@@ -5,7 +5,7 @@
 use cambiumdb_check::model::{Action, Bounds, HasBounds, MarkerOrder, OwnerModel, State};
 use cambiumdb_check::properties::{
     properties, COMMITTED_ACKS_IN_LOG, DELETES_COVERED, FLOOR_SUMMARISED, JUNK_ONLY_IN_HOLES,
-    KEPT_FENCES_KEPT, ORPHAN_LANDS,
+    KEPT_FENCES_KEPT, ORPHAN_LANDS, STALE_PUT_AT_KEPT_FENCE,
 };
 use cambiumdb_core::mutation::{self, Mutation};
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
@@ -152,6 +152,44 @@ fn trim_model_holds_at_two_checkpoints() {
 #[ignore = "weekly: cargo test -p cambiumdb-check --profile sweep -- --ignored"]
 fn trim_model_holds_full() {
     exhaustive(Bounds::trim_full());
+}
+
+/// Rule 1 across a GC hole: a lower-epoch serving owner's segment put is answered
+/// `AlreadyExists` at a higher epoch's kept fence after a delete below it. Revision 3 removed
+/// the benign T27 that made this reachable at three slots, so it is shown at four (no crash,
+/// one checkpoint), by a targeted search that stops at the first example, like the catches.
+#[test]
+fn trim_reaches_stale_put_at_kept_fence() {
+    let bounds = Bounds {
+        slots: 4,
+        crashes: 0,
+        damage: 0,
+        reads: 0,
+        ..Bounds::trim_ci()
+    };
+    let started = Instant::now();
+    let checker = OwnerModel::new(bounds)
+        .checker()
+        .threads(4)
+        .timeout(CATCH_TIMEOUT)
+        .finish_when(HasDiscoveries::AnyOf([STALE_PUT_AT_KEPT_FENCE].into()))
+        .spawn_dfs()
+        .join();
+    let path = checker
+        .discovery(STALE_PUT_AT_KEPT_FENCE)
+        .expect("rule 1 across a hole is reachable at four slots")
+        .into_actions();
+    eprintln!(
+        "{bounds:?}: {STALE_PUT_AT_KEPT_FENCE:?} in {} steps ({} unique states, {:.1?})",
+        path.len(),
+        checker.unique_state_count(),
+        started.elapsed()
+    );
+    for p in OwnerModel::new(bounds).properties() {
+        if p.expectation == Expectation::Always {
+            checker.assert_no_discovery(p.name);
+        }
+    }
 }
 
 /// An owner that serves as soon as its fence lands serves on a junk fence it put into a GC
