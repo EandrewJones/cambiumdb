@@ -108,6 +108,8 @@ pub struct RunContext<'a> {
     pub notices: &'a [(usize, Notice)],
     /// When each of `notices` was emitted, parallel to it.
     pub notice_times: &'a [Instant],
+    /// The owner slot of each owner close, parallel to the closes.
+    pub close_slots: &'a [usize],
     /// Every read the run's reader actors finished.
     pub reads: &'a [ReadRecord],
     /// What the damage phase did, if it ran. The final owner then opened on a damaged store.
@@ -876,6 +878,43 @@ pub(crate) fn check_conformance(
     }
 }
 
+/// 2 and 17 on the owners' closes: honest storage never corrupts the log and never fails
+/// permanently, so the only `Corrupt` close allowed is the final owner's, opening after the
+/// damage phase actually damaged an object; and every `HistoryTrimmed` close has a
+/// `RestartCapReached` notice, which 17 proves.
+fn check_closes(closed: &[CloseReason], ctx: &RunContext) -> Result<(), InvariantViolation> {
+    let capped = ctx
+        .notices
+        .iter()
+        .filter(|(_, n)| matches!(n, Notice::RestartCapReached { .. }))
+        .count();
+    let damaged = ctx.damage.is_some_and(|d| d.target.is_some());
+    let mut trimmed = 0;
+    for (c, slot) in closed.iter().zip(ctx.close_slots) {
+        match c {
+            CloseReason::Fenced => {}
+            CloseReason::Corrupt(_) if damaged && *slot == ctx.final_slot => {}
+            CloseReason::Corrupt(m) => {
+                return fail(2, format!("owner slot {slot} closed Corrupt: {m}"))
+            }
+            CloseReason::StoragePermanent(m) => {
+                return fail(10, format!("an owner closed StoragePermanent: {m}"))
+            }
+            CloseReason::HistoryTrimmed => trimmed += 1,
+        }
+    }
+    if trimmed > capped {
+        return fail(
+            17,
+            format!(
+                "{trimmed} owner(s) closed HistoryTrimmed, {capped} with a RestartCapReached \
+                 notice"
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// `trace` without what the damage phase changed: from its time on, every request for a
 /// damaged key and every List whose prefix covers one. (Their earlier requests are checked;
 /// a damaged key is also exempt from the Get check, as a corrupted one is.)
@@ -931,33 +970,7 @@ pub fn check_invariants(
     }
     // 17: every restart, and every `HistoryTrimmed` close's evidence, is proven by a marker.
     markers::check_restarts_proven(storage, ctx)?;
-    let capped = ctx
-        .notices
-        .iter()
-        .filter(|(_, n)| matches!(n, Notice::RestartCapReached { .. }))
-        .count();
-    // Honest storage never corrupts the log and never fails permanently. Only the final owner
-    // of a run whose damage phase ran, the last to close, may close `Corrupt`.
-    let mut trimmed = 0;
-    for (i, c) in closed.iter().enumerate() {
-        match c {
-            CloseReason::Fenced => {}
-            CloseReason::Corrupt(_) if ctx.damage.is_some() && i + 1 == closed.len() => {}
-            CloseReason::Corrupt(m) => return fail(2, format!("an owner closed Corrupt: {m}")),
-            CloseReason::StoragePermanent(m) => {
-                return fail(10, format!("an owner closed StoragePermanent: {m}"))
-            }
-            CloseReason::HistoryTrimmed => trimmed += 1,
-        }
-    }
-    if trimmed > capped {
-        return fail(
-            17,
-            format!(
-                "{trimmed} owner(s) closed HistoryTrimmed, {capped} with a RestartCapReached                  notice"
-            ),
-        );
-    }
+    check_closes(closed, ctx)?;
     // A compactor is never fenced: any close is a bug or a permanent storage error.
     if let Some(c) = ctx.compactor_closed.first() {
         match c {

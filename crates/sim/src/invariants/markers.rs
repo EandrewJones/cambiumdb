@@ -274,7 +274,7 @@ pub(super) fn check_restarts_proven(
     storage: &StorageModel,
     ctx: &RunContext,
 ) -> Result<(), InvariantViolation> {
-    for ((slot, n), at) in ctx.notices.iter().zip(ctx.notice_times) {
+    for ((slot, n), emitted) in ctx.notices.iter().zip(ctx.notice_times) {
         let (suspect, marker, capped) = match n {
             Notice::RecoveryRestarted {
                 suspect, marker, ..
@@ -284,6 +284,22 @@ pub(super) fn check_restarts_proven(
             } => (suspect, marker, true),
             _ => continue,
         };
+        // The restart is decided on the answer to the owner's last `trim/` List: its end. A
+        // paused owner may emit the notice later; the List's answer is the time that counts.
+        let trim = keys::trim_prefix(ctx.ns);
+        let at = storage
+            .trace()
+            .iter()
+            .zip(ctx.trace_actors)
+            .filter(|(e, a)| {
+                **a == Actor::Owner(*slot)
+                    && e.end <= *emitted
+                    && matches!(&e.req, StorageRequest::List { prefix } if *prefix == trim)
+            })
+            .map(|(e, _)| e.end)
+            .max()
+            .unwrap_or(*emitted);
+        let at = &at;
         let key = keys::trim(ctx.ns, marker.0, marker.1);
         let landed = storage
             .landed_at()
@@ -324,10 +340,16 @@ pub(super) fn check_reads(
         );
         match &r.result {
             Ok(v) => check_read_ok(ns, model, r, v).map_err(|d| fail_17(&who, d))?,
-            Err(ReadFailure::Corrupt(why)) if !r.probe => {
+            // Only a probe at or above the boundary, after an object was actually damaged:
+            // below it a failed read must be `Trimmed`.
+            Err(ReadFailure::Corrupt(_))
+                if r.probe
+                    && ctx
+                        .damage
+                        .is_some_and(|d| d.target.is_some() && r.seq >= d.boundary) => {}
+            Err(ReadFailure::Corrupt(why)) => {
                 return Err(fail_17(&who, format!("Corrupt without damage: {why}")));
             }
-            Err(ReadFailure::Corrupt(_)) => {}
             Err(ReadFailure::Trimmed { oldest }) => {
                 let (Some(t), Some(c)) = (r.trim_listed, r.ckpt_listed.or(r.trim_listed)) else {
                     return Err(fail_17(&who, "Trimmed without a trim/ List".into()));
@@ -486,6 +508,22 @@ mod tests {
         reads: &[ReadRecord],
         f: impl FnOnce(&RunContext) -> T,
     ) -> T {
+        with_damage_ctx(n, keep, notices, times, reads, None, &[], f)
+    }
+
+    /// [`with_ctx`] with the damage phase's record and each owner close's slot; the final
+    /// owner is slot 9.
+    #[allow(clippy::too_many_arguments)]
+    fn with_damage_ctx<T>(
+        n: usize,
+        keep: u32,
+        notices: &[(usize, Notice)],
+        times: &[Instant],
+        reads: &[ReadRecord],
+        damage: Option<&Damage>,
+        close_slots: &[usize],
+        f: impl FnOnce(&RunContext) -> T,
+    ) -> T {
         let ns = namespace();
         let actors = vec![C; n];
         let slot_outcome = |_: usize, _: &OpId| None::<Option<Outcome>>;
@@ -508,8 +546,9 @@ mod tests {
             per_step: None,
             notices,
             notice_times: times,
+            close_slots,
             reads,
-            damage: None,
+            damage,
             final_slot: 9,
             final_start: Instant(0),
         };
@@ -614,6 +653,73 @@ mod tests {
         for (notices, at) in [(restart(3), 0), (restart(5), 5)] {
             let v = check(&notices, at).expect_err("unproven");
             assert_eq!(v.id, 17, "{}", v.detail);
+        }
+    }
+
+    /// A damage phase at 100 ticks that flipped `log/7`, with its boundary at seq 5.
+    fn damage(target: bool) -> Damage {
+        Damage {
+            at: Instant(100),
+            target: target.then(|| (log(7), crate::storage_model::DamageKind::Flip(0))),
+            boundary: Seq(5),
+        }
+    }
+
+    fn probe(seq: u64, result: Result<ReadValue, ReadFailure>) -> ReadRecord {
+        ReadRecord {
+            probe: true,
+            result,
+            ..trimmed_read(seq, 5)
+        }
+    }
+
+    fn check_probe(r: ReadRecord, d: &Damage) -> Result<(), InvariantViolation> {
+        let storage = run(vec![put(marker(5))]);
+        with_damage_ctx(1, 1, &[], &[], &[r], Some(d), &[], |ctx| {
+            check_reads(&storage, ctx, &Model::empty())
+        })
+    }
+
+    #[test]
+    fn a_damage_probe_is_corrupt_only_at_or_above_the_boundary_after_real_damage() {
+        let corrupt = || Err(ReadFailure::Corrupt("damage".into()));
+        check_probe(probe(6, corrupt()), &damage(true)).expect("damage above the boundary");
+        for (r, d) in [
+            // Below the boundary a failed read must be Trimmed.
+            (probe(4, corrupt()), damage(true)),
+            // Nothing was damaged.
+            (probe(6, corrupt()), damage(false)),
+        ] {
+            let v = check_probe(r, &d).expect_err("not excused");
+            assert_eq!(v.id, 17, "{}", v.detail);
+        }
+        // Trimmed at or above the floor, after the damage: the clause 17 forbids end to end.
+        let trimmed = || Err(ReadFailure::Trimmed { oldest: Seq(5) });
+        check_probe(probe(4, trimmed()), &damage(true)).expect("below q_g");
+        let v = check_probe(probe(6, trimmed()), &damage(true)).expect_err("above the floor");
+        assert_eq!(v.id, 17, "{}", v.detail);
+    }
+
+    #[test]
+    fn only_the_final_owner_may_close_corrupt_after_real_damage() {
+        use cambiumdb_core::owner::CloseReason;
+        let closes = [CloseReason::Fenced, CloseReason::Corrupt("damage".into())];
+        let check = |slots: &[usize], d: Option<&Damage>| {
+            with_damage_ctx(0, 1, &[], &[], &[], d, slots, |ctx| {
+                crate::invariants::check_closes(&closes, ctx)
+            })
+        };
+        check(&[3, 9], Some(&damage(true))).expect("the final owner after damage");
+        for (slots, d) in [
+            // A mid-run owner closing Corrupt in a damage run.
+            ([9, 3], Some(damage(true))),
+            // The final owner, but nothing was damaged.
+            ([3, 9], Some(damage(false))),
+            // No damage phase.
+            ([3, 9], None),
+        ] {
+            let v = check(&slots, d.as_ref()).expect_err("not excused");
+            assert_eq!(v.id, 2, "{}", v.detail);
         }
     }
 }

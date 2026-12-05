@@ -74,14 +74,16 @@ pub fn unreachable(zombie: bool, faults: FaultProfile) -> Vec<(Item, &'static st
         out.push((
             Item::Transition(Transition::T29),
             "too rare to gate: after a restart, every checkpoint at or above the restart floor \
-             fails to load while a GC pass raises the floor past them; seeds 0..10000 reach it \
-             0 times (corpus genomes do)",
+             fails to load while a GC pass raises the floor past them; seeds 0..10000 and the \
+             corpus reach it 0 times; tests/trim_test.rs (scripted_restart_reaches_t29) \
+             reaches it deterministically through the simulator",
         ));
         out.push((
             Item::Reader(ReaderItem::Busy),
             "too rare to gate: a state_at whose qualifying checkpoints change under all 3 \
-             attempts; seeds 0..10000 reach it 0 times (Retried, one changed re-list, is \
-             gated; corpus genomes reach Busy)",
+             attempts; seeds 0..10000 and the corpus reach it 0 times (Retried, one changed \
+             re-list, is gated); core's property tests (prop_reader_test) cover Busy (ruling \
+             R62)",
         ));
         out.push((
             Item::Compactor(CompactorTransition::C9),

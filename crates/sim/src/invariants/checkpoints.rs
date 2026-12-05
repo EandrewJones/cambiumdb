@@ -160,11 +160,11 @@ pub(super) fn check_skip_notices(
         })
     };
     // The damage phase may remove a checkpoint: the final owner finds it missing.
-    let removed_by_damage = |s: SegNo| {
-        storage
-            .damaged()
-            .keys()
-            .any(|k| ckpt_segment(k) == Some(s.0))
+    let removed_by_damage = |slot: usize, s: SegNo| {
+        slot == ctx.final_slot
+            && ctx.damage.is_some_and(|d| {
+                matches!(&d.target, Some((k, DamageKind::Remove)) if ckpt_segment(k) == Some(s.0))
+            })
     };
     let mut final_skips = Vec::new();
     for (slot, notice) in ctx.notices {
@@ -180,7 +180,7 @@ pub(super) fn check_skip_notices(
             SkipKind::Damaged => damaged(*segment),
             SkipKind::Missing => {
                 (*slot != ctx.final_slot && deleted_before_empty_get(*segment))
-                    || removed_by_damage(*segment)
+                    || removed_by_damage(*slot, *segment)
             }
         };
         if !excused {
@@ -469,6 +469,7 @@ mod tests {
             per_step: None,
             notices: &notices,
             notice_times: &[],
+            close_slots: &[],
             reads: &[],
             damage: None,
             final_slot: 0,
@@ -515,6 +516,7 @@ mod tests {
             per_step: None,
             notices: &notices,
             notice_times: &[],
+            close_slots: &[],
             reads: &[],
             damage: None,
             final_slot: 1,
@@ -559,6 +561,7 @@ mod tests {
             per_step: None,
             notices: &[],
             notice_times: &[],
+            close_slots: &[],
             reads: &[],
             damage: None,
             final_slot: 1,
@@ -621,6 +624,7 @@ mod tests {
             per_step: None,
             notices: &[],
             notice_times: &[],
+            close_slots: &[],
             reads: &[],
             damage: None,
             final_slot: 0,

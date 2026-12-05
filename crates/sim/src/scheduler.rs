@@ -320,6 +320,8 @@ pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     /// The slot that emitted each entry of `acks`.
     ack_owners: Vec<usize>,
     closed: Vec<CloseReason>,
+    /// The owner slot of each entry of `closed`, parallel to it.
+    close_slots: Vec<usize>,
     notices: Vec<(usize, Notice)>,
     steps: u64,
     /// Every submission ever made, by tag.
@@ -450,6 +452,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
             acks: Vec::new(),
             ack_owners: Vec::new(),
             closed: Vec::new(),
+            close_slots: Vec::new(),
             notices: Vec::new(),
             steps: 0,
             submissions: BTreeMap::new(),
@@ -675,6 +678,11 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     /// Scheduler steps taken so far.
     pub(crate) fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// The owner slot of each of [`SimReport::closed`], parallel to it.
+    pub fn close_slots(&self) -> &[usize] {
+        &self.close_slots
     }
 
     /// `SimConfig::damage`: the run ends with the damage phase.
@@ -1415,16 +1423,15 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                         created,
                         delivered,
                     },
-                    Actor::Compactor(compactor) | Actor::Reader(compactor) => {
-                        Event::CompactorReply {
-                            compactor,
-                            req: req.0,
-                            key,
-                            result,
-                            created,
-                            delivered,
-                        }
-                    }
+                    Actor::Compactor(compactor) => Event::CompactorReply {
+                        compactor,
+                        req: req.0,
+                        key,
+                        result,
+                        created,
+                        delivered,
+                    },
+                    Actor::Reader(_) => unreachable!("readers are not on the page"),
                 }
             },
             on_page,
@@ -1525,6 +1532,7 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                         reason: close_reason(&reason),
                     });
                     self.closed.push(reason);
+                    self.close_slots.push(owner);
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
                 Output::Committed { segment, bytes } => {

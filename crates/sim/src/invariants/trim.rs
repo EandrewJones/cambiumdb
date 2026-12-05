@@ -513,6 +513,7 @@ mod tests {
             per_step: None,
             notices: &[],
             notice_times: &[],
+            close_slots: &[],
             reads: &[],
             damage: None,
             final_slot: 0,

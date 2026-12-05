@@ -349,9 +349,15 @@ impl RealRun {
                 total.record_damage(DamageItem::Reader);
             }
         }
-        if self.sim.damage().is_some()
-            && matches!(self.report.closed.last(), Some(CloseReason::Corrupt(_)))
-        {
+        // The final owner, opening after an object was damaged, closed `Corrupt`.
+        let damaged = self.sim.damage().is_some_and(|d| d.target.is_some());
+        let final_corrupt = self
+            .report
+            .closed
+            .iter()
+            .zip(self.sim.close_slots())
+            .any(|(c, s)| *s == self.final_owner && matches!(c, CloseReason::Corrupt(_)));
+        if damaged && final_corrupt {
             total.record_damage(DamageItem::Open);
         }
         total
@@ -481,6 +487,7 @@ pub(crate) fn check_parts(
         per_step: report.violation.as_ref(),
         notices: &report.notices,
         notice_times: sim.notice_times(),
+        close_slots: sim.close_slots(),
         reads: sim.reads(),
         damage: sim.damage(),
         final_slot: final_owner,
