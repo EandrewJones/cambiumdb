@@ -228,6 +228,7 @@ fn requests_within_budget_per_preset() {
     for r in &rows {
         if let Some(budget) = r.formula {
             assert!(
+                // The table prints three decimals: half a unit in the last place.
                 r.per_1000 <= budget + 0.0005,
                 "{}: {} {} is {:.3} per 1,000 ops, over its budget {:.3}\n{table}",
                 r.preset,

@@ -254,7 +254,8 @@ proptest! {
             }
         }
         for k in &w.listed_blobs {
-            if k.as_str().starts_with("ns/n/") && keys::parse_blob(k).is_some_and(|b| keep_blob(&b)) {
+            let ours = k.as_str().starts_with("ns/n/");
+            if ours && keys::parse_blob(k).is_some_and(|b| keep_blob(&b)) {
                 want.insert(k);
             }
         }
@@ -307,7 +308,14 @@ proptest! {
         for p in &prefixes {
             prop_assert!(p.as_str().starts_with(base.as_str()));
         }
-        let mut candidates = vec![0, 1, floor, floor.saturating_add(1), floor.saturating_sub(1), u64::MAX];
+        let mut candidates = vec![
+            0,
+            1,
+            floor,
+            floor.saturating_add(1),
+            floor.saturating_sub(1),
+            u64::MAX,
+        ];
         candidates.extend(probes);
         candidates.extend(near.iter().map(|d| floor.saturating_sub(*d)));
         candidates.extend(near.iter().map(|d| floor.saturating_add(*d)));

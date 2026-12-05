@@ -711,8 +711,8 @@ fn tag_op_id(tag: ClientTag) -> [u8; 10] {
     id
 }
 
-/// Submission `i`'s tag: its op id's first random byte (`n + 1` for op `n`; the rest is zero) in bits
-/// 8-15, and `i` in bits 0-7, so every submission has its own tag.
+/// Submission `i`'s tag: its op id's first random byte (`n + 1` for op `n`; the rest is zero) in
+/// bits 8-15, and `i` in bits 0-7, so every submission has its own tag.
 fn tag_for(bounds: &Bounds, i: u8) -> ClientTag {
     let op = submission(bounds, i);
     ClientTag((u64::from(op.op_id.0[6]) << 8) | u64::from(i))

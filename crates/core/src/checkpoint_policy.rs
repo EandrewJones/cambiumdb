@@ -2,8 +2,8 @@
 //!
 //! A checkpoint is due when the uncheckpointed tail has grown to `ratio` times the size of the
 //! last checkpoint (and has at least `min_segments` segments), or when it reaches
-//! `max_segments`. The owner's checkpointer uses this today; the compactor will use the same
-//! function, so the policy lives apart from either.
+//! `max_segments`. The compactor's trigger (and `cost_estimate`) use this function, so the
+//! policy lives apart from either.
 
 /// When to write a checkpoint, and how many to keep.
 ///

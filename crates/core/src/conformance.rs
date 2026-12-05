@@ -402,8 +402,8 @@ fn find_violations(
         match (&e.req, &e.resp) {
             (StorageRequest::Get { key, range }, StorageResponse::Get(Ok(got))) => {
                 let attempts = puts_of(key);
-                // Created puts that surely still hold the key: completed before this call started, and
-                // no delete could have followed them before it ended.
+                // Created puts that surely still hold the key: completed before this call started,
+                // and no delete could have followed them before it ended.
                 let alive: Vec<&PutAttempt> = attempts
                     .iter()
                     .filter(|p| matches!(p.outcome, Ok(PutOutcome::Created)))
@@ -617,7 +617,8 @@ fn find_violations(
                 .filter(|p| p.idx != a.idx && p.end <= a.start)
                 .filter(can_change)
                 .collect();
-            let mut seen: Option<bool> = None; // Some(true) = A's bytes seen, Some(false) = None seen
+            // Some(true): A's bytes seen; Some(false): None seen.
+            let mut seen: Option<bool> = None;
             for e in trace {
                 let (StorageRequest::Get { key: gk, range }, StorageResponse::Get(Ok(got))) =
                     (&e.req, &e.resp)

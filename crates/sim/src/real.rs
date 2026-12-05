@@ -192,11 +192,11 @@ pub fn late_compactor_config(profile: FaultProfile) -> Option<CompactorConfig> {
 /// steps and a pause attempt every 33 steps on average, and clients that retry until they get a
 /// definitive answer.
 ///
-/// The pause rate is set so a gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each
-/// configuration reaches every transition it can (see [`crate::coverage`]): a pause that
-/// lands while an owner waits out a backoff during recovery lets its replacement overtake it
-/// (T6, T24), and one that lands just before the replacement's fence lets the paused owner's
-/// next segment race that fence (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
+/// The pause rate is set so a gated sweep (`coverage::GATE_MIN_SEEDS` seeds) of each configuration
+/// reaches every transition it can (see [`crate::coverage`]): a pause that lands while an owner
+/// waits out a backoff during recovery lets its replacement overtake it (T6, T24), and one that
+/// lands just before the replacement's fence lets the paused owner's next segment race that fence
+/// (T21, T22). At 0.005 none of these occurred without `--zombie` in 2000 seeds.
 ///
 /// One compactor runs ([`compactor_config`], [`SIM_COMPACTOR_MEMORY_BYTES`]); with `zombie`,
 /// two race on the namespace, as the second owner races the first.
@@ -284,7 +284,8 @@ impl RealRun {
         h
     }
 
-    /// Checks spec section 5.7's invariants 1-11 on this run (11 is judged per step, as each ack happens).
+    /// Checks spec section 5.7's invariants 1-11 on this run (11 is judged per step, as each ack
+    /// happens).
     pub fn check(&self) -> Result<(), InvariantViolation> {
         check_parts(
             &self.sim,
@@ -443,9 +444,10 @@ pub(crate) fn check_parts(
     )
 }
 
-/// Runs the configured simulation to quiescence under the per-step [`crate::invariants::LogChecker`], then,
-/// with crashes and pauses off, starts one more owner on the finished log and runs until it
-/// has recovered and gone idle. A [`Run`] of the plain scenario, without events, finished.
+/// Runs the configured simulation to quiescence under the per-step
+/// [`crate::invariants::LogChecker`], then, with crashes and pauses off, starts one more owner on
+/// the finished log and runs until it has recovered and gone idle. A [`Run`] of the plain scenario,
+/// without events, finished.
 pub fn simulate(cfg: SimConfig, owner: OwnerConfig) -> RealRun {
     Run::quiet(Scenario::plain(cfg, owner)).finish()
 }

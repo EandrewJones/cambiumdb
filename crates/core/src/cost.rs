@@ -191,6 +191,9 @@ pub struct CostInputs {
     pub put_latency_s: f64,
     /// GET latency, s (the recovery tail's probe rounds).
     pub get_latency_s: f64,
+    /// Which bucket the inputs describe. Informational: `cost_estimate` never reads it; the
+    /// prices come from `prices`, and the bucket's owner tuning from `owner`
+    /// (`Preset::owner_config`).
     pub bucket: BucketKind,
     pub prices: Prices,
     pub owner: OwnerConfig,

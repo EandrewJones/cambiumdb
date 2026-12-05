@@ -21,9 +21,10 @@
 //! `create_new`; a collision with a stale file retries under a new name and never deletes a file
 //! we did not create. `new()` clears `<root>/tmp`, so a root must have one live instance.
 //!
-//! A failure before the `link` did not take effect (`Permanent`, or `Transient` for momentary errors: EINTR, EWOULDBLOCK, EMFILE, ENFILE). A failure after a successful
-//! `link` is `Ambiguous`: the object is visible, but we cannot promise durability. A failed
-//! sync on the `AlreadyExists` path is `Transient` (our put had no effect; retry is safe).
+//! A failure before the `link` did not take effect (`Permanent`, or `Transient` for momentary
+//! errors: EINTR, EWOULDBLOCK, EMFILE, ENFILE). A failure after a successful `link` is `Ambiguous`:
+//! the object is visible, but we cannot promise durability. A failed sync on the `AlreadyExists`
+//! path is `Transient` (our put had no effect; retry is safe).
 use crate::Storage;
 use bytes::Bytes;
 use cambiumdb_core::conformance::slice_range;

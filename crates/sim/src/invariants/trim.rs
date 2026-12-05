@@ -59,7 +59,8 @@ pub(super) fn check_refill(
         Ok(seg) => fail(
             12,
             format!(
-                "{} was put again after a delete, holding a batch of {} entries, not an empty fence",
+                "{} was put again after a delete, holding a batch of {} entries, not an \
+                 empty fence",
                 key.as_str(),
                 seg.entries.len()
             ),

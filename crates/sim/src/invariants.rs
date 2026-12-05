@@ -11,19 +11,19 @@
 //!   checked against the acking owner's expiry cutoff at that step (11). A log key that a
 //!   `Delete` emptied and a put filled again must hold an empty fence (12), which is not
 //!   history: the model keeps the segment that first landed there.
-//! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
-//!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
-//!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
-//!   12, 13 and 15 (what log retention deleted and what landed in the holes; `trim`), owner
-//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 14 (every live entry,
-//!   of the final state and of each eligible checkpoint at or above the highest floor,
-//!   resolves to stored bytes that match; `trim`), 9 (every `Unknown` resolves) and 5 (every owner's and compactor's checkpoint skip is of a damaged
-//!   checkpoint, or of one deleted under it, the final owner skips exactly the damaged ones
-//!   newest first, every intact checkpoint equals core's replay of the log up to it and every
-//!   summary matches its checkpoint (`checkpoint_matches_log`), each compactor lists `ckpt/`
-//!   right before each checkpoint put, and every owner's and compactor's index and every
-//!   checkpoint equal the model at their segment, thinned ones read from `history`) and 13a
-//!   (the newest checkpoint that ever landed is still stored; its id is 13).
+//! - **At the end**, over the whole log. The order is chosen so a planted bug is reported under the
+//!   most specific invariant: the per-step result, 9 if the run hit its step cap (nothing after it
+//!   is meaningful on an unfinished run), 10 (the storage trace), owner 12, 13 and 15 (what log
+//!   retention deleted and what landed in the holes; `trim`), owner closes, 2, 8 and 7 (log shape),
+//!   1 (acks), 3, 4 and 6 (the model), 14 (every live entry, of the final state and of each
+//!   eligible checkpoint at or above the highest floor, resolves to stored bytes that match;
+//!   `trim`), 9 (every `Unknown` resolves) and 5 (every owner's and compactor's checkpoint skip is
+//!   of a damaged checkpoint, or of one deleted under it, the final owner skips exactly the damaged
+//!   ones newest first, every intact checkpoint equals core's replay of the log up to it and every
+//!   summary matches its checkpoint (`checkpoint_matches_log`), each compactor lists `ckpt/` right
+//!   before each checkpoint put, and every owner's and compactor's index and every checkpoint equal
+//!   the model at their segment, thinned ones read from `history`) and 13a (the newest checkpoint
+//!   that ever landed is still stored; its id is 13).
 //!
 //! Compactors write every checkpoint and summary and do all thinning. A compactor that closes
 //! fails the run like an owner closing `Corrupt` (2) or `StoragePermanent` (10).
@@ -1067,10 +1067,10 @@ fn check_acks(
 }
 
 /// 9: every op resolves. Each valid submitted `op_id` got a definitive ack (`Committed` or
-/// `Conflict`, which 1 matched to the log, or `Expired`, which 11 justified), and a malformed one only `NotCommitted`. For each
-/// op acked `Unknown` or lost, the final owner's `outcome()` is the log's truth, and every
-/// surviving owner that acked it `Unknown` reports either nothing or that truth. A run cut
-/// off at its step cap fails 9 before any of this, in [`check_invariants`].
+/// `Conflict`, which 1 matched to the log, or `Expired`, which 11 justified), and a malformed one
+/// only `NotCommitted`. For each op acked `Unknown` or lost, the final owner's `outcome()` is the
+/// log's truth, and every surviving owner that acked it `Unknown` reports either nothing or that
+/// truth. A run cut off at its step cap fails 9 before any of this, in [`check_invariants`].
 fn check_resolution(
     acks: &[(ClientTag, Outcome, Instant)],
     ctx: &RunContext,

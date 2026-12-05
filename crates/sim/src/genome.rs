@@ -4,11 +4,11 @@
 //! corpus (`crates/sim/corpus/*.genome`) is replayed by a test. A genome maps to a
 //! [`SimConfig`] and an [`OwnerConfig`], so it alone determines a run.
 //!
-//! The knobs are the ones the simulator has: the seed, the latency profile, five of the fault
-//! rates (notice loss is always the standard [`NOTICE_LOSS`]), the owner config (via the fault profile, which sets the checkpoint interval), the
-//! workload's client, op and path counts, the zombie owner, and the crash and pause rates.
-//! The workload's op mix (deletes, blob-sized content, duplicates, ...) is fixed in
-//! [`crate::workload`], so it is not a knob here.
+//! The knobs are the ones the simulator has: the seed, the latency profile, five of the fault rates
+//! (notice loss is always the standard [`NOTICE_LOSS`]), the owner config (via the fault profile,
+//! which sets the checkpoint interval), the workload's client, op and path counts, the zombie
+//! owner, and the crash and pause rates. The workload's op mix (deletes, blob-sized content,
+//! duplicates, ...) is fixed in [`crate::workload`], so it is not a knob here.
 use crate::faults::{unit, FaultRates};
 use crate::real::{sim_config, simulate, FaultProfile, RealRun, CLOCK_SKEW_MS, NOTICE_LOSS};
 use crate::scheduler::SimConfig;

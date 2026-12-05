@@ -295,7 +295,8 @@ pub(super) fn check_checkpoints_match_log(
                     return fail(
                         5,
                         format!(
-                            "checkpoint_matches_log: {} differs from the replay of the log's first {s} segments",
+                            "checkpoint_matches_log: {} differs from the replay of the log's first \
+                             {s} segments",
                             key.as_str()
                         ),
                     );
@@ -398,7 +399,8 @@ pub(super) fn check_list_before_checkpoint_put(
                 return fail(
                     5,
                     format!(
-                        "compactor slot {c} put {} at {}us without a List of ckpt/ right before it that showed nothing at or above it",
+                        "compactor slot {c} put {} at {}us without a List of ckpt/ right before \
+                         it that showed nothing at or above it",
                         key.as_str(),
                         e.start.0
                     ),

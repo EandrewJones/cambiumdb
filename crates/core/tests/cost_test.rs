@@ -195,10 +195,10 @@ fn idle_namespace_costs_its_fallback_poll() {
     }
 }
 
-/// Cost model §8: one open with a 100-segment tail costs about $0.000079 on Standard (3 LIST,
-/// the fence witness's included, 2 PUT, and 134 GETs). The estimate takes the mean tail, half the segments between
-/// checkpoints, so a 200-segment trigger gives a 100-segment tail. Opens are additive, and
-/// each namespace pays its own.
+/// Cost model §8: one open with a 100-segment tail costs about $0.000079 on Standard (3 LIST, the
+/// fence witness's included, 2 PUT, and 134 GETs). The estimate takes the mean tail, half the
+/// segments between checkpoints, so a 200-segment trigger gives a 100-segment tail. Opens are
+/// additive, and each namespace pays its own.
 #[test]
 fn opens_cost_their_requests() {
     let mut i = row(Preset::Balanced, BucketKind::Standard, 0.0);

@@ -42,7 +42,7 @@
 //! | T24 | any -> Closed | a Permanent storage error (StoragePermanent), `HistoryTrimmed`, or any other close that is neither T6 nor T23 |
 //! | T25 | SegmentInFlight -> Idle | segment put -> Created, nothing waiting |
 //! | T26 | LoadCheckpoint -> LoadCheckpoint or ProbeTail | a listed checkpoint is bad (missing, CRC, decode); fall back to an older one or an empty index (`Notice::CheckpointSkipped`) |
-//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint at or above our fence slot, confirmed by a listed summary at or above it; restart |
+//! | T27 | CheckFence -> LoadCheckpoint | a listed checkpoint at or above our fence slot, confirmed by a listed summary at or above it; restart (refunded if the next load ends at our fence) |
 //! | T28 | CheckBreak -> LoadCheckpoint | replay's hash chain broke at a slot, and a listed summary is at or above it; restart |
 //!
 //! # Compactor transitions
@@ -63,7 +63,7 @@
 //! | C8 | Write -> Load | a listed checkpoint at or above ours; reload |
 //! | C9 | any -> Idle | chain or decode failure; `CompactorReloaded`; index dropped |
 //! | C10 | Idle -> Idle | fallback poll found new slots |
-//! | C11 | any -> Closed | `Permanent` storage error |
+//! | C11 | any -> Closed | `Permanent` storage error, or any other close |
 //! | C12 | Write -> Gc | a finished write with `log_retention` set; garbage collection starts |
 //! | C13 | Gc -> Idle | a floor was chosen and its plan carried out; `Notice::GcPass` |
 //! | C14 | Gc -> Idle | nothing to trim (fewer eligible checkpoints than kept) or aborted (the floor's summary is not at hand) |
@@ -78,7 +78,8 @@
 //! - **C6** is recorded when the write starts, so a grant that finds a resident index
 //!   complete and due records C3 then C6.
 //! - **C7** is a finished write only. A write that gives up (the read-back differed, or an
-//!   existing checkpoint was not equivalent) also returns to idle but records nothing.
+//!   existing checkpoint was not equivalent) also returns to idle but records nothing; a
+//!   read-back that differed emits `Notice::CheckpointSkipped` (`Damaged`).
 //! - **C9** is recorded by every dropped index with a `CompactorReloaded` notice (a segment
 //!   failing its checks, a notified slot found empty).
 //! - **C10** is one per slot the poll finds.
@@ -107,8 +108,9 @@
 //!   checkpoint at or above our fence slot and its `sum/` List a summary there (an unsummarised
 //!   checkpoint lets the fence stand, T7). A restart that re-lists because every checkpoint at
 //!   or above the abandoned fence was bad (each one T26) records nothing more, like a retry,
-//!   though it counts toward `max_recovery_restarts`. The `HistoryTrimmed` close once they are
-//!   used up is T24.
+//!   though it counts toward `max_recovery_restarts`. A restart whose next load accepts the
+//!   checkpoint ending at the fence it abandoned was benign and is refunded (ruling R47, at
+//!   most 8 per open). The `HistoryTrimmed` close once they are used up is T24.
 //! - **T28** is recorded when the break witness restarts recovery: replay (the tail probe, or
 //!   the slot rule absorbing a predecessor) met a segment whose `prev_hash` is not the last
 //!   hash, and the `sum/` List showed a summary at or above that slot. It counts toward

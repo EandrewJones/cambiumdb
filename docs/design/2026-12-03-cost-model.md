@@ -251,19 +251,20 @@ The design that was rejected decoded every retained checkpoint every pass: N_kee
 - **A per-checkpoint summary object** holds the pin set (segment numbers with live inline entries, about 2 B each delta-encoded) and `epoch_starts`.
 - **Per-segment refcounts** (live inline entries per segment) are maintained by the compactor as it applies segments: 16 B per segment that has a live entry. The pin set is then {segments with refcount > 0}.
 
-Cost of one GC pass:
+Cost of one GC pass, as built (the request budget's `trim` rows pin it):
 
 | step | requests | notes |
 |---|---|---|
-| list `ckpt/` | ⌈N_ckpt / 1,000⌉ LIST | 1 with thinning on |
-| read the floor's summary | 1 GET, small | none of C |
-| delete log slots in (F_prev, F] minus pins and fences | DELETEs, free | computed from known slot numbers; **no LIST needed** |
-| delete blobs keyed to slots in (F_prev, F] not pinned | DELETEs, free | needs a LIST of `blob/<slot>/` per slot range, or blob keys recorded in the summary (recommended: no LIST) |
-| delete checkpoints older than the floor | DELETEs, free | |
-| stray sweep | ⌈keys ≤ F / 1,000⌉ LIST | only pins, kept fences and strays live below F |
+| list `sum/`, then `ckpt/` | 2 LIST | 1 page each with thinning on; the budget's `per-gc-pass-max 2` |
+| read summaries this compactor does not hold | GETs, small, usually 0 | its own summaries are kept in memory from writing them; after a restart, about `keep_checkpoints` |
+| delete log slots in [F_prev, F) minus pins and fences | DELETEs, free | `log/F` is kept (ruling R36); computed from known slot numbers, **no LIST needed** |
+| delete blobs keyed to slots in (F_prev, F] not pinned | DELETEs, free | blob keys are slot-keyed and the pin set is in the summary: no LIST |
+| delete checkpoints and summaries older than the floor | DELETEs, free | |
+| stray sweep, every `gc_sweep_every` passes | about 2 × Σ digits(F) LIST, plus ⌈keys ≤ F / 1,000⌉ further pages | one LIST per digit prefix of `1..=F`, for `log/` and for `blob/`; measured 46 per sweep in the `trim` budget run |
 
 - **Steady-state passes need no `log/` LIST at all.** Strays (junk fences abandoned by rule 2) can only appear at slots that were already deleted, so they are rare and lie below the floor. Sweep them every `gc_sweep_every` passes (for example 100), or when a `CheckpointSkipped`/T27 notice suggests one.
-- A sweep lists about P·H_k/k + epochs keys. For example P = 1 M and k = 25 gives about 152,000 keys: 152 LISTs, $0.00076 on Standard.
+- A sweep issues one LIST per digit prefix (Express has no `start-after`), about 2 × Σ digits(F): 46 measured in the budget run, roughly 2 × 9 × 20 = 360 at most. At $5 per million LISTs that is about $0.0002 to $0.002 per sweep, and a sweep runs once every 100 passes by default: negligible.
+- It also pages through the keys it finds, about P·H_k/k + epochs keys. For example P = 1 M and k = 25 gives about 152,000 keys: 152 more pages, $0.00076 on Standard.
 - On Standard, `start-after = log/<F_prev>` can bound a listing to the new range. On Express there is no `start-after` and no order, so narrow with digit prefixes of the 20-digit slot instead (`log/000000000000012…`). That works on both.
 - **The first pass lists the whole history** in the #9 design: s × age keys. A month at 38 segments/s is 10⁸ keys: 10⁵ LISTs, $0.50, about 50 minutes serial. That is cheap but slow. The range-delete design avoids it: delete (0, F] by number in windows of `probe_window`, and DELETE is free.
 - **LIST is not a cost driver.** At $5 per million pages of 1,000 keys it adds at most about N_keep/1,000 PUT-equivalents per segment. It matters only through latency on the first pass.
@@ -366,6 +367,7 @@ cost per read = (1 − hit) · (p_get + p_down · bytes)
 - Ranged GETs are right: whole-segment GETs would cost up to 8 MiB of retrieval each on Express.
 - Commits do not seed the cache, so the first read of a value just written always misses. Seeding the cache from the owner's committed bytes is a cheap latency and cost win for read-your-writes workloads.
 - `state_at` costs one GET of C plus whole-segment GETs of the replayed tail.
+- With log retention on, a read that meets a missing object or failed check costs one `sum/` LIST to tell `Trimmed` from `Corrupt` (ruling R48: the floor is estimated from the summaries alone). A `state_at` that fails also re-lists `ckpt/` once per attempt to look for a newer checkpoint. Only failing reads pay this, so it is not a cost driver.
 
 **Blobs.** A value over `inline_threshold` (16 KiB) costs its own PUT, before the segment PUT and serial with it:
 - an op with one 17 KiB value costs $5 per million in blob PUTs on Standard on top of its segment share, whatever the batching;
@@ -415,7 +417,7 @@ This scales linearly in n. With 10,000 idle open namespaces the 1 s poll costs $
 | `probe_window` / `probe_bytes` | count / B | 32 / 64 MiB | yes | open latency against memory | tail time ∝ 1/window; misses = window | 32 to 256 |
 | `cache_bytes` | B | 256 MiB | yes (`with_cache_bytes`) | memory against read GETs | GETs = misses | workload-dependent |
 | `idle_close_after` | s | none | **new** | memory of idle namespaces against open cost | 1 open (§8) per wake-up | ≥ 10 × the open time |
-| `gc_sweep_every` | passes | every pass (#9) | **new** | stray-key latency against LIST cost | LIST ≈ keys below F / 1,000 per sweep | 10 to 1,000 |
+| `gc_sweep_every` | passes | every pass (#9) | **new** | stray-key latency against LIST cost | LIST ≈ 2 × Σ digits(F) + keys below F / 1,000 per sweep | 10 to 1,000 |
 
 ### Presets
 

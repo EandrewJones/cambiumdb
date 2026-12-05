@@ -4,6 +4,8 @@ Tokio driver and Rust API for the log engine. Each open namespace runs one `Owne
 
 Checkpoints are written off the commit path. `EngineConfig::compactor` (default `Some`) sets each namespace's checkpoint policy, and `None` writes no checkpoints. `compactor_workers` (default 1) sets the worker threads; `0` runs the compactors on the caller's runtime and is for tests and embedding only. `compactor_memory_bytes` (default 0) is the budget for resident indexes. `idle_close_after` closes an idle namespace, and the next call reopens it. `Engine::compaction_stats()` reports the pool's queue, grants and evictions. See [docs/operations.md](../../docs/operations.md) for the knobs.
 
+Log retention is off by default. `CompactorConfig::log_retention` turns it on: the compactor then deletes log segments, blobs and checkpoints below a floor, a read below it returns `ReadError::Trimmed`, and an open whose recovery keeps meeting trimmed history fails `OpenError::HistoryTrimmed`. See [docs/operations.md](../../docs/operations.md#log-retention).
+
 A namespace is the unit of ownership and ordering. An op carries requirements on several paths and either commits atomically at one sequence number or yields a conflict record. You can read current state and load state as of an earlier sequence number.
 
 This crate is not wired into the CambiumDB service, which still runs Design A. See the [design](../../docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md).

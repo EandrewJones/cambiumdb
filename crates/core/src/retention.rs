@@ -7,13 +7,13 @@
 //! (live inline entries) or it starts an epoch (a kept fence); the floor's own slot `log/F` is
 //! always kept. At or below it, GC deletes a blob unless the floor's summary pins it.
 //!
-//! Why `log/F` stays: were it deleted, a stale recovering owner could fence a junk segment
-//! into it, and another owner replaying from an older checkpoint would read that junk as
-//! history and fence at F + 1, where no checkpoint at or above its fence witnesses the hole.
-//! With `log/F` kept, a hole is always strictly below a checkpoint, so any fence in one, and
-//! any fence built on a replay through one, is witnessed. Strictly below the floor's checkpoint it deletes checkpoints and
-//! summaries, each checkpoint before its summary. Nothing outside the namespace's `log/`,
-//! `blob/`, `ckpt/` and `sum/` is ever planned, so `epoch/` objects are never deleted.
+//! Why `log/F` stays: were it deleted, a stale recovering owner could fence a junk segment into it,
+//! and another owner replaying from an older checkpoint would read that junk as history and fence
+//! at F + 1, where no checkpoint at or above its fence witnesses the hole. With `log/F` kept, a
+//! hole is always strictly below a checkpoint, so any fence in one, and any fence built on a replay
+//! through one, is witnessed. Strictly below the floor's checkpoint it deletes checkpoints and
+//! summaries, each checkpoint before its summary. Nothing outside the namespace's `log/`, `blob/`,
+//! `ckpt/` and `sum/` is ever planned, so `epoch/` objects are never deleted.
 use crate::keys;
 use crate::storage::Key;
 use crate::types::{CheckpointSummary, Namespace, SegNo, Seq};

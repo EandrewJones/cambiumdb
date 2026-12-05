@@ -270,8 +270,9 @@ fn items_list_and_display() {
     assert!(T28.describe().contains("hash chain"));
 }
 
-/// GC deleted `log/2` under `ckpt/2` (summarised), which the owner's listing missed: the fence lands in the
-/// hole, the witness lists `ckpt/2` (T27), and the restart loads it and serves (T3 again).
+/// GC deleted `log/2` under `ckpt/2` (summarised), which the owner's listing missed: the fence
+/// lands in the hole, the witness lists `ckpt/2` (T27), and the restart loads it and serves (T3
+/// again).
 #[test]
 fn witness_restart_counts_t27() {
     let log = build_log(

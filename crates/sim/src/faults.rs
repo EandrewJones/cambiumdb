@@ -119,8 +119,9 @@ pub fn unit(rng: &mut ChaCha8Rng) -> f64 {
     (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// `ambiguous_ok` is true for puts and deletes. Always consumes exactly one draw, so the random stream does not depend on the request kind.
-/// A `CorruptCheckpoint` comes back with `pick: 0`; the caller draws the real pick.
+/// `ambiguous_ok` is true for puts and deletes. Always consumes exactly one draw, so the random
+/// stream does not depend on the request kind. A `CorruptCheckpoint` comes back with `pick: 0`; the
+/// caller draws the real pick.
 pub fn roll(
     rates: &FaultRates,
     rng: &mut ChaCha8Rng,

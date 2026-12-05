@@ -334,17 +334,17 @@ struct Call<'a> {
 }
 
 /// The reference. Per key it tries every reading of the Ambiguous deletes (each landed or not).
-/// Each delete read as effective takes effect at one instant of its call (every candidate is
-/// tried, the boundaries of the key's other calls inside it), which cuts the key's history into
-/// intervals. A call entirely after an instant is in a later interval, one entirely before it
-/// in an earlier one, and one that straddles it may be in either (every choice is tried). Inside
-/// each interval the rules are: (R1) at most one Created; (R2) after a Created or AlreadyExists
-/// put ends, every Get returns bytes (the Created bytes, for a Created put) and every List
-/// covering the key contains it; (R3) the Gets in an Ambiguous put's window (it ends when another Created or
-/// Ambiguous put that was not entirely before it could take effect) that return None or
-/// its bytes all agree on whether it landed; (R7) after a Get returned bytes or a List
-/// contained the key, later calls see it; (R9) after a delete, reads see the key only if some
-/// put started in that interval.
+/// Each delete read as effective takes effect at one instant of its call (every candidate is tried,
+/// the boundaries of the key's other calls inside it), which cuts the key's history into intervals.
+/// A call entirely after an instant is in a later interval, one entirely before it in an earlier
+/// one, and one that straddles it may be in either (every choice is tried). Inside each interval
+/// the rules are: (R1) at most one Created; (R2) after a Created or AlreadyExists put ends, every
+/// Get returns bytes (the Created bytes, for a Created put) and every List covering the key
+/// contains it; (R3) the Gets in an Ambiguous put's window (it ends when another Created or
+/// Ambiguous put that was not entirely before it could take effect) that return None or its bytes
+/// all agree on whether it landed; (R7) after a Get returned bytes or a List contained the key,
+/// later calls see it; (R9) after a delete, reads see the key only if some put started in that
+/// interval.
 fn reference_passes(trace: &[TraceEvent]) -> bool {
     KEYS.iter().all(|name| {
         let k = key(name);

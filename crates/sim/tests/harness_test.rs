@@ -316,11 +316,11 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
     // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 297, trace 66") after
     // the ratio checkpoint trigger (sim policy: 4 to 8 segments; it was "steps 315, trace 72"
-    // with a checkpoint every 8) and the format-v3 change (time-embedded op ids shift the workload's ids and the encoded
-    // sizes). The wall clock, skew and 20 s retention leave this seed's run as it was (no
-    // resubmit of it is acked `Expired`). It was "steps 247, trace 30" before the
-    // corrupt-checkpoint fault existed; what this test guards is that the fault stays off in
-    // the standard profile, not the exact numbers.
+    // with a checkpoint every 8) and the format-v3 change (time-embedded op ids shift the
+    // workload's ids and the encoded sizes). The wall clock, skew and 20 s retention leave this
+    // seed's run as it was (no resubmit of it is acked `Expired`). It was "steps 247, trace 30"
+    // before the corrupt-checkpoint fault existed; what this test guards is that the fault stays
+    // off in the standard profile, not the exact numbers.
     // Checkpoint thinning then added a List and a Delete after confirmed checkpoints ("steps 295,
     // trace 70"): the trace grew by those requests, and the run's shape moved a little with the
     // timing (fewer resubmits).

@@ -278,7 +278,7 @@ fn summary_lists_pinned_and_written_blobs() {
         },
         metadata: Metadata::new(),
     };
-    let segs = vec![
+    let mut segs = vec![
         (
             seg(
                 1,
@@ -306,7 +306,6 @@ fn summary_lists_pinned_and_written_blobs() {
             h(12),
         ),
     ];
-    let mut segs = segs;
     // Segment 3 overwrites c with an inline put: its blob leaves pinned_blobs.
     segs.push((
         seg(

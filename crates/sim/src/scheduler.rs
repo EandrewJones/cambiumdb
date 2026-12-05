@@ -883,11 +883,12 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         Some(compactor)
     }
 
-    /// Takes one step, then, after a step of an owner (or a client), crashes and pauses owners
-    /// at their rates, or, after a compactor's step, crashes a compactor at the crash rate; so
-    /// compactor activity does not change how often owners crash or pause. Returns false, doing nothing, once the run is quiet (nothing left but idle
-    /// compactors' timers, see [`Sim::is_drained`]; after the idle tail, the first time), the
-    /// step cap is reached or the monitor has reported a violation.
+    /// Takes one step, then, after a step of an owner (or a client), crashes and pauses owners at
+    /// their rates, or, after a compactor's step, crashes a compactor at the crash rate; so
+    /// compactor activity does not change how often owners crash or pause. Returns false, doing
+    /// nothing, once the run is quiet (nothing left but idle compactors' timers, see
+    /// [`Sim::is_drained`]; after the idle tail, the first time), the step cap is reached or the
+    /// monitor has reported a violation.
     pub fn advance(&mut self) -> bool {
         if self.violation.is_some() || self.steps >= self.max_steps {
             return false;
@@ -1529,7 +1530,7 @@ fn forced_outcome(
         request,
         StorageRequest::PutIfAbsent { .. } | StorageRequest::Delete { .. }
     );
-    let is_ckpt_put = matches!(request, StorageRequest::PutIfAbsent { .. });
+    let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
     let fault = match *force {
         ForcedFault::None => Fault::None,
         ForcedFault::Transient => Fault::Transient,
@@ -1544,7 +1545,7 @@ fn forced_outcome(
                 op_name(request)
             ));
         }
-        ForcedFault::CorruptCheckpoint { byte } if is_ckpt_put && class == KeyClass::Ckpt => {
+        ForcedFault::CorruptCheckpoint { byte } if is_put && class == KeyClass::Ckpt => {
             Fault::CorruptCheckpoint { pick: byte }
         }
         ForcedFault::CorruptCheckpoint { .. } => {

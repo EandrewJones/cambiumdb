@@ -176,9 +176,9 @@ fn refilled(state: &State) -> impl Iterator<Item = &bytes::Bytes> {
 /// Every refill is an empty fence, and no owner acks definitively (`Committed` or `Conflict`)
 /// between its put refilling a slot and restarting recovery (the model marks such acks
 /// `on_junk_fence`; ruling R44: the spec's "never acks", where the brief said "no Committed").
-/// `NotCommitted` and a closing owner's `Unknown` stay allowed: they claim nothing. A refill another
-/// owner's orphaned put made is checked for its content only: that owner crashed, closed, or
-/// abandoned the put.
+/// `NotCommitted` and a closing owner's `Unknown` stay allowed: they claim nothing. A refill
+/// another owner's orphaned put made is checked for its content only: that owner crashed, closed,
+/// or abandoned the put.
 fn junk_only_in_holes(state: &State) -> bool {
     // Nothing deleted yet: no slot was ever refilled, and no ack is marked.
     if state.history.is_empty() {

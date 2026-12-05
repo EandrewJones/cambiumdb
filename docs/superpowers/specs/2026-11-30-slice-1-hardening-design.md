@@ -53,12 +53,12 @@ There is no production and there are no users. Format versions, API signatures a
 **Bad checkpoint**: any of
 - listed but missing (Get returns `None`);
 - `decode_checkpoint` fails (truncated, bad magic, unsupported version, CRC mismatch, undecodable body);
-- its `namespace` or `segment` does not match the key it was read from.
+- its `namespace` or `segment` does not match the key it was read from, or its `last_seq` does not match the key's.
 
 **What is not a bad checkpoint**, and keeps today's outcome:
 - checkpoint `epoch` above ours: `Fenced`. A newer owner exists; that is not damage.
 - checkpoint `epoch` equal to ours: `Corrupt`. Impossible without a bug.
-- a checkpoint that decodes and matches its key but whose contents disagree with the log (its `last_hash` fails the chain check on the first tail segment): `Corrupt`. A CRC-valid checkpoint with wrong content is a writer bug, and hiding it behind a silent fallback would make that bug invisible. This is the slice 1 behaviour, kept on purpose.
+- a checkpoint that decodes and matches its key but whose contents disagree with the log (its `last_hash` fails the chain check on the first tail segment): `Corrupt`, unless a summary stands at or above the broken slot (retention spec §3.2, ruling R39): then recovery restarts. A CRC-valid checkpoint with wrong content is a writer bug, and hiding it behind a silent fallback would make that bug invisible. This is the slice 1 behaviour, kept on purpose.
 
 **Notice output.** `Output` gains a variant:
 

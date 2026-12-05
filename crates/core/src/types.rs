@@ -349,7 +349,9 @@ pub struct OwnerConfig {
     ///
     /// Trades: latency at low load for fewer PUTs per op.
     pub target_ops_per_segment: Option<u32>,
-    /// The longest the adaptive window may wait. Only used with `target_ops_per_segment`.
+    /// The longest the adaptive window may wait. Only used with `target_ops_per_segment`. A
+    /// lone op at a low arrival rate waits this long too, since its window is computed from
+    /// the rate, not from whether more ops follow.
     ///
     /// Unit: microseconds. Default: 1,000,000. Safe range: at least `window_us`, at most
     /// 1,000,000.
@@ -422,7 +424,8 @@ pub struct OwnerConfig {
     pub max_future_ms: u64,
     /// How many times recovery restarts when its fence witness (a `ckpt/` List after the
     /// fence lands) shows that log history it read was deleted, before closing
-    /// `CloseReason::HistoryTrimmed`.
+    /// `CloseReason::HistoryTrimmed`. A restart whose next load accepts the checkpoint ending
+    /// at the fence it abandoned was benign and is not counted, up to 8 per open.
     ///
     /// Unit: count. Default: 3. Safe range: 1 to 10.
     ///
