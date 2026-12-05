@@ -113,6 +113,16 @@ impl Bounds {
         }
     }
 
+    /// The two trim searches combined (a crash and two checkpoints: a restarted owner meets a
+    /// rising floor), run weekly by `trim_model_holds_full`: over 55M states and 15 minutes
+    /// (ruling R45; not measured to completion locally).
+    pub fn trim_full() -> Bounds {
+        Bounds {
+            checkpoints: 2,
+            ..Bounds::trim_ci()
+        }
+    }
+
     /// Fixed submissions: `ops` distinct ops, then op 0 again.
     fn submissions(&self) -> u8 {
         self.ops + 1
@@ -178,13 +188,17 @@ pub enum Action {
     /// Only without log retention (with it, `PlanGc` deletes the old checkpoints).
     Thin,
     /// The compactor's GC pass, planned atomically from storage (log retention on): lists
-    /// `ckpt/` and `sum/`, takes the floor (`retention::choose_floor` over the summarised
-    /// checkpoints whose summary's sha matches), and plans a sweep (`retention::plan_sweep` over
-    /// `log/` and `blob/` listed below the floor, plus `retention::plan_range`'s checkpoints and
-    /// summaries below it). The planned keys join [`State::pending_deletes`].
-    PlanGc,
+    /// `ckpt/` and `sum/` and takes the floor (`retention::choose_floor` over the summarised
+    /// checkpoints whose summary's sha matches). A sweep (always offered, as after a compactor
+    /// start) plans `retention::plan_sweep` over `log/` and `blob/` listed below the floor, plus
+    /// `retention::plan_range`'s checkpoints and summaries below it; a steady-state pass
+    /// (offered once a pass has chosen a floor, [`State::gc_floor`]) plans
+    /// `retention::plan_range` from that previous floor, by number. The planned keys join
+    /// [`State::pending_deletes`].
+    PlanGc { sweep: bool },
     /// One pending delete lands. The deletes of a plan land in any order, any time later, or
-    /// never (the compactor crashed), so a stale plan's delete can land after newer writes.
+    /// never (the compactor crashed; GC then stops for the rest of the run, since the next pass
+    /// waits for them), so a stale plan's delete can land after newer writes.
     Delete(Key),
 }
 
@@ -272,6 +286,9 @@ pub struct State {
     pub ever_deleted: BTreeSet<Key>,
     /// GC deletes planned but not landed.
     pub pending_deletes: BTreeSet<Key>,
+    /// The floor checkpoint's bytes of the last GC pass that planned deletes: the compactor's
+    /// memory of its previous floor, and the floor every pending delete was planned below.
+    pub gc_floor: Option<Bytes>,
     /// Evidence for the trim model's reachability checks, recorded only with log retention on
     /// (so the other bounds' state counts do not move); see [`Reached`].
     pub reached: Reached,
@@ -422,11 +439,24 @@ impl State {
 
     /// A put of `bytes` at `key` would refill a deleted log slot with something else.
     pub(crate) fn refills(&self, key: &Key, bytes: &Bytes) -> bool {
-        !self.storage.contains_key(key) && self.history.get(key).is_some_and(|h| h != bytes)
+        !self.storage.contains_key(key) && self.differs_from_history(key, bytes)
     }
 
-    /// The compactor's GC pass (see [`Action::PlanGc`]): the keys it would delete, or `None`
-    /// with fewer than `keep` eligible checkpoints.
+    /// `bytes` at log key `key` are not what first landed there, which was deleted since: a
+    /// refill (or, absent from storage, would be one).
+    pub(crate) fn differs_from_history(&self, key: &Key, bytes: &Bytes) -> bool {
+        self.history.get(key).is_some_and(|h| h != bytes)
+    }
+
+    /// The segment of the last GC pass's floor, if a pass has planned deletes.
+    pub(crate) fn gc_floor_segment(&self) -> Option<u64> {
+        let bytes = self.gc_floor.as_ref()?;
+        memo::checkpoint_facts(bytes).map(|f| f.segment.0)
+    }
+
+    /// The compactor's GC pass (see [`Action::PlanGc`]): the keys it would delete and the floor
+    /// checkpoint's bytes, or `None` with fewer than `keep` eligible checkpoints (or, for a
+    /// steady-state pass, no previous floor).
     ///
     /// The compactor knows the sha of every listed checkpoint (it wrote or loaded it; storage
     /// is honest to it), so a listed summary counts when it decodes, names its key's
@@ -434,7 +464,7 @@ impl State {
     /// the checkpoint's bytes, as a compactor holds the summaries it wrote: byte for byte the
     /// stored one whenever the floor is summarised, which only `GcUsesUnsummarisedFloor`
     /// breaks.
-    fn plan_gc(&self, keep: u32) -> Option<Vec<Key>> {
+    fn plan_gc(&self, keep: u32, sweep: bool) -> Option<(Vec<Key>, Bytes)> {
         let ns = namespace();
         let ckpts = self.list(&keys::ckpt_prefix(&ns));
         let sums = self.list(&keys::sum_prefix(&ns));
@@ -450,8 +480,21 @@ impl State {
             })
             .collect();
         let (s, q) = choose_floor(keep, &eligible_newest_first(&ckpts, &verified))?;
-        let floor =
-            memo::checkpoint_facts(self.storage.get(&keys::ckpt(&ns, s, q))?)?.summary_value;
+        let floor_bytes = self.storage.get(&keys::ckpt(&ns, s, q))?.clone();
+        let floor = memo::checkpoint_facts(&floor_bytes)?.summary_value;
+        if !sweep {
+            let prev = memo::checkpoint_facts(self.gc_floor.as_ref()?)?.summary_value;
+            let plan = plan_range(
+                &ns,
+                prev.segment,
+                &floor,
+                &verified,
+                &ckpts,
+                &sums,
+                Some(&prev),
+            );
+            return Some((plan.delete, floor_bytes));
+        }
         let below = |base: Key| -> Vec<Key> {
             prefixes_at_or_below(&base, floor.segment)
                 .iter()
@@ -462,7 +505,7 @@ impl State {
         let listed_blobs = below(keys::blob_prefix(&ns));
         let mut plan = plan_sweep(&ns, &floor, &listed_log, &listed_blobs).delete;
         plan.extend(plan_range(&ns, floor.segment, &floor, &[], &ckpts, &sums, None).delete);
-        Some(plan)
+        Some((plan, floor_bytes))
     }
 
     /// Some summary of `ckpt/<n>` is stored.
@@ -536,7 +579,7 @@ impl State {
                 let junk = self
                     .storage
                     .get(key)
-                    .filter(|b| self.history.get(key).is_some_and(|h| h != *b))
+                    .filter(|b| self.differs_from_history(key, b))
                     .and_then(memo::segment);
                 self.reached.junk_replayed |= junk.is_some_and(|j| j.header.epoch != epoch);
             }
@@ -791,6 +834,7 @@ impl Model for OwnerModel {
             history: BTreeMap::new(),
             ever_deleted: BTreeSet::new(),
             pending_deletes: BTreeSet::new(),
+            gc_floor: None,
             reached: Reached::default(),
         };
         for slot in 0..state.slots.len() {
@@ -855,7 +899,13 @@ impl Model for OwnerModel {
                 actions.push(Action::Crash { owner });
             }
         }
-        actions.extend((0..state.orphans.len()).map(|put| Action::Land { put }));
+        // Only onto an absent key: with log retention an orphan stays while its key exists,
+        // and lands once a delete has freed it.
+        actions.extend(
+            (0..state.orphans.len())
+                .filter(|&put| !state.storage.contains_key(&state.orphans[put].0))
+                .map(|put| Action::Land { put }),
+        );
         // Offered on cheap key checks; `next_state` replays and drops the action (`None`) if
         // the log does not replay or the checkpoint does not decode.
         if state.checkpoints < b.checkpoints {
@@ -890,7 +940,10 @@ impl Model for OwnerModel {
             // One pass at a time: the next plans once every delete of the last has landed.
             // `next_state` plans, and drops the action if it plans no delete.
             if !have.is_empty() && state.pending_deletes.is_empty() {
-                actions.push(Action::PlanGc);
+                actions.push(Action::PlanGc { sweep: true });
+                if state.gc_floor.is_some() {
+                    actions.push(Action::PlanGc { sweep: false });
+                }
             }
             // A delete of an absent key would change nothing.
             actions.extend(
@@ -937,7 +990,9 @@ impl Model for OwnerModel {
             }
             Action::Land { put } => {
                 let (key, bytes) = state.orphans.remove(put);
-                state.put(&key, &bytes);
+                if state.put(&key, &bytes) != PutOutcome::Created {
+                    return None;
+                }
                 state.orphan_landed = true;
             }
             Action::WriteCheckpoint(n) => {
@@ -968,13 +1023,19 @@ impl Model for OwnerModel {
                 }
                 state.thinned = true;
             }
-            Action::PlanGc => {
-                let plan = state.plan_gc(self.bounds.keep?)?;
-                let before = state.pending_deletes.len();
-                state.pending_deletes.extend(plan);
-                if state.pending_deletes.len() == before {
+            Action::PlanGc { sweep } => {
+                let (plan, floor) = state.plan_gc(self.bounds.keep?, sweep)?;
+                // Only keys stored now: a range pass plans by number, and deleting an absent
+                // key changes nothing (a later refill there is swept by a later pass).
+                let plan: BTreeSet<Key> = plan
+                    .into_iter()
+                    .filter(|k| state.storage.contains_key(k))
+                    .collect();
+                if plan.is_empty() {
                     return None;
                 }
+                state.pending_deletes = plan;
+                state.gc_floor = Some(floor);
             }
             Action::Delete(key) => {
                 state.pending_deletes.remove(&key);

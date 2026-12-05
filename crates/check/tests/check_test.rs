@@ -4,12 +4,11 @@
 //! known not to be vacuous.
 use cambiumdb_check::model::{Action, Bounds, HasBounds, OwnerModel, State};
 use cambiumdb_check::properties::{
-    properties, COMMITTED_ACKS_IN_LOG, JUNK_ONLY_IN_HOLES, KEPT_FENCES_KEPT,
-    STALE_PUT_AT_KEPT_FENCE,
+    properties, COMMITTED_ACKS_IN_LOG, JUNK_ONLY_IN_HOLES, KEPT_FENCES_KEPT, ORPHAN_LANDS,
 };
 use cambiumdb_core::mutation::{self, Mutation};
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Crashes and faults, no checkpoints. Every PR.
 #[test]
@@ -135,19 +134,23 @@ fn trim_model_holds_at_two_checkpoints() {
     );
     assert!(checker.is_done());
     for p in (OwnerModel { bounds }).properties() {
-        if p.expectation == Expectation::Always {
-            checker.assert_no_discovery(p.name);
+        match p.expectation {
+            Expectation::Always => checker.assert_no_discovery(p.name),
+            _ if p.name == ORPHAN_LANDS => {}
+            _ => {
+                checker.assert_any_discovery(p.name);
+            }
         }
     }
-    for reach in [
-        "reach: a delete happened",
-        "reach: a junk fence lands in a GC hole",
-        "reach: T27, the fence witness restarts recovery",
-        "reach: a checkpoint is thinned",
-        STALE_PUT_AT_KEPT_FENCE,
-    ] {
-        checker.assert_any_discovery(reach);
-    }
+}
+
+/// The two trim searches combined: a crash and two checkpoints, so a restarted owner meets a
+/// rising floor. Too slow for every PR (over 55M states, 15 minutes), so the weekly
+/// `model-check-full` workflow runs it with `--ignored` (ruling R45).
+#[test]
+#[ignore = "weekly: cargo test -p cambiumdb-check --profile sweep -- --ignored"]
+fn trim_model_holds_full() {
+    exhaustive(Bounds::trim_full());
 }
 
 /// An owner that serves as soon as its fence lands serves on a junk fence it put into a GC
@@ -197,6 +200,10 @@ fn trim_catches_unsummarised_floor() {
     );
 }
 
+/// A catch that has not failed by then is reported as not caught (the catches take at most a
+/// minute or so), instead of running until the CI step's timeout.
+const CATCH_TIMEOUT: Duration = Duration::from_secs(300);
+
 enum Search {
     /// Finds a shortest counterexample, but holds the whole frontier: small bounds only.
     BreadthFirst,
@@ -213,32 +220,87 @@ fn catches(bounds: Bounds, mutation: Mutation, property: &'static str, search: S
     }
     .checker()
     .threads(4)
+    .timeout(CATCH_TIMEOUT)
     .finish_when(HasDiscoveries::AnyOf([property].into()));
-    match search {
+    let path = match search {
         Search::BreadthFirst => report(builder.spawn_bfs().join(), mutation, property, started),
         Search::DepthFirst => report(builder.spawn_dfs().join(), mutation, property, started),
+    };
+    assert!(
+        diverges_unmutated(bounds, &path),
+        "the unmutated model follows {mutation:?}'s counterexample to {property:?} step for \
+         step, so the mutation is not what breaks it"
+    );
+}
+
+/// The control is not vacuous: it follows a path the unmutated model took itself.
+#[test]
+fn catch_control_follows_an_unmutated_path() {
+    let bounds = Bounds::ci();
+    let checker = OwnerModel { bounds }
+        .checker()
+        .finish_when(HasDiscoveries::AnyOf(["reach: a Committed ack"].into()))
+        .spawn_bfs()
+        .join();
+    let path = checker
+        .discovery("reach: a Committed ack")
+        .expect("a Committed ack")
+        .into_vec();
+    assert!(path.len() > 1);
+    assert!(!diverges_unmutated(bounds, &path));
+}
+
+/// The control for a catch: replays the counterexample's actions with the mutation off. True
+/// if some step is not taken or leads elsewhere, so the mutation is what produced the
+/// counterexample (the unmutated model cannot follow it to the violating state).
+fn diverges_unmutated(bounds: Bounds, path: &[(State, Option<Action>)]) -> bool {
+    mutation::set(None);
+    let model = OwnerModel { bounds };
+    let Some((first, _)) = path.first() else {
+        return true;
+    };
+    let mut state = model
+        .init_states()
+        .into_iter()
+        .next()
+        .expect("one initial state");
+    if &state != first {
+        return true;
     }
+    for window in path.windows(2) {
+        let (Some(action), (expected, _)) = (window[0].1.clone(), &window[1]) else {
+            return true;
+        };
+        match model.next_state(&state, action) {
+            Some(next) if &next == expected => state = next,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Rebuilds the counterexample to `property` (with `mutation` on, as the checker ran it).
+/// The path to the counterexample, with each state and the action taken from it.
 fn report(
     checker: impl Checker<Mutated>,
     mutation: Mutation,
     property: &'static str,
     started: Instant,
-) {
+) -> Vec<(State, Option<Action>)> {
     mutation::set(Some(mutation));
     let found = checker.discovery(property);
     mutation::set(None);
-    let actions = found
+    let path = found
         .unwrap_or_else(|| panic!("{mutation:?} is caught by {property:?}"))
-        .into_actions();
+        .into_vec();
+    let actions: Vec<&Action> = path.iter().filter_map(|(_, a)| a.as_ref()).collect();
     eprintln!(
         "{mutation:?} caught by {property:?} in {} steps ({} unique states, {:.1?}): {actions:?}",
         actions.len(),
         checker.unique_state_count(),
         started.elapsed()
     );
+    path
 }
 
 /// Thinning needs two checkpoints, which the other bounds (one at most) never reach, so a

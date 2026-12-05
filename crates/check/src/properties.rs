@@ -29,8 +29,14 @@ pub const EXACTLY_ONCE: &str = "one op_id commits at most once and its acks agre
 /// owner's empty fence, which its witness then abandons. A byte-identical refill (an owner
 /// re-putting the very segment that first landed there) is not a resurrection.
 pub const JUNK_ONLY_IN_HOLES: &str = "a Created put at a previously occupied log key is an \
-    empty fence whose owner acks no Committed before restarting recovery";
+    empty fence whose owner acks nothing definitive before restarting recovery";
 pub const KEPT_FENCES_KEPT: &str = "kept fences are never deleted";
+/// Ruling R36: the floor's own slot `log/F` is never deleted (nor anything above it), so a hole
+/// is always strictly below a checkpoint a witness sees.
+pub const FLOOR_SLOT_KEPT: &str =
+    "GC deletes log slots only strictly below the floor it chose (log/F is kept)";
+/// The reachability check that needs a crash or a fault to orphan a put.
+pub const ORPHAN_LANDS: &str = "reach: an orphaned put lands";
 /// Rule 1 across a GC hole (a reachability check).
 pub const STALE_PUT_AT_KEPT_FENCE: &str = "reach: a lower-epoch owner's segment put is \
     answered AlreadyExists at a kept fence after a delete below it";
@@ -54,6 +60,7 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
         Property::always(NEWEST_CHECKPOINT_KEPT, |_, s| newest_checkpoint_kept(s)),
         Property::always(JUNK_ONLY_IN_HOLES, |_, s| junk_only_in_holes(s)),
         Property::always(KEPT_FENCES_KEPT, |_, s| kept_fences_kept(s)),
+        Property::always(FLOOR_SLOT_KEPT, |_, s| floor_slot_kept(s)),
         Property::sometimes("reach: a Committed ack", |_, s: &State| {
             acks(s).any(|a| matches!(a.outcome, Outcome::Committed { .. }))
         }),
@@ -78,9 +85,7 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
             s.storage
                 .contains_key(&keys::log(&namespace(), SegNo(m.bounds().slots)))
         }),
-        Property::sometimes("reach: an orphaned put lands", |_, s: &State| {
-            s.orphan_landed
-        }),
+        Property::sometimes(ORPHAN_LANDS, |_, s: &State| s.orphan_landed),
         Property::sometimes("reach: an ack after Closed(Fenced)", |_, s: &State| {
             acks(s).any(|a| a.after_fenced)
         }),
@@ -164,12 +169,14 @@ fn refilled(state: &State) -> impl Iterator<Item = &bytes::Bytes> {
         .storage
         .range(prefix.clone()..)
         .take_while(move |(k, _)| k.as_str().starts_with(prefix.as_str()))
-        .filter(|(k, b)| state.history.get(*k).is_some_and(|h| h != *b))
+        .filter(|(k, b)| state.differs_from_history(k, b))
         .map(|(_, b)| b)
 }
 
-/// Every refill is an empty fence, and no owner acks `Committed` between its put refilling a
-/// slot and restarting recovery (the model marks such acks `on_junk_fence`). A refill another
+/// Every refill is an empty fence, and no owner acks definitively (`Committed` or `Conflict`)
+/// between its put refilling a slot and restarting recovery (the model marks such acks
+/// `on_junk_fence`; ruling R44: the spec's "never acks", where the brief said "no Committed").
+/// `NotCommitted` and a closing owner's `Unknown` stay allowed: they claim nothing. A refill another
 /// owner's orphaned put made is checked for its content only: that owner crashed, closed, or
 /// abandoned the put.
 fn junk_only_in_holes(state: &State) -> bool {
@@ -179,7 +186,27 @@ fn junk_only_in_holes(state: &State) -> bool {
     }
     let fences = refilled(state).all(|b| memo::segment(b).is_some_and(|s| s.entries.is_empty()));
     fences
-        && acks(state).all(|a| !(a.on_junk_fence && matches!(a.outcome, Outcome::Committed { .. })))
+        && acks(state).all(|a| {
+            !(a.on_junk_fence
+                && matches!(
+                    a.outcome,
+                    Outcome::Committed { .. } | Outcome::Conflict { .. }
+                ))
+        })
+}
+
+/// Every pending log delete is strictly below the floor of the pass that planned it (passes run
+/// one at a time, so the pending deletes all come from the last one).
+fn floor_slot_kept(state: &State) -> bool {
+    let Some(floor) = state.gc_floor_segment() else {
+        return state.pending_deletes.is_empty();
+    };
+    state
+        .pending_deletes
+        .iter()
+        .filter(|k| is_log(k))
+        .filter_map(keys::parse_number)
+        .all(|slot| slot < floor)
 }
 
 /// No deleted log key held, in history, the first segment of its epoch.

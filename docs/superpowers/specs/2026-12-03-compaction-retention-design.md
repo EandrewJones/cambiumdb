@@ -427,9 +427,12 @@ Kept fences can later be bounded by lease expiry once #15 exists.
   - **14:** every live entry of the final state, and of every eligible retained checkpoint at or above the highest floor any GC pass chose, resolves to a present object with matching CRC or SHA-256 (below that floor a checkpoint may lose history legitimately until the next pass deletes it: a pass cut short by a crash, or a racing compactor's checkpoint landing below a floor after that pass listed `ckpt/`; ruling R40, D3);
   - **15:** every deleted log slot is strictly below, and every deleted blob at or below, as many checkpoints as the deleting compactor keeps, each of which landed with its summary before the delete (it reads landing times from the store, not the floor the compactor reports; ruling R40, D2, extended to blobs);
   - coverage expects T27 and the GC transitions; T28 (the break witness, ruling R39) is too rare for the sweeps and is reached by a corpus genome.
-- **The Stateright trim model is required:** two owners, one crash, the compactor as atomic `WriteCheckpoint`, `WriteSummary` and `PlanGc` actions plus individual `Delete(key)` actions, keep 1.
-  - Properties: committed acks in history; resurrection only by an empty fence whose owner never acks before restarting; kept fences never deleted.
-  - Reachability: a delete happened; **a lower-epoch owner's segment put answered `AlreadyExists` at a kept fence after deletions below it**; T27 reached; a checkpoint present without its summary.
+- **The Stateright trim model is required:** two owners, the compactor as atomic `WriteCheckpoint`, `WriteSummary` and `PlanGc` (sweep, or steady-state by number from the previous floor) actions plus individual `Delete(key)` actions, keep 1, three slots, no faults. A single search with a crash and two checkpoints is too slow for every PR (over 55M states), so (rulings R43, R45):
+  - every PR runs two searches: one crash and one checkpoint (`trim_ci`: junk replay and T28 need the crash), and no crash and two checkpoints (`trim_ci_two_checkpoints`: a rising floor);
+  - the weekly workflow runs the combined bound (a crash and two checkpoints);
+  - the mutation catches stop at the first counterexample, at four slots where needed, and each replays its counterexample with the mutation off to show the mutation is what breaks it.
+  - Properties: committed acks in history; resurrection only by an empty fence whose owner never acks definitively (`Committed` or `Conflict`) before restarting (ruling R44); kept fences never deleted; GC deletes log slots only strictly below its floor (`log/F` kept, ruling R36).
+  - Reachability: a delete happened; a junk fence lands in a hole; **a lower-epoch owner's segment put answered `AlreadyExists` at a kept fence after deletions below it**; T27 reached; with a crash, a recovering owner replays another owner's junk fence and T28 is reached; a checkpoint present without its summary.
 - Mutations: `GcDeletesFences`, `GcIgnoresPins`, `SkipFenceWitness`, `GcUsesUnsummarisedFloor`.
 
 ## Done when
