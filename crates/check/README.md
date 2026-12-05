@@ -1,12 +1,13 @@
 # cambiumdb-check
 
-Exhaustive bounded model checking of the real `cambiumdb-core` owner with [Stateright](https://github.com/stateright/stateright). The simulator samples random runs; this crate visits every reachable state at small bounds and checks five safety properties (and two self-checks of the model) in each one. Not part of the wasm build.
+Exhaustive bounded model checking of the real `cambiumdb-core` owner with [Stateright](https://github.com/stateright/stateright). The simulator samples random runs; this crate visits every reachable state at small bounds and checks five safety properties, two more with log retention on (the trim model), and two self-checks of the model in each one. Not part of the wasm build.
 
 It runs in the workspace's `sweep` profile (release speed with debug assertions on), so core's `debug_assert!`s (one batch in flight, client-tag reuse, phase consistency) are checked in every state the search visits. CI runs it in its own `model-check` job.
 
 ```sh
-cargo test -p cambiumdb-check --profile sweep -- --test-threads=1   # each test uses 4 checker threads
-cargo test -p cambiumdb-check --profile sweep -- --ignored          # the full bounds (weekly in CI)
+cargo test -p cambiumdb-check --profile sweep -- --test-threads=1 --skip trim_   # each test uses 4 checker threads
+cargo test -p cambiumdb-check --profile sweep -- --test-threads=1 trim_         # the trim model (its own CI job)
+cargo test -p cambiumdb-check --profile sweep -- --ignored                     # the full bounds (weekly in CI)
 ```
 
 ## The model
@@ -19,32 +20,45 @@ cargo test -p cambiumdb-check --profile sweep -- --ignored          # the full b
 - **Time** is abstract. `Tick` advances the clock to the owner's armed `WakeAt` and delivers `Input::Tick`.
 - **Clients.** A fixed list of submissions, each made at most once, to any owner, closed ones included (they ack `NotCommitted` at once): `ops` distinct ops that all write path `a` (all but the first require `a` absent, so the order decides `Committed` versus `Conflict`), then op 0 again under the same `op_id`.
 - **Compactor.** Owners do not checkpoint; the compactor is three atomic actions. `WriteCheckpoint(n)` replays `log/1..=n` from storage and puts `ckpt/<n>-<last_seq>` (core's `keys::ckpt`) when absent; `WriteSummary(n)` later, as a separate action, puts that checkpoint's summary (`keys::sum`); `Thin` deletes every checkpoint but the newest, and their summaries. `checkpoints` caps `WriteCheckpoint`s over the run. A restarted owner lists and loads the checkpoint.
+- **GC (the trim model, `keep: Some(n)`).** In place of `Thin`, `PlanGc` plans a GC pass atomically from storage with core's own planner: it lists `ckpt/` and `sum/`, counts a summary whose sha matches its checkpoint (`retention::eligible_newest_first`), takes the floor (`retention::choose_floor`), and plans a sweep (`retention::plan_sweep` over `log/` and `blob/` listed by `retention::prefixes_at_or_below` the floor, plus `retention::plan_range`'s checkpoints and summaries below it). The keys go to `pending_deletes`; each `Delete(key)` lands one of them, in any order, at any later step, or never (a compactor that crashed). The next pass is planned once the last one's deletes have all landed. `State::history` keeps the first object that landed at each log key, and `ever_deleted` every key a delete removed.
 - **Boundary.** A state with `log/<slots + 1>` is outside the search.
 
 ### Properties (`Property::always`)
 
-The log is read by decoding every `log/` object with `encoding::decode_segment`.
+The log is read from `State::history`, the first object that landed at each `log/` key (storage loses deleted slots, and may hold a stale owner's junk fence in one), decoding each with `encoding::decode_segment`. Without log retention, history is exactly the `log/` part of storage.
 
 | Name | Holds when |
 |---|---|
-| committed acks are in the log once, at their seq | every `Committed { seq }` ack's op id appears in the log as `Committed` exactly once, at `seq` |
+| committed acks are in history once, at their seq | every `Committed { seq }` ack's op id appears in the log as `Committed` exactly once, at `seq` |
 | no two owners ack different ops at one seq | no two `Committed` acks at one seq name different op ids |
 | epochs never decrease along the log | segment epochs are non-decreasing in slot order (and every segment decodes) |
 | fenced owners never ack Committed afterwards | no `Committed` ack follows its owner's `Closed(Fenced)` |
 | one op_id commits at most once and its acks agree | no op id is logged `Committed` twice, and all `Committed`/`Conflict` acks of one op id are equal |
+| a Created put at a previously occupied log key is an empty fence whose owner acks no Committed before restarting recovery | every stored `log/` object that differs from the first one landed there (a refill of a deleted slot) is an empty segment, and no `Committed` ack is marked `on_junk_fence`: an owner whose put refilled a slot acks nothing `Committed` until it restarts recovery (`load_checkpoint`). A byte-identical refill (an owner re-putting the very segment that first landed there) is not a refill. A refill by an orphaned put is checked for its content only: its owner crashed, closed or abandoned the put |
+| kept fences are never deleted | no deleted `log/` key held, in history, the first segment of its epoch |
 
 Two more `always` checks are self-checks of the model, not properties of the owner: the model's compactor is atomic and writes from the same replay the check uses, so they fail only if the model (or its memos) is wrong. The real compactor's checkpoint and thinning logic is tested in core and the simulator.
 
 | Name | Holds when |
 |---|---|
 | model self-check: checkpoints equal the replay of the log, summaries match their key | every `ckpt/<n>` equals the encoded replay of `log/1..=n` and records segment `n`; every summary decodes to the segment and last seq its key names and, while its checkpoint is stored, that checkpoint's sha256 (a summary may outlive its checkpoint: the real compactor deletes the checkpoint first) |
-| model self-check: thinning never deletes the newest checkpoint | the newest checkpoint ever written is still stored |
+| the newest checkpoint is never deleted | the newest checkpoint ever written is still stored (a self-check of `Thin`; with log retention, a check of core's `plan_range`) |
 
 ### Reachability checks (`Property::sometimes`)
 
-`assert_properties` also requires an example of each of these, so a bound or configuration change that makes a safety property vacuous fails the test: a `Committed` ack, a `Conflict` ack, one op id acked `Committed`/`Conflict` twice (the resubmit), the top log slot (`log/<slots>`) written, an orphaned put landing, and an ack after `Closed(Fenced)` (which is what makes "fenced owners never ack Committed afterwards" non-vacuous). When the bounds allow a checkpoint, also a checkpoint written, one present without its summary and one with it; when they allow a checkpoint and a crash, an owner whose recovery starts from a stored checkpoint (its Get answered with the bytes, it leaves `load_checkpoint` with its index ending at that checkpoint); when they allow two checkpoints, a checkpoint thinned. A check whose condition the bounds rule out passes trivially.
+`assert_properties` also requires an example of each of these, so a bound or configuration change that makes a safety property vacuous fails the test: a `Committed` ack, a `Conflict` ack, one op id acked `Committed`/`Conflict` twice (the resubmit), the top log slot (`log/<slots>`) written, an orphaned put landing, and an ack after `Closed(Fenced)` (which is what makes "fenced owners never ack Committed afterwards" non-vacuous). When the bounds allow a checkpoint, also a checkpoint written, one present without its summary and one with it; when they allow a checkpoint and a crash, an owner whose recovery starts from a stored checkpoint (its Get answered with the bytes, it leaves `load_checkpoint` with its index ending at that checkpoint); when they allow two checkpoints, a checkpoint thinned. With log retention: a delete; a junk fence landing in a GC hole; T27 (the fence witness restarts recovery); with two checkpoints, a lower-epoch serving owner's segment put answered `AlreadyExists` at a kept fence after a delete below it (rule 1 across a hole); with a crash, a recovering owner reading another owner's junk fence, and T28 (the break witness, ruling R39, restarts recovery). A check whose situation the bounds rule out is not listed (`properties(&bounds)`): Stateright evaluates every `sometimes` in every state and records each one that holds, so the trivially true checks that used to stand in for them were not free (see Results).
 
-`catches_planted_bug` turns on core's `Mutation::AckBeforeDurable` (via the `mutation-testing` feature, set in every checker thread) and requires a counterexample to the first property; breadth-first search finds one in 6 steps (one submission and five honest answers: the owner recovers, puts the batch and acks it before the put is answered).
+`catches_planted_bug` turns on core's `Mutation::AckBeforeDurable` (via the `mutation-testing` feature, set in every checker thread) and requires a counterexample to the first property; breadth-first search finds one in 7 steps (one submission and six honest answers: the owner recovers, its fence witness's `ckpt/` List included, puts the batch and acks it before the put is answered).
+
+The trim catches search depth-first until the named property fails (breadth-first holds the frontier, which does not fit 4 GB at these bounds):
+
+| Test | Mutation | Bounds | Property that fails |
+|---|---|---|---|
+| `trim_catches_gc_deletes_fences` | `GcDeletesFences` | `trim_ci()` | kept fences are never deleted |
+| `trim_catches_skip_fence_witness` | `SkipFenceWitness` | `trim_ci()` with 4 slots | a Created put at a previously occupied log key ... (the owner serves on its junk fence and acks a resubmit `Committed` from the stale history it replayed) |
+| `trim_catches_unsummarised_floor` | `GcUsesUnsummarisedFloor` | `trim_ci()` with 4 slots | the same: GC deletes below a checkpoint whose summary has not landed, so the stale owner's witness, which needs a summary, lets its junk fence stand |
+
+The last two need a fourth slot: the junk-fenced owner must have replayed a committed op (slot 2) below the hole (slot 3) that the floor (slot 4, the restarted owner's fence) leaves, since an owner on a junk fence can never commit a new segment (the floor's own slot is kept, so its next put meets it).
 
 ### Owner configuration
 
@@ -56,18 +70,45 @@ Time only moves on a `Tick`, and with no window and no deadline the only timers 
 
 ## Results
 
-All bounds have 2 owners, 3 slots and 2 ops + 1 resubmit; 4 threads, depth-first, `sweep` profile (debug assertions on), measured 2026-12-04 with the compactor actions. Every PR runs the first two searches (with `thinning_at_two_checkpoints` and `catches_planted_bug`, about 8 min in all locally since the fence witness); the weekly `model-check-full` workflow (`.github/workflows/model-check-full.yml`) runs the third, which combines them, with `--ignored`.
+All bounds have 2 owners, 3 slots and 2 ops + 1 resubmit; 4 threads, depth-first, `sweep` profile (debug assertions on), measured 2026-12-04 (the first two and the trim rows re-measured after the trim model, #9 PR 3 Task 28, `prlimit` 4 GB). Every PR runs the first two searches (with `thinning_at_two_checkpoints` and `catches_planted_bug`) in the `model-check` job, and the trim searches and catches in the `model-check-trim` job; the weekly `model-check-full` workflow (`.github/workflows/model-check-full.yml`) runs the third, which combines the first two, with `--ignored`.
 
 | Bounds | Test | Unique states | Total | Max depth | Wall time | Peak memory |
 |---|---|---|---|---|---|---|
-| `ci()`: 1 crash, 1 fault, 0 checkpoints | `exhaustive_at_ci_bounds` (every PR) | 27,144,246 | 76,359,109 | 39 | 241 s | |
-| `ci_checkpoints()`: 1 crash, 0 faults, 1 checkpoint | `exhaustive_at_checkpoint_bounds` (every PR) | 21,332,400 | 62,799,303 | 42 | 224 s | |
-| `full()`: 1 crash, 1 fault, 1 checkpoint | `exhaustive_at_full_bounds` (weekly) | 132,325,872 | 428,489,339 | 39 | up to 1,547 s (contended) | 2.44 GB |
+| `ci()`: 1 crash, 1 fault, 0 checkpoints | `exhaustive_at_ci_bounds` (every PR) | 27,144,246 | 76,359,109 | 39 | 206 s | |
+| `ci_checkpoints()`: 1 crash, 0 faults, 1 checkpoint | `exhaustive_at_checkpoint_bounds` (every PR) | 21,332,400 | 62,799,303 | 42 | 223 s | |
+| `full()`: 1 crash, 1 fault, 1 checkpoint | `exhaustive_at_full_bounds` (weekly) | 132,325,872 (stale: before the fence witness) | 428,489,339 (stale) | 39 | up to 1,547 s (contended; stale) | 2.44 GB (stale) |
 | 1 owner, 0 crashes, 0 faults, 2 checkpoints | `thinning_at_two_checkpoints` (every PR) | 1,715 | | | under 1 s | |
+| `trim_ci()`: 1 crash, 0 faults, 1 checkpoint, keep 1 | `trim_model_holds` (every PR) | 26,032,948 | 78,882,597 | 53 | 365 s | |
+| `trim_ci_two_checkpoints()`: 0 crashes, 0 faults, 2 checkpoints, keep 1 | `trim_model_holds_at_two_checkpoints` (every PR) | 5,306,510 | 18,778,987 | 45-47 | 88-92 s | |
 
-The five safety properties and both self-checks hold in each. Every reachability check that a row's bounds allow finds an example there (with no checkpoint, the checkpoint checks pass trivially; the thinning check needs the fourth row's two checkpoints). The whole per-PR test run took 242 s with a peak of 352,796 KiB (about 0.36 GB) resident (re-run 2026-12-04 beside the full search: 326.5 s, 351,552 KiB; the time is inflated by the contention) (`/usr/bin/time`, maximum resident set size); the full search, re-measured on 2026-12-04 with the "an owner loads a checkpoint" flag in the state (4 threads, `prlimit` 4 GB, other tests running beside it, so its time is an upper bound), took 1,546.6 s and peaked at 2,387,024 KiB (about 2.44 GB). The flag raised the full bounds from 110,938,736 to 132,325,872 unique states (+19%), as it raised the checkpoint bounds from 6,658,436 to 7,823,964.
+The `full()` row was last measured before the fence witness (#9 PR 3, Task 25) and has not been re-measured locally since: it is estimated at 50-70 min and 5-6.6 GB, over the 4 GB local cap (ruling R37); the first weekly run records it.
+
+The per-PR `model-check` job's tests took 428.9 s (7:09 wall with the build check) and peaked at 373,596 KiB resident; the `model-check-trim` job's took 521.7 s (8:47 wall) and peaked at 353,344 KiB (`/usr/bin/time`, maximum resident set size). The trim catches took 0.2 s (`GcDeletesFences`, 27 steps), 11-18 s (`SkipFenceWitness`, 31-35 steps) and 43-68 s (`GcUsesUnsummarisedFloor`, 33-36 steps) over four runs; depth-first search on several threads finds a different counterexample each run.
+
+Task 28 left the per-PR state counts unchanged (the owner's new `check_break` phase and restart floor from Task 27 had not moved them either: 27,144,246, 21,332,400 and 1,715, as after Task 25). Its new state (`history`, `ever_deleted`, `pending_deletes`, the trim evidence) stays empty or false without log retention. Its new reachability checks first cost the per-PR searches time, as trivially true checks: Stateright evaluates every `sometimes` property in every state and, each time one holds, inserts the path into its discovery map, so six more always-true checks slowed `ci()` from 245.6 s (the base commit, measured on the same machine the same day) to 302.5 s. Listing only the checks the bounds allow (old and new) brought it to 205.9 s, and the checkpoint bounds from 229.6 s (base) to 222.6 s.
+
+The safety properties and both self-checks hold in each. Every reachability check that a row's bounds allow finds an example there (`thinning_at_two_checkpoints` and `trim_model_holds_at_two_checkpoints` require only the checks they are for: without a crash or a fault nothing is orphaned). The whole per-PR test run took 242 s with a peak of 352,796 KiB (about 0.36 GB) resident (re-run 2026-12-04 beside the full search: 326.5 s, 351,552 KiB; the time is inflated by the contention) (`/usr/bin/time`, maximum resident set size); the full search, re-measured on 2026-12-04 with the "an owner loads a checkpoint" flag in the state (4 threads, `prlimit` 4 GB, other tests running beside it, so its time is an upper bound), took 1,546.6 s and peaked at 2,387,024 KiB (about 2.44 GB). The flag raised the full bounds from 110,938,736 to 132,325,872 unique states (+19%), as it raised the checkpoint bounds from 6,658,436 to 7,823,964.
 
 The fence witness (#9 PR 3, Task 25) raised the per-PR counts: `ci()` from 18,940,996 to 27,144,246 unique states (+43%, depth 37 to 39, 166 s to 241 s), the checkpoint bounds from 7,823,964 to 21,332,400 (x2.7, depth 35 to 42, 75 s to 224 s) and the thinning row from 505 to 1,715. Every recovery now lists `ckpt/` once more after its fence lands, and that List interleaves with every other response; with a checkpoint, the compactor can also checkpoint (and summarise) a recovering owner's fence before the witness answers, which adds the `sum/` List and the T27 restart. The per-PR run took 465 s (7.8 min, peak 369,528 KiB resident). The full bounds (weekly) were not re-measured; they will grow by a similar factor.
+
+### The trim model (Task 28)
+
+The trim bounds are not the plan's (2 owners, 4 slots, 2 ops + resubmit, 1 crash, 0 faults, 2 checkpoints, keep 1): that search ran over 10 minutes (killed at 596 s and 612 MB, still growing) before the reductions below, and its three-slot version did not finish in 580 s. With the reductions (the compactor writes only above the newest checkpoint; one GC pass at a time), measured with a 4-thread time limit:
+
+| Bounds (owners, slots, ops, crashes, faults, checkpoints, keep) | Unique states | Time | Reached |
+|---|---|---|---|
+| 2, 3, 2, 0, 0, 2, 1 | 5,306,510 | 88 s | deletes, junk fences in holes, T27, the stale serving owner at a kept fence |
+| 2, 4, 2, 0, 0, 2, 1 | 7,394,344 | 124 s (cut off) | the same; no junk replay, no T28 |
+| 2, 3, 2, 1, 0, 1, 1 | 26,032,948 | 365-381 s | everything but the stale serving owner: junk replay and T28 need the crash |
+| 2, 3, 2, 1, 0, 1, 1, orphaned log puts dropped | 22,250,504 | 324 s | the same (keeping orphaned log puts costs 17%) |
+| 2, 3, 2, 1, 0, 2, 1 | over 54,940,370 | over 900 s (cut off) | everything |
+
+So every PR checks two searches that together reach every check: `trim_ci()` (the crash: a restarted third owner replays a stale owner's junk fence, breaks the hash chain at the floor and restarts on the break witness, T28) and `trim_ci_two_checkpoints()` (the rising floor: at three slots the only segment GC can delete is an owner's second fence after a benign T27, its first fence checkpointed and summarised before its witness listed, so a stale serving owner then meets the next owner's kept fence above the hole). `trim_model_holds` takes over the brief's 5 minutes even at 3 slots; fewer bounds lose T28. The two searches and the three catches take about 9 minutes locally, so they run in their own CI job.
+
+What the trim model shows, with zero faults:
+
+- **Below-floor recovery.** Owners recover below a floor: an owner that listed `ckpt/` before the floor's checkpoint was written probes into the deleted range, fences into a hole (a junk fence, "a junk fence lands in a GC hole"), and its witness restarts it (T27). The case carried from Task 25, every retained checkpoint bad, is out of reach: the model damages nothing.
+- **A stale owner replaying another owner's junk fence (Task 27's F1).** Reached at `trim_ci()`: a restarted owner that listed `ckpt/` before the floor's checkpoint replays the junk fence a stale owner put into a hole, meets the broken `prev_hash` at the next real slot, lists `sum/`, finds the floor's summary and restarts (T28, ruling R39). Every safety property holds in every such state.
 
 `ci()` fell from 43,967,668 states to 18,940,996 because owners stopped checkpointing in Task 16, when the compactor took over (first re-measured in Task 19): their checkpoint puts, lists and thinning deletes no longer interleave with every other response. The compactor's checkpoint, which restarted owners then load, multiplies the space about sixfold, hence the split.
 
@@ -117,6 +158,7 @@ Each fault multiplies the space by roughly 20 and the crash by roughly 90, so 2 
 - **Faulted deletes.** Thinning's deletes are answered honestly (never ambiguous or transient), and a crashed owner's pending deletes are dropped. The simulator injects both.
 - **Late landing of ambiguous puts.** A put answered `Ambiguous` either landed before the answer (`LandedAmbiguous`) or never lands (`NotLandedAmbiguous`), as in the simulator. Real S3 can land a timed-out put later, after the owner has read the slot as empty; the model does not explore that (only orphaned puts of crashed, closed or abandoned requests land late).
 - **Duplicate delivery.** Each response is delivered at most once.
+- **The GC compactor (trim model).** Atomic and honest: `WriteCheckpoint` replays history (a real compactor follows from a checkpoint at or above every hole) and, with log retention, writes only above the newest stored checkpoint (a real one lists first; core's `CompactorSkipsListBeforeCheckpoint` guards that); `PlanGc` plans from one consistent view, always as a sweep (a superset of the steady-state range plan's log deletes), one pass at a time (no two racing compactors' passes); the floor's summary is the one built from the checkpoint's bytes, as a compactor holds the summaries it wrote (the stored one whenever the floor is summarised). Deletes are never faulted. The simulator's `--faults trim` covers racing compactors, faulted deletes and steady-state passes.
 - **Batching window.** Zero; group commit still happens behind the in-flight batch.
 - **Bounds.** Everything above is exhaustive only within the bounds in the results table; on every PR, a checkpoint never meets a fault in one run (the weekly search covers that).
 

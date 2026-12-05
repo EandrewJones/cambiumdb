@@ -1,8 +1,12 @@
 //! Exhaustive model checking of the real owner at the CI bounds (with and without the
-//! compactor's checkpoints; the combined bounds run weekly), and a planted bug the checker must
-//! catch so the properties are known not to be vacuous.
+//! compactor's checkpoints; the combined bounds run weekly), the trim model (a deleting
+//! compactor and two owners), and planted bugs the checker must catch so the properties are
+//! known not to be vacuous.
 use cambiumdb_check::model::{Action, Bounds, HasBounds, OwnerModel, State};
-use cambiumdb_check::properties::{properties, COMMITTED_ACKS_IN_LOG};
+use cambiumdb_check::properties::{
+    properties, COMMITTED_ACKS_IN_LOG, JUNK_ONLY_IN_HOLES, KEPT_FENCES_KEPT,
+    STALE_PUT_AT_KEPT_FENCE,
+};
 use cambiumdb_core::mutation::{self, Mutation};
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 use std::time::Instant;
@@ -83,7 +87,7 @@ impl Model for Mutated {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        properties()
+        properties(&self.inner.bounds)
     }
 
     fn within_boundary(&self, state: &State) -> bool {
@@ -91,29 +95,149 @@ impl Model for Mutated {
     }
 }
 
-/// Acking a batch before its segment is durable must break "committed acks are in the log".
+/// Acking a batch before its segment is durable must break "committed acks are in history".
 /// Breadth-first, so the counterexample printed is a shortest one; it stops at the discovery.
 #[test]
 fn catches_planted_bug() {
-    let model = Mutated {
-        inner: OwnerModel {
-            bounds: Bounds::ci(),
-        },
-        mutation: Mutation::AckBeforeDurable,
-    };
-    let checker = model
+    catches(
+        Bounds::ci(),
+        Mutation::AckBeforeDurable,
+        COMMITTED_ACKS_IN_LOG,
+        Search::BreadthFirst,
+    );
+}
+
+/// The trim bounds: two owners, a crash, a checkpoint and a compactor that deletes below a
+/// summary-witnessed floor (keep 1). Every PR.
+#[test]
+fn trim_model_holds() {
+    exhaustive(Bounds::trim_ci());
+}
+
+/// The trim bounds with two checkpoints (a rising floor) and no crash. Every PR. Without a
+/// crash or a fault nothing is orphaned, so this checks every safety property and the
+/// reachability checks the second checkpoint is for, not the ones `trim_model_holds` covers.
+#[test]
+fn trim_model_holds_at_two_checkpoints() {
+    let bounds = Bounds::trim_ci_two_checkpoints();
+    let started = Instant::now();
+    let checker = OwnerModel { bounds }
         .checker()
         .threads(4)
-        .finish_when(HasDiscoveries::AnyOf([COMMITTED_ACKS_IN_LOG].into()))
-        .spawn_bfs()
+        .spawn_dfs()
         .join();
-    mutation::set(Some(Mutation::AckBeforeDurable));
-    let found = checker.discovery(COMMITTED_ACKS_IN_LOG);
-    mutation::set(None);
-    let actions = found.expect("the planted bug is caught").into_actions();
     eprintln!(
-        "AckBeforeDurable caught in {} steps: {actions:?}",
-        actions.len()
+        "{bounds:?}: {} unique states, {} total, max depth {}, {:.1?} on 4 threads",
+        checker.unique_state_count(),
+        checker.state_count(),
+        checker.max_depth(),
+        started.elapsed()
+    );
+    assert!(checker.is_done());
+    for p in (OwnerModel { bounds }).properties() {
+        if p.expectation == Expectation::Always {
+            checker.assert_no_discovery(p.name);
+        }
+    }
+    for reach in [
+        "reach: a delete happened",
+        "reach: a junk fence lands in a GC hole",
+        "reach: T27, the fence witness restarts recovery",
+        "reach: a checkpoint is thinned",
+        STALE_PUT_AT_KEPT_FENCE,
+    ] {
+        checker.assert_any_discovery(reach);
+    }
+}
+
+/// An owner that serves as soon as its fence lands serves on a junk fence it put into a GC
+/// hole, and acks a resubmitted op `Committed` from the stale history it replayed.
+#[test]
+fn trim_catches_skip_fence_witness() {
+    catches(
+        trim_four_slots(),
+        Mutation::SkipFenceWitness,
+        JUNK_ONLY_IN_HOLES,
+        Search::DepthFirst,
+    );
+}
+
+/// GC planning that forgets the kept fences deletes one (`log/1`, the first owner's fence, is
+/// below every floor).
+#[test]
+fn trim_catches_gc_deletes_fences() {
+    catches(
+        Bounds::trim_ci(),
+        Mutation::GcDeletesFences,
+        KEPT_FENCES_KEPT,
+        Search::DepthFirst,
+    );
+}
+
+/// The trim bounds with a fourth slot, for the catches whose counterexample ends in an ack from
+/// a junk-fenced owner: it must have replayed a committed op (slot 2) below the hole (slot 3)
+/// that the floor (slot 4, the restarted owner's fence) leaves. The search stops at the first
+/// counterexample, so it need not fit the exhaustive budget.
+fn trim_four_slots() -> Bounds {
+    Bounds {
+        slots: 4,
+        ..Bounds::trim_ci()
+    }
+}
+
+/// A floor at a checkpoint whose summary has not landed deletes history below it, and a stale
+/// owner's fence witness, which needs a summary, then lets its junk fence in the hole stand.
+#[test]
+fn trim_catches_unsummarised_floor() {
+    catches(
+        trim_four_slots(),
+        Mutation::GcUsesUnsummarisedFloor,
+        JUNK_ONLY_IN_HOLES,
+        Search::DepthFirst,
+    );
+}
+
+enum Search {
+    /// Finds a shortest counterexample, but holds the whole frontier: small bounds only.
+    BreadthFirst,
+    /// Keeps fingerprints and the current paths, so it fits the trim bounds.
+    DepthFirst,
+}
+
+/// Runs the model with `mutation` on until `property` fails, and requires that it does.
+fn catches(bounds: Bounds, mutation: Mutation, property: &'static str, search: Search) {
+    let started = Instant::now();
+    let builder = Mutated {
+        inner: OwnerModel { bounds },
+        mutation,
+    }
+    .checker()
+    .threads(4)
+    .finish_when(HasDiscoveries::AnyOf([property].into()));
+    match search {
+        Search::BreadthFirst => report(builder.spawn_bfs().join(), mutation, property, started),
+        Search::DepthFirst => report(builder.spawn_dfs().join(), mutation, property, started),
+    }
+}
+
+/// Rebuilds the counterexample to `property` (with `mutation` on, as the checker ran it).
+fn report(
+    checker: impl Checker<Mutated>,
+    mutation: Mutation,
+    property: &'static str,
+    started: Instant,
+) {
+    mutation::set(Some(mutation));
+    let found = checker.discovery(property);
+    mutation::set(None);
+    let actions = found
+        .unwrap_or_else(|| panic!("{mutation:?} is caught by {property:?}"))
+        .into_actions();
+    eprintln!(
+        "{mutation:?} caught by {property:?} in {} steps ({} unique states, {:.1?}): {actions:?}",
+        actions.len(),
+        checker.unique_state_count(),
+        started.elapsed()
     );
 }
 
@@ -129,6 +253,7 @@ fn thinning_at_two_checkpoints() {
         crashes: 0,
         faults: 0,
         checkpoints: 2,
+        keep: None,
     };
     let checker = OwnerModel { bounds }
         .checker()

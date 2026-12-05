@@ -65,7 +65,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Model checking (exhaustive Stateright search, sweep profile)
         timeout-minutes: 20
-        run: cargo test -p cambiumdb-check --profile sweep -j 4 -- --test-threads=1
+        run: cargo test -p cambiumdb-check --profile sweep -j 4 -- --test-threads=1 --skip trim_
+
+  # The trim model (log retention: a deleting compactor and two owners), in its own job: with
+  # the searches above it would not fit one 20-minute step.
+  model-check-trim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Trim model checking (exhaustive Stateright search, sweep profile)
+        timeout-minutes: 20
+        run: cargo test -p cambiumdb-check --profile sweep -j 4 --test check_test -- --test-threads=1 trim_
 
   # Mutation testing on the PR's diff only (config: .cargo/mutants.toml). 2 jobs x 2 test
   # threads = 4 cores. A surviving mutant fails the job (cargo-mutants exits 2); exit 3

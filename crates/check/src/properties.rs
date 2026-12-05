@@ -1,10 +1,11 @@
-//! The five safety properties and two model self-checks, evaluated on every state, and
-//! reachability checks showing that the situations they speak about occur. They read the state
-//! (acks and storage) and, for some checks, the model's bounds, so any model over [`State`] can
-//! use them; the log is decoded with `encoding::decode_segment` (memoised per thread by its
-//! bytes, see [`crate::memo`]).
+//! The safety properties (five, and two more for log retention) and two model self-checks,
+//! evaluated on every state, and reachability checks showing that the situations they speak
+//! about occur. They read the state (acks, storage and its history) and, for some checks, the
+//! model's bounds, so any model over [`State`] can use them; the log is read from its history
+//! (`State::history_log`, the first object that landed at each log key), and decoded with
+//! `encoding::decode_segment` (memoised per thread by its bytes, see [`crate::memo`]).
 use crate::memo;
-use crate::model::{namespace, Ack, HasBounds, State};
+use crate::model::{is_log, namespace, Ack, Bounds, HasBounds, State};
 use cambiumdb_core::encoding::decode_summary;
 use cambiumdb_core::keys;
 use cambiumdb_core::types::{Epoch, LogStatus, OpId, Outcome, SegNo, Segment};
@@ -12,7 +13,7 @@ use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-pub const COMMITTED_ACKS_IN_LOG: &str = "committed acks are in the log once, at their seq";
+pub const COMMITTED_ACKS_IN_LOG: &str = "committed acks are in history once, at their seq";
 pub const ONE_OP_PER_SEQ: &str = "no two owners ack different ops at one seq";
 pub const EPOCHS_MONOTONIC: &str = "epochs never decrease along the log";
 pub const FENCED_NEVER_COMMITS: &str = "fenced owners never ack Committed afterwards";
@@ -20,18 +21,30 @@ pub const FENCED_NEVER_COMMITS: &str = "fenced owners never ack Committed afterw
 /// checkpoints from the same replay, so this fails only if the model or its memos are wrong.
 pub const CHECKPOINTS_MATCH_LOG: &str =
     "model self-check: checkpoints equal the replay of the log, summaries match their key";
-/// Model self-check, not a property of the owner: the model's `Thin` keeps the newest by
-/// construction.
-pub const NEWEST_CHECKPOINT_KEPT: &str =
-    "model self-check: thinning never deletes the newest checkpoint";
+/// A self-check of the model's `Thin`, which keeps the newest by construction; with log
+/// retention on, a check of core's GC planning (`retention::plan_range`).
+pub const NEWEST_CHECKPOINT_KEPT: &str = "the newest checkpoint is never deleted";
 pub const EXACTLY_ONCE: &str = "one op_id commits at most once and its acks agree";
+/// Resurrection (spec section 3.2, rule 2): a put may land in a slot GC deleted only as a stale
+/// owner's empty fence, which its witness then abandons. A byte-identical refill (an owner
+/// re-putting the very segment that first landed there) is not a resurrection.
+pub const JUNK_ONLY_IN_HOLES: &str = "a Created put at a previously occupied log key is an \
+    empty fence whose owner acks no Committed before restarting recovery";
+pub const KEPT_FENCES_KEPT: &str = "kept fences are never deleted";
+/// Rule 1 across a GC hole (a reachability check).
+pub const STALE_PUT_AT_KEPT_FENCE: &str = "reach: a lower-epoch owner's segment put is \
+    answered AlreadyExists at a kept fence after a delete below it";
 
 /// The safety properties and model self-checks (`always`) and the reachability checks
 /// (`sometimes`), for any model over [`State`] (the tests wrap [`crate::model::OwnerModel`]).
 /// `assert_properties` fails if a reachability check never finds an example, so a bound change
 /// that makes a safety property vacuous is noticed.
-pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
-    vec![
+///
+/// A reachability check is listed only when `bounds` allow its situation (a checkpoint, a
+/// crash, log retention): the checker evaluates every `sometimes` in every state and records
+/// each one that holds (a map insert and a path clone), so trivially true checks were not free.
+pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<Property<M>> {
+    let mut properties = vec![
         Property::always(COMMITTED_ACKS_IN_LOG, |_, s| committed_acks_in_log(s)),
         Property::always(ONE_OP_PER_SEQ, |_, s| one_op_per_seq(s)),
         Property::always(EPOCHS_MONOTONIC, |_, s| epochs_monotonic(s)),
@@ -39,6 +52,8 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
         Property::always(EXACTLY_ONCE, |_, s| exactly_once(s)),
         Property::always(CHECKPOINTS_MATCH_LOG, |_, s| checkpoints_match_log(s)),
         Property::always(NEWEST_CHECKPOINT_KEPT, |_, s| newest_checkpoint_kept(s)),
+        Property::always(JUNK_ONLY_IN_HOLES, |_, s| junk_only_in_holes(s)),
+        Property::always(KEPT_FENCES_KEPT, |_, s| kept_fences_kept(s)),
         Property::sometimes("reach: a Committed ack", |_, s: &State| {
             acks(s).any(|a| matches!(a.outcome, Outcome::Committed { .. }))
         }),
@@ -59,30 +74,6 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
                     .any(|a| !seen.insert(a.op_id))
             },
         ),
-        // The checkpoint checks are required only when the bounds allow a checkpoint.
-        Property::sometimes("reach: a checkpoint is written", |m: &M, s: &State| {
-            m.bounds().checkpoints == 0 || s.newest_ckpt > 0
-        }),
-        Property::sometimes(
-            "reach: a checkpoint present without its summary",
-            |m: &M, s: &State| {
-                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _, _)| !s.has_summary(n))
-            },
-        ),
-        Property::sometimes(
-            "reach: a checkpoint with its summary",
-            |m: &M, s: &State| {
-                m.bounds().checkpoints == 0 || checkpoint_keys(s).any(|(n, _, _)| s.has_summary(n))
-            },
-        ),
-        Property::sometimes("reach: a checkpoint is thinned", |m: &M, s: &State| {
-            m.bounds().checkpoints < 2 || s.thinned
-        }),
-        // What the checkpoint bounds are for: a restarted owner recovers from the compactor's
-        // checkpoint. Needs a checkpoint and a crash (owners start before any checkpoint).
-        Property::sometimes("reach: an owner loads a checkpoint", |m: &M, s: &State| {
-            m.bounds().checkpoints == 0 || m.bounds().crashes == 0 || s.ckpt_loaded
-        }),
         Property::sometimes("reach: the top log slot is written", |m: &M, s: &State| {
             s.storage
                 .contains_key(&keys::log(&namespace(), SegNo(m.bounds().slots)))
@@ -93,19 +84,112 @@ pub fn properties<M: Model<State = State> + HasBounds>() -> Vec<Property<M>> {
         Property::sometimes("reach: an ack after Closed(Fenced)", |_, s: &State| {
             acks(s).any(|a| a.after_fenced)
         }),
-    ]
+    ];
+    if bounds.checkpoints > 0 {
+        properties.extend([
+            Property::sometimes("reach: a checkpoint is written", |_, s: &State| {
+                s.newest_ckpt > 0
+            }),
+            Property::sometimes(
+                "reach: a checkpoint present without its summary",
+                |_, s: &State| checkpoint_keys(s).any(|(n, _, _)| !s.has_summary(n)),
+            ),
+            Property::sometimes("reach: a checkpoint with its summary", |_, s: &State| {
+                checkpoint_keys(s).any(|(n, _, _)| s.has_summary(n))
+            }),
+        ]);
+    }
+    if bounds.checkpoints > 1 {
+        properties.push(Property::sometimes(
+            "reach: a checkpoint is thinned",
+            |_, s: &State| s.thinned,
+        ));
+    }
+    // What the checkpoint bounds are for: a restarted owner recovers from the compactor's
+    // checkpoint. Needs a checkpoint and a crash (owners start before any checkpoint).
+    if bounds.checkpoints > 0 && bounds.crashes > 0 {
+        properties.push(Property::sometimes(
+            "reach: an owner loads a checkpoint",
+            |_, s: &State| s.ckpt_loaded,
+        ));
+    }
+    if bounds.keep.is_some() {
+        properties.extend([
+            Property::sometimes("reach: a delete happened", |_, s: &State| {
+                !s.ever_deleted.is_empty()
+            }),
+            Property::sometimes("reach: a junk fence lands in a GC hole", |_, s: &State| {
+                refilled(s).next().is_some()
+            }),
+            Property::sometimes(
+                "reach: T27, the fence witness restarts recovery",
+                |_, s: &State| s.reached.fence_witness,
+            ),
+        ]);
+        // At the trim bounds the stale serving owner needs two checkpoints, and the junk
+        // replay a crash (a third owner): see `Bounds::trim_ci_two_checkpoints` and the README.
+        if bounds.checkpoints > 1 {
+            properties.push(Property::sometimes(
+                STALE_PUT_AT_KEPT_FENCE,
+                |_, s: &State| s.reached.stale_put_at_kept_fence,
+            ));
+        }
+        if bounds.crashes > 0 {
+            properties.extend([
+                Property::sometimes(
+                    "reach: a recovering owner reads another owner's junk fence",
+                    |_, s: &State| s.reached.junk_replayed,
+                ),
+                Property::sometimes(
+                    "reach: T28, the break witness restarts recovery",
+                    |_, s: &State| s.reached.break_witness,
+                ),
+            ]);
+        }
+    }
+    properties
 }
 
-/// Every log segment in slot order. Anything that does not decode is a violation of every
-/// property that reads the log, so it decodes as `None`.
+/// Every log segment in history, in slot order. Anything that does not decode is a violation
+/// of every property that reads the log, so it decodes as `None`.
 fn log(state: &State) -> Vec<Option<Rc<Segment>>> {
+    state.history_log().into_iter().map(memo::segment).collect()
+}
+
+/// The stored log objects that differ from the first one that landed at their key: puts that
+/// refilled a slot GC deleted.
+fn refilled(state: &State) -> impl Iterator<Item = &bytes::Bytes> {
     let prefix = keys::log_prefix(&namespace());
     state
         .storage
         .range(prefix.clone()..)
-        .take_while(|(k, _)| k.as_str().starts_with(prefix.as_str()))
-        .map(|(_, b)| memo::segment(b))
-        .collect()
+        .take_while(move |(k, _)| k.as_str().starts_with(prefix.as_str()))
+        .filter(|(k, b)| state.history.get(*k).is_some_and(|h| h != *b))
+        .map(|(_, b)| b)
+}
+
+/// Every refill is an empty fence, and no owner acks `Committed` between its put refilling a
+/// slot and restarting recovery (the model marks such acks `on_junk_fence`). A refill another
+/// owner's orphaned put made is checked for its content only: that owner crashed, closed, or
+/// abandoned the put.
+fn junk_only_in_holes(state: &State) -> bool {
+    // Nothing deleted yet: no slot was ever refilled, and no ack is marked.
+    if state.history.is_empty() {
+        return true;
+    }
+    let fences = refilled(state).all(|b| memo::segment(b).is_some_and(|s| s.entries.is_empty()));
+    fences
+        && acks(state).all(|a| !(a.on_junk_fence && matches!(a.outcome, Outcome::Committed { .. })))
+}
+
+/// No deleted log key held, in history, the first segment of its epoch.
+fn kept_fences_kept(state: &State) -> bool {
+    state
+        .ever_deleted
+        .iter()
+        .filter(|k| is_log(k))
+        .filter_map(keys::parse_number)
+        .all(|slot| !state.epoch_start(slot))
 }
 
 fn acks(state: &State) -> impl Iterator<Item = &Ack> {

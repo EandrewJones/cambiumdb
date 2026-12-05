@@ -12,7 +12,7 @@ use cambiumdb_core::encoding::{
 use cambiumdb_core::index::{replay, Index};
 use cambiumdb_core::keys;
 use cambiumdb_core::storage::Key;
-use cambiumdb_core::types::{SegNo, Segment, Seq};
+use cambiumdb_core::types::{CheckpointSummary, SegNo, Segment, Seq};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,6 +29,8 @@ pub(crate) struct CheckpointFacts {
     pub sha256: [u8; 32],
     /// The summary key and bytes the compactor writes for it.
     pub summary: (Key, Bytes),
+    /// That summary, as the compactor holds it in memory.
+    pub summary_value: CheckpointSummary,
 }
 
 thread_local! {
@@ -83,6 +85,7 @@ pub(crate) fn checkpoint_facts(bytes: &Bytes) -> Option<CheckpointFacts> {
                         keys::sum(&namespace(), summary.segment, summary.last_seq),
                         encode_summary(&summary),
                     ),
+                    summary_value: summary,
                 })
             })
             .clone()
