@@ -310,6 +310,79 @@ fn gc_steady_state_issues_no_log_list() {
     assert!(h.has(&log_key(1)), "the first epoch's start is a fence");
 }
 
+/// Drives `c` until a GC pass is under way, answering everything in order.
+fn run_until_gc(h: &mut Harness, c: &mut Compactor) {
+    for _ in 0..10_000 {
+        if c.phase_name() == "gc" {
+            return;
+        }
+        if h.grant_due {
+            h.grant_due = false;
+            h.input(c, CompactorInput::Grant);
+            continue;
+        }
+        let (req, request) = h.outstanding.pop_front().expect("a request before GC");
+        let resp = h.apply(&request);
+        h.input(c, CompactorInput::Storage { req, resp });
+    }
+    panic!("no GC pass started");
+}
+
+#[test]
+fn gc_pass_keeps_the_resident_index_reads() {
+    // A notice without bytes during a GC pass makes the resident index Get its slot (and
+    // that Get may wait on a retry timer). Ending the pass drops only GC requests and timers:
+    // the Get stands, so the slot is read once, not again when the pass ends.
+    for retry in [false, true] {
+        let mut h = Harness::new();
+        let log = log_of(4);
+        let mut c = h.start(retaining(2, 1));
+        land(&mut h, &mut c, &log, 1..=1);
+        h.store_log(&log[1..2]);
+        h.input(&mut c, committed(&log[1], true));
+        run_until_gc(&mut h, &mut c);
+
+        h.store_log(&log[2..3]);
+        h.input(&mut c, committed(&log[2], false));
+        let get3 =
+            |r: &StorageRequest| matches!(r, StorageRequest::Get { key, .. } if *key == log_key(3));
+        assert_eq!(h.issued.iter().filter(|r| get3(r)).count(), 1);
+        if retry {
+            let i = h.outstanding.iter().position(|(_, r)| get3(r)).unwrap();
+            let (req, _) = h.outstanding.remove(i).unwrap();
+            h.input(
+                &mut c,
+                CompactorInput::Storage {
+                    req,
+                    resp: StorageResponse::Get(Err(StorageError::Transient)),
+                },
+            );
+        }
+        // The pass runs to its end with the slot's Get (or its retry) held back.
+        while c.phase_name() == "gc" {
+            let i = h
+                .outstanding
+                .iter()
+                .position(|(_, r)| !get3(r))
+                .expect("a GC request");
+            let (req, request) = h.outstanding.remove(i).unwrap();
+            let resp = h.apply(&request);
+            h.input(&mut c, CompactorInput::Storage { req, resp });
+        }
+        assert_eq!(gc_passes(&h.notices).len(), 1);
+        assert_eq!(
+            h.issued.iter().filter(|r| get3(r)).count(),
+            1,
+            "retry {retry}: the end of the pass issued no second Get of log/3"
+        );
+        // The retry timer, if any, fires within a second.
+        let t = h.now.0 + 1_000_000;
+        h.advance_to(&mut c, t);
+        assert_eq!(c.index().map(|i| i.last_segment()), Some(SegNo(3)));
+        assert!(h.closed.is_none(), "{:?}", h.closed);
+    }
+}
+
 #[test]
 fn gc_sweep_every_n() {
     let mut h = Harness::new();

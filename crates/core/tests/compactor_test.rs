@@ -276,6 +276,52 @@ fn fallback_poll_applies_when_resident() {
 }
 
 #[test]
+fn resident_fetch_waiting_on_retry_is_not_issued_twice() {
+    // A resident compactor's Get of the next slot answered `Transient` waits on its retry
+    // timer. A notice for a later slot meanwhile must not Get that slot again: the retry is
+    // still in flight.
+    let mut h = Harness::new();
+    let (mut c, log) = built_over_six(&mut h);
+    h.input(&mut c, committed(&log[6], false));
+    assert_eq!(h.log_get_slots().last(), Some(&7));
+    let (req, _) = h.outstanding.pop_front().expect("the Get of log/7");
+    h.input(
+        &mut c,
+        CompactorInput::Storage {
+            req,
+            resp: StorageResponse::Get(Err(StorageError::Transient)),
+        },
+    );
+    let gets = h.log_get_slots().len();
+    h.input(&mut c, committed(&log[7], true));
+    assert_eq!(
+        h.log_get_slots().len(),
+        gets,
+        "slot 7 waits on its retry timer, not a second Get"
+    );
+    assert!(h.outstanding.is_empty());
+
+    // The retry then fetches it and both slots apply.
+    h.store_log(&log[6..7]);
+    let t = h.wake.expect("the retry timer").0;
+    h.advance_to(&mut c, t);
+    assert_eq!(h.log_get_slots()[gets..], [7]);
+    assert_eq!(c.index().unwrap().last_segment(), SegNo(8));
+}
+
+#[test]
+fn evict_drops_held_notice_bytes() {
+    // Bytes held ahead of the resident index go with it.
+    let mut h = Harness::new();
+    let (mut c, log) = built_over_six(&mut h);
+    h.input(&mut c, committed(&log[7], true)); // slot 7's notice is lost
+    let index = estimate(c.index().unwrap());
+    assert_eq!(c.resident_bytes(), index + log[7].bytes.len() as u64);
+    h.input(&mut c, CompactorInput::Evict);
+    assert_eq!(c.resident_bytes(), 0);
+}
+
+#[test]
 fn evict_drops_index() {
     let mut h = Harness::new();
     let (mut c, log) = built_over_six(&mut h);
@@ -845,6 +891,74 @@ fn bad_tail_segment_abandons_build() {
 }
 
 #[test]
+fn build_ending_at_the_newest_checkpoint_writes_nothing() {
+    // A build loads `ckpt/4` and its tail read finds slot 5 empty, but notices meanwhile say
+    // 5 and 6 landed, so the trigger is due. An index that ends at the newest checkpoint has
+    // nothing new to write: it stays resident and catches up from the notices instead of
+    // listing `ckpt/` for a checkpoint that already exists.
+    let mut h = Harness::new();
+    let log = log_of(6);
+    h.store_log(&log[..4]);
+    h.store_checkpoint(&log, 4);
+    let cfg = CompactorConfig {
+        checkpoint: CheckpointPolicy {
+            ratio_permille: 1_000_000,
+            min_segments: 1,
+            max_segments: 1,
+            ..CheckpointPolicy::default()
+        },
+        ..config()
+    };
+    let (mut c, initial) = Compactor::new(cfg, ns(), h.now);
+    for out in initial {
+        h.accept(out);
+    }
+    h.grant_due = false;
+    h.input(&mut c, CompactorInput::Grant);
+    let is_ckpt_io = |r: &StorageRequest| !matches!(r, StorageRequest::Get { key, .. } if key.as_str().contains("/log/"));
+    h.answer_where(&mut c, is_ckpt_io); // the listing
+    h.answer_where(&mut c, is_ckpt_io); // ckpt/4
+    assert_eq!(c.phase_name(), "follow");
+    assert_eq!(h.log_get_slots(), [5]);
+
+    // Slots 5 and 6 land, with notices, after the tail Get of slot 5 read nothing.
+    h.input(&mut c, committed(&log[4], true));
+    h.input(&mut c, committed(&log[5], true));
+    h.answer_where(&mut c, |r| matches!(r, StorageRequest::Get { .. }));
+    let index = c.index().expect("resident, caught up from the notices");
+    assert_eq!(index.last_segment(), SegNo(6));
+    assert_eq!(
+        h.lists_of(&keys::ckpt_prefix(&ns())),
+        1,
+        "no checkpoint write started at segment 4"
+    );
+    assert!(h.notices.is_empty(), "{:?}", h.notices);
+}
+
+#[test]
+fn build_over_a_tiny_probe_budget_reads_each_slot_once() {
+    // With `probe_bytes` below one segment nothing fits the buffer, but the next slot to
+    // replay is always taken as it arrives: the build finishes and reads each slot once.
+    let mut h = Harness::new();
+    let log = log_of(4);
+    h.store_log(&log);
+    let cfg = CompactorConfig {
+        probe_bytes: 1,
+        ..config()
+    };
+    let (mut c, initial) = Compactor::new(cfg, ns(), h.now);
+    for out in initial {
+        h.accept(out);
+    }
+    h.input(&mut c, CompactorInput::Grant);
+    h.settle(&mut c);
+    assert_eq!(c.index().map(|i| i.last_segment()), Some(SegNo(4)));
+    let mut slots = h.log_get_slots();
+    slots.sort_unstable();
+    assert_eq!(slots, [1, 2, 3, 4, 5]);
+}
+
+#[test]
 fn grant_evict_and_notice_during_build() {
     let mut h = Harness::new();
     let log = log_of(8);
@@ -905,7 +1019,8 @@ fn ahead_buffer_is_bounded() {
     let log = log_of(12);
     h.store_log(&log[..6]);
     h.store_checkpoint(&log, 4);
-    let budget = 2 * log.iter().map(|b| b.bytes.len() as u64).max().unwrap();
+    // Exactly slots 8 and 9: a slot that fills the budget to the byte is still held.
+    let budget = (log[7].bytes.len() + log[8].bytes.len()) as u64;
     let mut c = h.start(CompactorConfig {
         probe_bytes: budget,
         ..config()
@@ -916,10 +1031,7 @@ fn ahead_buffer_is_bounded() {
         h.input(&mut c, committed(b, true));
     }
     let held = c.resident_bytes() - estimate(c.index().unwrap());
-    assert!(
-        held > 0 && held <= budget,
-        "{held} B held, budget {budget} B"
-    );
+    assert_eq!(held, budget, "slots 8 and 9 held, 10 to 12 dropped");
 
     h.settle(&mut c);
     assert_eq!(c.index().unwrap().last_segment(), SegNo(12));

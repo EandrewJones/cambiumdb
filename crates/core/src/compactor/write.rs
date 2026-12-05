@@ -331,8 +331,9 @@ impl Compactor {
         if w.listed.is_some() {
             // What the listing lacks below ours was deleted: forget it.
             let segment = w.segment;
-            self.summarised
-                .retain(|s, _| *s >= segment || listed.iter().any(|(l, _)| l == s));
+            self.summarised.retain(|s, _| {
+                *s >= segment || listed.binary_search_by_key(s, |(l, _)| *l).is_ok()
+            });
         }
         let eligible: Vec<SegNo> = listed
             .iter()
@@ -380,7 +381,8 @@ impl Compactor {
             return;
         };
         for (s, seq) in listed.iter().filter_map(keys::parse_sum) {
-            if s < w.cut && w.doomed.binary_search_by_key(&s, |(d, _)| *d).is_ok() {
+            // `doomed` holds only checkpoints below the cut.
+            if w.doomed.binary_search_by_key(&s, |(d, _)| *d).is_ok() {
                 let seqs = w.summaries_of.entry(s).or_default();
                 if !seqs.contains(&seq) {
                     seqs.push(seq);

@@ -1,6 +1,6 @@
 # CambiumDB architecture
 
-How the log engine in `crates/` works. It is the foundation the project builds on (see the [README](README.md) for the direction and roadmap). The full design, with every rule and default, is the [log engine spec](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md). The older cache-over-S3 service in `src/` is described separately in [docs/cache-service-architecture.md](docs/cache-service-architecture.md).
+How the log engine in `crates/` works. It is the foundation the project builds on (see the [README](README.md) for the direction and roadmap). The full design, with every rule and default, is the [log engine spec](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md); checkpoints, compaction and log retention are in the [compaction and retention spec](docs/superpowers/specs/2026-12-03-compaction-retention-design.md) and its [cost model](docs/design/2026-12-03-cost-model.md). The older cache-over-S3 service in `src/` is described separately in [docs/cache-service-architecture.md](docs/cache-service-architecture.md).
 
 ## Overview
 
@@ -10,12 +10,12 @@ How the log engine in `crates/` works. It is the foundation the project builds o
                    ▼
                  Owner  (sans-IO state machine)   cambiumdb-core
                    │  emits StorageRequests, consumes StorageResponses,
-                   │  and a Committed notice per landed segment ──► Compactor (checkpoints)
+                   │  and a Committed notice per landed segment ──► Compactor (checkpoints, GC)
                    ▼
                 Storage trait                     cambiumdb-storage
          Memory │ LocalFs │ S3 (object_store)
                    ▼
-   bucket:  ns/<name>/epoch/…  log/…  blob/…  ckpt/…
+   bucket:  ns/<name>/epoch/…  log/…  blob/…  ckpt/…  sum/…
 
   cambiumdb-sim runs the same Owner against a fault-injecting storage model
 ```
@@ -39,7 +39,7 @@ How the log engine in `crates/` works. It is the foundation the project builds o
 
 ## Storage contract
 
-Backends speak four requests: `PutIfAbsent`, `Get` (optionally a byte range), `List` (complete, unordered) and `Delete`. Every object is written once; there is no overwrite. `Delete` removes a key and succeeds on a missing one; today only the compactor issues it, to thin checkpoints and their summaries. Errors are `Transient` (did not take effect), `Ambiguous` (a put that may or may not have landed) or `Permanent`.
+Backends speak four requests: `PutIfAbsent`, `Get` (optionally a byte range), `List` (complete, unordered) and `Delete`. Every object is written once; there is no overwrite. `Delete` removes a key and succeeds on a missing one. Only the compactor issues it: to thin checkpoints and their summaries, and, with log retention on, to delete log segments and blobs below the retention floor. Errors are `Transient` (did not take effect), `Ambiguous` (a put that may or may not have landed) or `Permanent`.
 
 Backends are deliberately dumb. They make one attempt per request and never resolve ambiguity themselves, so every retry and ambiguity decision lives in the core, where the simulator can exercise it. Ten conformance properties are written once in core as checks over a request and response trace. They are run against every backend, including S3 on SeaweedFS in CI, and against the simulator's storage model. Examples: exactly one of N racing `PutIfAbsent`s wins, and an ambiguous put either landed completely or not at all. Properties 8 to 10 cover `Delete`: deleting a missing key returns `Ok`; after a delete returns, reads do not see the key until a later create; and a delete changes no other key. An ambiguous delete may or may not have taken effect, and the checker accepts either reading.
 
@@ -48,12 +48,14 @@ Backends are deliberately dumb. They make one attempt per request and never reso
 | Key | Written | Contents |
 |---|---|---|
 | `ns/<n>/epoch/<epoch>` | once per owner start | the owner instance that claimed this epoch |
-| `ns/<n>/log/<segment no>` | once per commit | header and the batch's committed and rejected ops |
-| `ns/<n>/blob/<sha256>` | before the segment that references it | content too large to inline (over 16 KiB by default) |
-| `ns/<n>/ckpt/<segment no>-<last_seq>` | periodically, by the compactor | the full index and op-id set as of that segment |
-| `ns/<n>/sum/<segment no>-<last seq>` | after its checkpoint is verified, by the compactor | a small summary of the checkpoint: its SHA-256 and the segments and blobs it pins |
+| `ns/<n>/log/<slot>` | once per commit | header and the batch's committed and rejected ops |
+| `ns/<n>/blob/<slot>/<sha256>` | before the segment at `<slot>` that references it | content too large to inline (over 16 KiB by default) |
+| `ns/<n>/ckpt/<segment>-<last seq>` | periodically, by the compactor | the full index and op-id set as of that segment |
+| `ns/<n>/sum/<segment>-<last seq>` | after its checkpoint is verified, by the compactor | a small summary of the checkpoint: its SHA-256, the segments and blobs it pins, the blobs written since the previous one and the first segment of each epoch |
 
-Each segment header carries the writer's epoch, a writer token, its `Seq` range, the SHA-256 of the previous segment (a hash chain) and a CRC32C of the body. Inline content also carries its own CRC32C, checked on every read (format v2). The log is dense, segment 1, 2, 3 and so on, so the tail can be found without ordered listing.
+Every number in a key is 20 zero-padded digits, so keys sort by number and a range below a slot can be listed by digit prefixes. A blob is keyed to the slot of the segment that first references it (format v3), so GC can delete blobs by slot without reading them; the price is that identical content written in two batches is stored twice (storage only, never requests: cost model §9). Checkpoint keys carry the segment and last `Seq`, so readers pick a checkpoint from the listing without reading any segment.
+
+Each segment header carries the writer's epoch, a writer token, its `Seq` range, the SHA-256 of the previous segment (a hash chain) and a CRC32C of the body. Inline content also carries its own CRC32C, checked on every read. The log is dense, segment 1, 2, 3 and so on, so the tail can be found without ordered listing.
 
 ## The owner
 
@@ -64,6 +66,9 @@ The `Owner` is a pure state machine. The driver feeds it `Submit`, `Tick` and st
 2. Load the newest intact checkpoint, falling back to older ones or a full replay from `log/1` and logging each skip, then read the log tail with a window of parallel Gets, replaying in order and verifying every CRC and the hash chain.
 3. If the log holds a higher epoch, close as fenced.
 4. Write an empty **fence segment** at the next slot. A previous owner can no longer commit after it.
+5. **The fence witness.** List `ckpt/` (and `sum/` when a checkpoint is listed at or above the fence). A checkpoint confirmed by a summary at or above the fence's slot means log retention may have deleted history the owner never read, and its fence landed in the hole: abandon the fence and restart recovery, trying only checkpoints at or above it (T27). A compactor that checkpointed and summarised the owner's own fence before the List also restarts it, harmlessly: recovery accepts a checkpoint of its own epoch that ends at that fence. The witness costs one List per open (two when a checkpoint is listed at or above the fence).
+
+**The break witness.** If replay meets a segment that does not chain onto the one before it, the owner lists `sum/`. A summary at or above the broken slot means a stale owner's empty fence in a deleted slot broke the chain, not damage: recovery restarts from a checkpoint at or above that slot (T28). Without such a summary the log is broken and the owner closes `Corrupt`. Restarts of either kind count toward `max_recovery_restarts` (3); once they are used up the open fails `HistoryTrimmed`.
 
 **Group commit:**
 - Ops are validated as they arrive, against committed state plus everything already batched. Conflicts are decided immediately but acknowledged only once the segment recording them is durable.
@@ -79,7 +84,7 @@ The `Owner` is a pure state machine. The driver feeds it `Submit`, `Tick` and st
 | a lower epoch, while writing our fence segment | the old owner committed first | replay it as history and fence at `s + 1` |
 | anything else | impossible under honest storage | close as corrupt |
 
-The owner does not write checkpoints and deletes nothing. After each segment lands (the fence, a batch, or a predecessor's segment it absorbs) it emits `Output::Committed { segment, bytes }`, which the engine forwards to that namespace's compactor.
+The owner does not write checkpoints and deletes nothing. Its log puts never overwrite, so a deleted slot can only be refilled by an empty fence that recovery then abandons. After each segment lands (the fence, a batch, or a predecessor's segment it absorbs) it emits `Output::Committed { segment, bytes }`, which the engine forwards to that namespace's compactor.
 
 ## The compactor
 
@@ -91,9 +96,23 @@ The `Compactor` is a second sans-IO state machine in core, one per open namespac
 - **Notices.** A segment that fails its CRC, does not decode, breaks the hash chain or is missing makes the compactor drop its index and emit `Notice::CompactorReloaded`; the next build reloads from storage. A `Permanent` storage error, or a checkpoint that does not decode back to the index it was built from, closes the compactor, and the engine logs it. That namespace then writes no checkpoints until it is reopened.
 - **Seeded start.** The engine starts a compactor once its owner serves, seeded with what recovery already learned (the newest checkpoint, the tail length and its bytes), so an open does not recover a second time.
 - **The pool** (`cambiumdb-engine`). `compactor_workers` OS threads (1 by default; 0 runs the compactors on the caller's runtime and is for tests and embedding only), each running a current-thread runtime; each compactor lives on one worker, chosen round-robin. At most one grant per worker is outstanding, which caps CPU and transient memory at workers times (twice the largest index plus one checkpoint). Requests for grants queue first in, first out, and a compactor that asks again queues behind the others, so one large namespace cannot starve the rest. After each release the pool evicts the least recently granted resident indexes until the total is within `compactor_memory_bytes`; with the default 0 every release evicts. The workers use their own storage client (an S3 connection pool of their own), so a long checkpoint transfer does not queue behind commit traffic. `idle_close_after` closes a namespace's owner and compactor after no calls for that long; the next call reopens it.
-- **Summaries** let a later slice decide what may be deleted. Each lists the segments and blobs its checkpoint still points at and the first segment of each epoch, so deletion needs no scan of the log.
+- **Summaries** let GC decide what may be deleted. Each lists the segments and blobs its checkpoint still points at and the first segment of each epoch, so deletion needs no scan of the log.
 
-The simulator and the model checker run the same `Compactor`, so its writes are exercised under the same faults as the owner's. The simulator's request budget (`crates/sim/budgets/requests.txt`) pins the PUTs per 1,000 ops each preset makes.
+The simulator and the model checker run the same `Compactor`, so its writes and deletes are exercised under the same faults as the owner's. The simulator's request budget (`crates/sim/budgets/requests.txt`) pins the requests per 1,000 ops each preset makes.
+
+## Compaction and retention
+
+Checkpoint thinning is on by default and deletes no history: the log stays, and `state_at` below the oldest kept checkpoint replays from `log/1`. **Log retention** is opt-in (`CompactorConfig::log_retention: Some(LogRetention { keep_checkpoints })`, default `None`) and deletes history.
+
+- **The floor.** A checkpoint is *eligible* once its summary is stored and matches its SHA-256. The floor F is the segment of the oldest of the newest `keep_checkpoints` eligible checkpoints. Thinning keeps at least that many.
+- **What GC deletes**, after each checkpoint it writes: log segments below F that are neither pinned by F's summary nor a kept fence (the first segment of an epoch); blobs keyed to a slot at or below F that F's summary does not pin; and checkpoints and summaries older than F's, checkpoint first.
+- **What it never deletes:** `epoch/` objects, kept fences, the newest checkpoint, and the floor's own slot `log/F` (were it deleted, a stale owner could fence junk into it above every witness; ruling R36).
+- **Pins.** F's summary pins every segment with a live inline entry and every live blob. A value that is live at some state at or above F and was written at a segment at or below F was already live at F, so F's summary pins it, and pins are monotone: the current index, every retained checkpoint and every `state_at(seq)` at or above the floor stay readable.
+- **Steady-state passes** need no `log/` List: they delete by number the slots between the previous floor and F (in windows of `probe_window`), and the blobs the summaries in that range recorded as written. **The stray sweep**, on the first pass after a compactor starts and every `gc_sweep_every` (100) passes after, lists `log/` and `blob/` below F only, by digit prefixes, and deletes whatever is not pinned, a kept fence or `log/F`: junk fences and blobs orphaned by losing owners. Junk is swept, never a permanent leak.
+- **Stale writers cannot resurrect history.** A stale serving owner's next put lands on the slot after its last one, which holds a newer epoch's kept fence: `AlreadyExists`, and the slot rule closes it `Fenced` (rule 1, free on the commit path). A stale recovering owner whose fence lands in a deleted slot sees the witness checkpoint and summary above it, because a slot is only ever deleted below an eligible floor and the newest eligible checkpoint is never deleted, and restarts (rule 2, T27). The fence it abandoned is empty, so it never becomes wrong data: it breaks the next real segment's hash link, which the break witness explains (T28) and the sweep later removes.
+- **Racing compactors** (two engines on one namespace) are safe: each deletes only below a floor that a stored eligible checkpoint witnesses, and pins are monotone.
+- **Readers.** `state_at(seq)` below the oldest checkpoint while a summary-witnessed floor exists, or a snapshot or `state_at` that meets a missing object once the floor has passed its seq, returns `ReadError::Trimmed { oldest }`: never wrong data. With retention off nothing is trimmed.
+- **Signals.** Each pass reports `Notice::GcPass { floor, deleted, pinned_segments, pinned_bytes, live_bytes }` (logged by the engine at info). `pinned_bytes / live_bytes` well above 1 says pinned segments hold mostly dead bytes, which only relocating live values (not built) would reclaim.
 
 ## Driver and API
 
@@ -103,30 +122,33 @@ See the [`cambiumdb-engine` README](crates/engine/README.md) for an example.
 
 ## Simulator
 
-`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. The `checkpoint-damage` fault profile (`--faults checkpoint-damage`) additionally corrupts stored checkpoints to exercise recovery fallback. After every step it checks ten invariants against an independent oracle. Examples:
+`cambiumdb-sim` runs real owners, one or two to model a zombie, against a storage model with measured latency profiles (SeaweedFS, S3 Standard, S3 Express). It injects puts that land but report `Ambiguous`, puts that report `Ambiguous` without landing, `Transient` errors, and owner crashes and restarts at any step. The `checkpoint-damage` fault profile (`--faults checkpoint-damage`) additionally corrupts stored checkpoints to exercise recovery fallback. The `trim` profile (`--faults trim`) turns on log retention and faulted deletes (see Testing). After every step it checks fifteen invariants against an independent oracle (12 to 15 concern deletion, so only `--faults trim` exercises them). Examples:
 - every `Committed` ack is in the log exactly once, at its `Seq`;
 - the hash chain verifies;
 - replaying from scratch shows every committed op's requirements held;
 - recovery after a crash reproduces the committed state exactly;
 - no `op_id` commits twice.
 
-Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them. With core's `coverage` feature on, `run` also counts every owner transition (T1-T26), slot-rule case and ack outcome over the sweep, and fails a sweep of 10000 or more seeds that never reaches an item its configuration can reach.
+Every run is reproducible from its seed (`cambiumdb-sim replay --seed S --trace`). The `mutation-testing` feature plants known bugs to check that the invariants catch them. With core's `coverage` feature on, `run` also counts every owner transition (T1-T28) and compactor transition (C1-C14), slot-rule case and ack outcome over the sweep, and fails a sweep of 10000 or more seeds that never reaches an item its configuration can reach.
 
 A coverage-guided search (`cambiumdb-sim search`) draws and mutates genomes. A genome is every knob of one run: seed, latency and fault profiles, fault, crash and pause rates, workload size and the zombie. The search keeps each genome that reaches a new pair of consecutive owner transitions. Its bounds are chosen so every run ends. The genomes it kept are committed in `crates/sim/corpus/`, and a test replays each one against the invariants. In its first 30-minute run, the guidance found its pairs about 3 times faster than unguided random genomes but no more of them ([measurements](docs/design/measurements/2026-12-03-guided-search.md)).
 
 ## Known limitations
 
 1. **One owner per namespace, and no automatic failover yet.** A new owner fences out the old one, but nothing detects a dead owner or hands over a namespace. Two live owners can repeatedly fence each other. Leases come in the failover slice.
-2. **The log only grows.** The op-id set is bounded and checkpoints are thinned, but segments and blobs are never deleted: a retention floor and garbage collection are the rest of [#9](https://github.com/EandrewJones/cambiumdb/issues/9).
+2. **Retention reclaims less than it seems.** A segment stays while it holds one live value, so the pinned log is several times the live data under overwrites (cost model §6: 3.8× at 25 ops per segment under uniform overwrites, 10× to 29× under Zipf), and for write-once keys log retention reclaims nothing. Relocating live values out of old segments is not built; `pinned_bytes / live_bytes` in `GcPass` says when it would pay.
+5. **Every open leaves objects that are never deleted.** Each open writes an `epoch/<e>` object and a fence segment, a kept fence, and neither is ever deleted, so `List epoch/` and the kept log grow by one key per open for ever. Keep namespaces open; leases (#15) are what will bound this.
 3. **The owner is trusted.** Requirements are checked by the owner, so a compromised owner can commit anything. The hash chain makes the log tamper-evident, not tamper-proof. Recovering from a compromised writer is the research part of the [roadmap](README.md#roadmap).
 4. **The engine is not wired into the service.** The HTTP and gRPC service in `src/` still runs the cache-over-S3 design.
 
 ## Testing
 
 - Unit and integration tests per crate (`cargo test --workspace --exclude cambiumdb-server --exclude cambiumdb-check`). This normal debug run also replays the committed search corpus (`crates/sim/corpus/`) against the invariants.
-- Model checking: `cargo test -p cambiumdb-check --profile sweep` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)).
+- Model checking: `cargo test -p cambiumdb-check --profile sweep` explores every interleaving of two owners, a crash and a faulty answer at small bounds and checks five safety properties in every state ([README](crates/check/README.md)). **The trim model** adds a deleting compactor (atomic `WriteCheckpoint`, `WriteSummary` and `PlanGc` actions and individual deletes) with log retention keeping 1 checkpoint, and checks that committed acks stay in history, that history is resurrected only by an empty fence whose owner never acks definitively before restarting, that kept fences are never deleted and that GC deletes log slots only strictly below its floor. Every PR runs it at two bounds, one crash and one checkpoint (`trim_ci`: junk replay and T28) and no crash and two checkpoints (`trim_ci_two_checkpoints`: a rising floor), plus catches of the planted GC bugs; the combined bound (a crash and two checkpoints) runs weekly. The weekly full bounds, plain and trim, have not been measured since the fence witness and the trim model (Tasks 25 and 28) grew them; the first weekly run records them.
 - The storage conformance suite against memory, the local filesystem and S3 (SeaweedFS via testcontainers).
 - Simulator sweeps: `cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000`. The `sweep` profile is release speed with debug assertions on, so core's `debug_assert!`s are checked; the model check and the genome-bound corners use it too, rather than `--release`.
 - The genome-bound corners (ignored in debug): `cargo test -p cambiumdb-sim --profile sweep --test genome_test -- --ignored`.
+- **The trim sweep** (`--faults trim`): log retention keeping 1 checkpoint, a small checkpoint trigger, a second racing compactor and faulted deletes, with pauses (and with `--zombie`, a second owner) supplying stale owners. Invariants 12 to 15 read the storage model's history of first-landed objects: a deleted log key is refilled only by an empty fence whose owner acks nothing before restarting (or by the very segment that was there); kept fences and the newest checkpoint are never deleted; every live entry of the final state and of every eligible checkpoint at or above the highest floor resolves to a stored object with a matching checksum; and every deleted slot or blob was below as many summarised checkpoints as the deleting compactor keeps.
+- **The request budget** (`cargo test -p cambiumdb-sim --test request_budget_test`): a fixed fault-free workload per preset, and one with log retention, whose requests per 1,000 ops (PUT, GET, LIST and DELETE by prefix, and the LISTs per GC pass and sweep) must stay within `crates/sim/budgets/requests.txt`.
 - Mutation testing of `cambiumdb-core` with cargo-mutants ([config](.cargo/mutants.toml)).
-- CI on every PR and push to main: fmt and clippy (default and all features) on the whole workspace; the server's unit and integration tests and the log engine crates' tests (corpus replay included); the genome-bound corners and three gated sweeps (standard, `--zombie`, `--faults checkpoint-damage`, 10000 seeds each) in the `sweep` profile; the model check in its own job, also in the `sweep` profile; a wasm32 build of `cambiumdb-core`, the simulator library and `cambiumdb-wasm`; a `wasm-determinism` job that runs the golden fingerprint and event-stream tests on `wasm32-wasip1` under wasmtime; and a Docker build. Pushing a `wasm-v*` tag runs a separate release workflow (`.github/workflows/wasm-release.yml`): it checks the tag against `crates/wasm/Cargo.toml`'s version, builds with `wasm-pack` and attaches the packed npm tarball to a GitHub release. On PRs, cargo-mutants runs over the diff's mutants of `cambiumdb-core`, and a weekly workflow runs it over the whole crate. A surviving mutant fails either job; timeouts pass and are listed in the job log and summary.
+- CI on every PR and push to main: fmt and clippy (default and all features) on the whole workspace; the server's unit and integration tests and the log engine crates' tests (corpus replay included); the genome-bound corners and five gated sweeps (standard, `--zombie`, `--faults checkpoint-damage`, `--faults trim` and `--faults trim --zombie`, 10000 seeds each) in the `sweep` profile; the model check and the trim model in two jobs of their own, also in the `sweep` profile; a wasm32 build of `cambiumdb-core`, the simulator library and `cambiumdb-wasm`; a `wasm-determinism` job that runs the golden fingerprint and event-stream tests on `wasm32-wasip1` under wasmtime; and a Docker build. Pushing a `wasm-v*` tag runs a separate release workflow (`.github/workflows/wasm-release.yml`): it checks the tag against `crates/wasm/Cargo.toml`'s version, builds with `wasm-pack` and attaches the packed npm tarball to a GitHub release. On PRs, cargo-mutants runs over the diff's mutants of `cambiumdb-core`, and a weekly workflow runs it over the whole crate. A surviving mutant fails either job; timeouts pass and are listed in the job log and summary.

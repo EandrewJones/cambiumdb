@@ -239,11 +239,9 @@ pub fn prefixes_at_or_below(base: &Key, floor: SegNo) -> Vec<Key> {
     let mut x: u64 = 1;
     while x <= floor.0 {
         // The largest block 10^k aligned at x that ends at or below the floor.
+        // 10^20 overflows u64, which ends the loop before a block could need 21 digits.
         let mut k = 0;
-        while k + 1 < DIGITS {
-            let Some(size) = 10u64.checked_pow(k + 1) else {
-                break;
-            };
+        while let Some(size) = 10u64.checked_pow(k + 1) {
             let fits =
                 x.is_multiple_of(size) && x.checked_add(size - 1).is_some_and(|end| end <= floor.0);
             if !fits {

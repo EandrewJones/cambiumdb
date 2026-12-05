@@ -65,6 +65,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 |---|---|---|---|---|
 | `probe_window` | segments | 32 | 32 to 256 | open latency against probe memory; raise it with `max_segments` |
 | `probe_bytes` | B | 64 MiB | 64 MiB and up, with `probe_window` | open latency against probe memory |
+| `max_recovery_restarts` | restarts | 3 | 1 to 10 | how long an open keeps chasing a moving floor before it fails `HistoryTrimmed` (only log retention makes recovery restart) |
 
 ### Compactor (`CompactorConfig`)
 
@@ -89,9 +90,33 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 
 A compactor starts once its owner serves, seeded from the owner's recovery, so an open does not rebuild the index a second time: the compactor asks for a build only when its checkpoint trigger is due. On S3 the compaction workers use their own client and connection pool.
 
-### Coming later
+### How to read the knobs
 
-`max_recovery_restarts` (`OwnerConfig`, default 3, safe range 1 to 10) is not in the tables yet: it bounds how many times recovery restarts, before the open fails `HistoryTrimmed`. Recovery restarts in two cases: its fence landed in history that log retention deleted (the fence witness), or its replay met a segment that does not chain onto the one before it while a checkpoint summary stands at or above that slot (the break witness: a stale owner's empty fence left in a deleted slot). The full log retention guide comes with the rest of PR 3's documentation.
+- **The recovery tail.** Opening a namespace reads the newest checkpoint, then every segment after it. The tail is bounded by `max_segments` and, once past `min_segments`, by the ratio. Worst-case tail time is about ⌈(max_segments + 32) / `probe_window`⌉ × the GET latency: 0.65 s at 1,000 segments on Standard, 6.3 s at 10,000, 31 s at 50,000. Raising `probe_window` to 128 divides that by 4 at the same cost, for more probe memory. Raise `probe_window` together with `max_segments`.
+- **Window against rate cap.** A window of 0 acks as fast as storage allows and would PUT as fast as ops arrive. Use it only with `max_put_rate`, which spaces freezes at least `1/rate` apart without delaying a lone op. A preset never sets 0 without the cap.
+- **Thinning.** After each checkpoint the compactor deletes every checkpoint older than the newest `keep_checkpoints` eligible ones (a checkpoint is eligible once its summary is written). `keep_checkpoints: 0` is treated as 1: the newest checkpoint is never deleted. `u32::MAX` turns thinning off (no listing, no deletes), so every checkpoint is kept. Each checkpoint then costs its full size and covers `ratio` times that much new log, so when the ratio is what triggers them, checkpoint storage grows at about `1/ratio` times the log's own rate (twice it at the default 0.5) instead of staying at `keep_checkpoints` checkpoints.
+
+## Log retention
+
+Off by default: with `log_retention: None` the engine deletes old checkpoints (thinning) but never a log segment or a blob, so all history stays readable. Turn it on with `CompactorConfig { log_retention: Some(LogRetention { keep_checkpoints: n }), .. }` when the log's storage matters more than history older than the last few checkpoints.
+
+### What it deletes
+
+After each checkpoint it writes, the compactor runs a GC pass. The **floor** is the oldest of the newest `keep_checkpoints` *eligible* checkpoints (a checkpoint whose summary is stored and matches it). Below the floor it deletes:
+
+- log segments that hold no live value and are not the first segment of an epoch (a kept fence);
+- blobs keyed to a slot at or below the floor that no live value uses;
+- checkpoints and summaries older than the floor's.
+
+It never deletes `epoch/` objects, kept fences, the floor's own log segment or the newest checkpoint. Steady-state passes delete by number and list nothing in `log/` or `blob/`; every `gc_sweep_every` passes, and on the first pass after the compactor starts, a sweep lists both below the floor to remove strays (empty fences abandoned by restarting owners, and blobs of batches that lost their slot). Request costs per pass are in cost model §5.4; the request budget pins them (`trim` rows of `crates/sim/budgets/requests.txt`).
+
+Deletion is safe without coordination: a stale owner cannot write history back into a deleted slot (it hits a kept fence, or its recovery sees a checkpoint above its fence and starts over), and two compactors on one namespace each delete only below a floor that a stored checkpoint and summary witness.
+
+### What readers see
+
+- **`ReadError::Trimmed { oldest }`.** `state_at(seq)` for a `seq` below the oldest retained checkpoint, once retention has deleted history, returns `Trimmed` with the oldest `Seq` still readable. A snapshot or a `state_at` in progress that the floor overtakes (an object it needs is deleted under it) also gets `Trimmed`, never wrong data. Everything at or above the floor stays readable. With retention off, `state_at` below the oldest checkpoint replays from `log/1` instead.
+- **`OpenError::HistoryTrimmed`.** Opening a namespace restarts recovery when it finds that history it was about to replay may have been deleted under it: its fence landed in a deleted slot (a checkpoint and its summary stand at or above the fence: the fence witness), or its replay met a segment that does not chain onto the one before while a summary stands at or above that slot (the break witness: another stale owner's empty fence in a deleted slot). After `max_recovery_restarts` restarts in a row it fails `HistoryTrimmed`: no readable checkpoint covers the trimmed history. Retrying the open is safe.
+- **Exactly-once is unaffected.** Op-id outcomes expire by `op_retention_ms` and `max_outcomes`, independently of the floor.
 
 How to read `HistoryTrimmed` and `Corrupt` with log retention on:
 
@@ -99,11 +124,11 @@ How to read `HistoryTrimmed` and `Corrupt` with log retention on:
 - **`Corrupt` still means a broken log or checkpoint** wherever no summary witnesses the break.
 - **Compactors may be notified of a junk fence.** When an opening owner absorbs another stale owner's empty fence while writing its own, it forwards that segment to the compactors before replay finds the break and restarts. Compactors check the hash chain of every notice and reload on a mismatch, so this costs a reload, not wrong data.
 
-### How to read the knobs
+### How much it reclaims: `pinned_bytes / live_bytes`
 
-- **The recovery tail.** Opening a namespace reads the newest checkpoint, then every segment after it. The tail is bounded by `max_segments` and, once past `min_segments`, by the ratio. Worst-case tail time is about ⌈(max_segments + 32) / `probe_window`⌉ × the GET latency: 0.65 s at 1,000 segments on Standard, 6.3 s at 10,000, 31 s at 50,000. Raising `probe_window` to 128 divides that by 4 at the same cost, for more probe memory. Raise `probe_window` together with `max_segments`.
-- **Window against rate cap.** A window of 0 acks as fast as storage allows and would PUT as fast as ops arrive. Use it only with `max_put_rate`, which spaces freezes at least `1/rate` apart without delaying a lone op. A preset never sets 0 without the cap.
-- **Thinning.** After each checkpoint the compactor deletes every checkpoint older than the newest `keep_checkpoints` eligible ones (a checkpoint is eligible once its summary is written). `keep_checkpoints: 0` is treated as 1: the newest checkpoint is never deleted. `u32::MAX` turns thinning off (no listing, no deletes), so every checkpoint is kept. Each checkpoint then costs its full size and covers `ratio` times that much new log, so when the ratio is what triggers them, checkpoint storage grows at about `1/ratio` times the log's own rate (twice it at the default 0.5) instead of staying at `keep_checkpoints` checkpoints.
+A segment is kept while it holds even one live value, so retention reclaims much less than "everything below the floor". Under uniform overwrites the pinned log is about H_k times the live data, k being ops per segment (3.8× at k = 25, 6.8× at k = 500); under a Zipf workload 10× to 29×; with write-once keys (message or event ids) retention reclaims no log at all, only checkpoints (cost model §6). Bigger batches make it worse.
+
+Each pass logs `Notice::GcPass { floor, deleted, pinned_segments, pinned_bytes, live_bytes }` at info ("garbage collection pass"). `pinned_bytes / live_bytes` is how many bytes of pinned log each live byte keeps; near 1 the log is as small as retention can make it, and well above 1 the pinned segments are mostly dead bytes that only relocating live values (not built) would free. `pinned_bytes` is a lower bound: it counts the sizes of pinned segments the compactor has seen since it started, and an unseen segment counts 0.
 
 ## Op ids, outcomes and retry
 
@@ -116,7 +141,7 @@ Every op id carries its creation time. The owner keeps an op's outcome (committe
 
 ## Keep namespaces open
 
-Each `open` writes an `epoch/<e>` object and a fence segment, and the engine never deletes either. So `List epoch/` grows by one key per open for ever: after 1 million opens every open lists 1,000 pages, about $0.005 and 30 s. An open also costs about 15 segment PUTs at a 100-segment tail and about 86 at a 1,000-segment tail (cost model §8).
+Each `open` writes an `epoch/<e>` object and a fence segment, and the engine never deletes either, log retention included (a fence is kept so that stale owners stay fenced). So `List epoch/` grows by one key per open for ever: after 1 million opens every open lists 1,000 pages, about $0.005 and 30 s. An open also costs about 15 segment PUTs at a 100-segment tail and about 86 at a 1,000-segment tail (cost model §8).
 
 Keep a namespace open for as long as the process uses it, and share the handle. Do not open per request, per batch job or in a crash loop. `Engine::open` already returns the live handle when the engine has one. Bounding the growth needs leases (issue #15); until then this is the operator's job.
 
@@ -127,7 +152,7 @@ Each of these is outside the code, silent, and can cost more than the engine (co
 | Trap | Cost | What to do |
 |---|---|---|
 | NAT gateway on the path to S3 | per-GB processing plus an hourly fee. Commit bytes are small, but checkpoints are not: a 75 MB checkpoint every 26 s is about 250 GB/day | use a gateway VPC endpoint for S3 (free) in the client's VPC; check that Express is reachable the same way in your region |
-| Bucket versioning on a general-purpose bucket | every delete becomes a delete marker and old versions stay billed, so thinning and retention free nothing | keep versioning off, or add a lifecycle rule that expires noncurrent versions after 1 day. Directory buckets have no versioning. |
+| Bucket versioning on a general-purpose bucket | every delete becomes a delete marker and old versions stay billed, so thinning and log retention free nothing | keep versioning off, or add a lifecycle rule that expires noncurrent versions after 1 day. Directory buckets have no versioning. |
 | CloudTrail S3 data events | about $1 per million requests: roughly +20% on Standard PUTs, +88% on Express PUTs, and 33 times an Express GET | log management events only, or scope data events to a different prefix or bucket |
 | Cross-AZ client with Express | Express is single-AZ: latency rises, so put latency L rises and the PUT ceiling 1/max(W, L) falls, which loses the point of Express | run in the bucket's AZ; on Standard the AZ matters less |
 | Cross-region client | transfer fees plus 60 ms or more per request | never; one bucket per region |
