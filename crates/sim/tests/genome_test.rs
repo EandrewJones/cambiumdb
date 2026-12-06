@@ -48,7 +48,7 @@ fn parse_error_names_line_and_key() {
     assert!(err.contains("line 3") && err.contains("colour"), "{err}");
 
     let err = Genome::parse(&format!("{text}seed = 5\n")).unwrap_err();
-    assert!(err.contains("line 15") && err.contains("seed"), "{err}");
+    assert!(err.contains("line 16") && err.contains("seed"), "{err}");
 
     let err = Genome::parse(&with_line(&text, 2, "latency = carrier-pigeon")).unwrap_err();
     assert!(err.contains("line 2") && err.contains("latency"), "{err}");
@@ -102,15 +102,19 @@ fn search_keeps_only_new_pairs() {
 /// `stall` is tried at 0 too, the worst case measured (a stalled request keeps its owner busy,
 /// so it cannot be paused), and so is a single client, whose owner is idle most often.
 ///
-/// 144 runs take about 15 s in a debug build and 3 s in the sweep profile, so it is ignored
-/// in normal runs: CI runs it in the sweep profile, which keeps core's debug assertions on
-/// (`cargo test -p cambiumdb-sim --profile sweep --test genome_test -- --ignored`), and
-/// cargo-mutants includes it.
+/// 216 runs (144 before the trim profile) take about 15 s in a debug build and 3 s in the sweep
+/// profile, so it is ignored in normal runs: CI runs it in the sweep profile, which keeps core's
+/// debug assertions on (`cargo test -p cambiumdb-sim --profile sweep --test genome_test --
+/// --ignored`), and cargo-mutants includes it.
 #[test]
 #[ignore = "15 s in debug; CI runs it in the sweep profile"]
 fn corner_genomes_finish() {
     for latency in Latency::ALL {
-        for profile in [FaultProfile::Standard, FaultProfile::CheckpointDamage] {
+        for profile in [
+            FaultProfile::Standard,
+            FaultProfile::CheckpointDamage,
+            FaultProfile::Trim,
+        ] {
             for zombie in [false, true] {
                 for stall in [0.0, MAX_FAULT_RATE] {
                     for clients in [1, MAX_CLIENTS] {
@@ -125,6 +129,8 @@ fn corner_genomes_finish() {
                                     transient: MAX_FAULT_RATE,
                                     stall,
                                     corrupt_checkpoint: MAX_FAULT_RATE,
+                                    notice_loss: cambiumdb_sim::real::NOTICE_LOSS,
+                                    clock_skew_ms: cambiumdb_sim::real::CLOCK_SKEW_MS,
                                 },
                                 clients,
                                 ops: MAX_OPS,
@@ -132,6 +138,8 @@ fn corner_genomes_finish() {
                                 zombie,
                                 crash_rate: MAX_CRASH_RATE,
                                 pause_rate: MAX_PAUSE_RATE,
+                                // The corner: every trim actor on.
+                                damage: true,
                             };
                             let run = g.run();
                             assert!(

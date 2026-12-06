@@ -1,0 +1,23 @@
+name: Model check (full bounds)
+on:
+  schedule:
+    - cron: "0 6 * * 3"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The exhaustive Stateright searches at the combined bounds, too slow for every PR: a crash,
+  # a fault and a compactor checkpoint together, and the trim model with a crash and two
+  # checkpoints. The per-PR `model-check` and `model-check-trim` jobs in ci.yml run the same
+  # properties at the split bounds. State counts: crates/check/README.md.
+  model-check-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Model checking at the full and trim full bounds (sweep profile, 4 checker threads)
+        run: cargo test -p cambiumdb-check --profile sweep -j 4 --test check_test -- --ignored --test-threads=1 --nocapture exhaustive_at_full_bounds trim_model_holds_full

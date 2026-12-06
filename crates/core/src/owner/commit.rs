@@ -1,25 +1,44 @@
 //! Serving, S5-S8 (spec section 5.5, group commit): immediate validation, batching, blobs,
 //! the segment put, acks and exactly-once delivery.
 //!
-//! - **Admission.** An op is validated on arrival, checked for a duplicate `op_id` (the index's
-//!   outcomes, then `waiters`, which holds every op of the in-flight and building batches), and
-//!   its requirements are decided against committed state, then the in-flight batch, then
-//!   earlier ops of the building batch. The verdict is final for that batch, but is acked only
-//!   once the segment recording it is durable.
+//! - **Admission**, in order (spec section 1.1):
+//!   1. a known `op_id` (the index's outcomes) gets its stored outcome;
+//!   2. a pending one (`waiters`, every op of the in-flight and building batches) attaches to
+//!      the original;
+//!   3. an id whose time is below the frozen cutoff (the in-flight segment's, else the
+//!      index's) is acked `Expired` and not logged;
+//!   4. an id stamped more than `max_future_ms` past the owner's wall clock is acked
+//!      `NotCommitted`;
+//!   5. otherwise the op is validated and its requirements are decided against committed
+//!      state, then the in-flight batch, then earlier ops of the building batch. The verdict is
+//!      final for that batch, but is acked only once the segment recording it is durable.
+//! - **The expiry cutoff.** Each frozen segment (a batch here, the fence in recovery) records
+//!   `max(frozen_cutoff, min(wall_ms - op_retention_ms, newest), count_cutoff)`, `newest` being the
+//!   newest outcome's id time; applying it prunes the outcomes below it. It never makes an op apply
+//!   twice. Say op X with id time `t` was logged in segment `s` and is resubmitted later. Header
+//!   cutoffs never decrease along the log, as each is a `max` with the one before. If X's outcome
+//!   is still in the index, step 1 returns it. If it was pruned, some applied cutoff `c' > t`, so
+//!   the frozen cutoff is at least `c'` and step 3 answers `Expired` before anything is evaluated.
+//!   Every owner's index is a replay of the same log, so this holds across owners. Wall time and
+//!   `max_outcomes` only choose which outcomes are kept: clock skew gives a spurious `Expired` or
+//!   longer retention, never a second application. The clamp to `newest` bounds a wild owner clock:
+//!   it can expire only ids at or below the newest logged id, never newer ones. An op
+//!   admitted before a raise is still logged (the log check uses the cutoff before its segment) and
+//!   acked `Committed`.
 //! - **Batches.** The first op of a batch arms the window. A batch closes when the window
 //!   passes or when the next op would exceed `max_batch_ops` / `max_batch_bytes` (it closes at
 //!   once when it is exactly full). Closing freezes it only when no batch is in flight: exactly
 //!   one segment put is in flight at a time. A closed batch waits for the in-flight one, and
 //!   ops that do not fit wait, in arrival order, in `queued_submits`.
 //! - **Freezing** assigns the final seqs (contiguous, committed entries only), a fresh writer
-//!   token, and moves large content to `blob/<sha256>`. Blobs are put first; the segment put at
-//!   `last + 1` follows once all of them are stored.
+//!   token, and moves large content to `blob/<slot>/<sha256>`. Blobs are put first; the
+//!   segment put at `last + 1` follows once all of them are stored.
 //! - **`Created`** applies the segment to the index and acks every op of the batch. Any other
 //!   answer goes to the slot rule (resolve.rs).
 use super::state::{
     Batch, BatchOp, FrozenPut, InFlight, PathState, Phase, Purpose, ServingState, Verdict,
 };
-use super::{corrupt, mismatched, CloseReason, Owner};
+use super::{corrupt, mismatched, CloseReason, Output, Owner};
 use crate::coverage::Transition;
 use crate::encoding::{encode_segment_filled, segment_hash};
 use crate::index::check_requirement;
@@ -123,7 +142,62 @@ impl Owner {
             // Frozen when the in-flight batch commits, not on a timer.
             return None;
         }
-        st.building.due
+        let full = self.building_full(&st.building) || self.room_blocked();
+        let due = st.building.due?;
+        // A full batch freezes as soon as the rate cap allows, the rest at their window's end.
+        Some(if full {
+            self.freeze_gate()
+        } else {
+            due.max(self.freeze_gate())
+        })
+    }
+
+    // ---- adaptive group commit ----------------------------------------------------------
+
+    /// With a rate cap, an op queued for room means the building batch should freeze as soon
+    /// as the cap allows, not wait out its window (the byte cap can overflow before the op cap).
+    fn room_blocked(&self) -> bool {
+        self.config.max_put_rate.is_some() && !self.queued_submits.is_empty()
+    }
+
+    /// Folds an op that reached the building batch into the arrival-gap estimate. Only with
+    /// `target_ops_per_segment`, so that otherwise no state changes.
+    fn note_arrival(&mut self) {
+        if self.config.target_ops_per_segment.is_none() {
+            return;
+        }
+        let p = &mut self.pacing;
+        if let Some(prev) = p.last_arrival {
+            let gap = self.now.0.saturating_sub(prev.0).saturating_mul(1_000);
+            p.gap_ns = Some(match p.gap_ns {
+                None => gap,
+                Some(g) => (g.saturating_mul(15).saturating_add(gap)) / 16,
+            });
+        }
+        p.last_arrival = Some(self.now);
+    }
+
+    /// How long the first op of a batch waits: `window_us`, stretched to `target` mean gaps
+    /// (capped at `window_max_us`) while ops are arriving.
+    fn effective_window_us(&self) -> u64 {
+        let c = &self.config;
+        match (c.target_ops_per_segment, self.pacing.gap_ns) {
+            (Some(target), Some(gap_ns)) => {
+                let want = u64::from(target).saturating_mul(gap_ns) / 1_000;
+                want.min(c.window_max_us).max(c.window_us)
+            }
+            _ => c.window_us,
+        }
+    }
+
+    /// The earliest instant a batch may freeze under `max_put_rate`.
+    fn freeze_gate(&self) -> Instant {
+        match (self.config.max_put_rate, self.pacing.last_freeze) {
+            (Some(rate), Some(last)) => {
+                Instant(last.0.saturating_add(1_000_000 / u64::from(rate.max(1))))
+            }
+            _ => Instant(0),
+        }
     }
 
     // ---- admission ----------------------------------------------------------------------
@@ -146,6 +220,25 @@ impl Owner {
             tags.push(tag);
             return Ok(());
         }
+        let t = op.op_id.unix_ms();
+        #[cfg(feature = "mutation-testing")]
+        let check_expiry = !crate::mutation::on(crate::mutation::Mutation::ExpiryIgnoredOnAdmit);
+        #[cfg(not(feature = "mutation-testing"))]
+        let check_expiry = true;
+        if check_expiry && t < self.frozen_cutoff() {
+            // Its outcome, if it had one, may have been pruned: evaluating it could apply it
+            // twice. Not logged.
+            self.ack(tag, Outcome::Expired);
+            return Ok(());
+        }
+        if self
+            .wall_ms
+            .is_some_and(|w| t > w.saturating_add(self.config.max_future_ms))
+        {
+            // Stamped by a clock far ahead of ours: it would outlive the retention window.
+            self.ack(tag, Outcome::NotCommitted);
+            return Ok(());
+        }
         if op.validate().is_err() {
             // Malformed and unknown: it can never be logged, so it is definitely not committed.
             self.ack(tag, Outcome::NotCommitted);
@@ -154,7 +247,9 @@ impl Owner {
         let verdict = self.evaluate(&op);
         let size = entry_size(&op, &verdict, self.config.inline_threshold);
         if self.would_overflow(size) {
-            if self.serving().is_some_and(|st| st.inflight.is_some()) {
+            if self.serving().is_some_and(|st| st.inflight.is_some())
+                || self.now < self.freeze_gate()
+            {
                 return Err((op, tag));
             }
             self.freeze();
@@ -217,7 +312,8 @@ impl Owner {
     }
 
     fn add_to_building(&mut self, op: Op, tag: ClientTag, verdict: Verdict, size: u64) {
-        let due = Instant(self.now.0.saturating_add(self.config.window_us));
+        self.note_arrival();
+        let due = Instant(self.now.0.saturating_add(self.effective_window_us()));
         let committed_seq = self.index.last_seq();
         let Some(st) = self.serving() else {
             return;
@@ -256,6 +352,50 @@ impl Owner {
         b.ops.push(BatchOp { op, verdict });
     }
 
+    // ---- the expiry cutoff --------------------------------------------------------------
+
+    /// The cutoff of the newest frozen segment: the in-flight one if any, else the index's.
+    pub(super) fn frozen_cutoff(&self) -> u64 {
+        self.serving()
+            .and_then(|st| st.inflight.as_ref())
+            .map_or(self.index.expiry_cutoff_ms(), |f| {
+                f.segment.header.expiry_cutoff_ms
+            })
+    }
+
+    /// The cutoff to record in a segment frozen now (a batch or the fence):
+    /// `max(frozen_cutoff, min(wall_ms - op_retention_ms, newest), count_cutoff)`, where
+    /// `newest` is the id time of the newest outcome. The wall term is skipped before the first
+    /// `WallClock`, when retention is unbounded and when there are no outcomes; `count_cutoff`
+    /// is the id time of the oldest of the newest `max_outcomes` outcomes, when there are more.
+    pub(super) fn next_cutoff(&self) -> u64 {
+        let outcomes = self.index.outcomes();
+        // Clamped to the newest outcome's id time, so a wild wall clock (an NTP glitch, a
+        // far-future reading) can expire only ids at or below what is already logged.
+        let newest = outcomes.keys().next_back().map(OpId::unix_ms);
+        let wall = match (self.wall_ms, newest) {
+            (Some(w), Some(newest)) if self.config.op_retention_ms != u64::MAX => {
+                w.saturating_sub(self.config.op_retention_ms).min(newest)
+            }
+            _ => 0,
+        };
+        let excess = (outcomes.len() as u64).saturating_sub(self.config.max_outcomes);
+        let count = if excess > 0 {
+            // Walks only the excess.
+            outcomes
+                .keys()
+                .nth(excess as usize)
+                .map_or(0, OpId::unix_ms)
+        } else {
+            0
+        };
+        #[cfg(feature = "mutation-testing")]
+        if crate::mutation::on(crate::mutation::Mutation::ExpiryCutoffNotMonotone) {
+            return wall.max(count);
+        }
+        self.frozen_cutoff().max(wall).max(count)
+    }
+
     // ---- freezing and putting -----------------------------------------------------------
 
     fn flush_if_due(&mut self) {
@@ -267,7 +407,9 @@ impl Owner {
         if st.inflight.is_some() || b.is_empty() {
             return;
         }
-        if b.due.is_some_and(|d| d <= now) || self.building_full(b) {
+        if now >= self.freeze_gate()
+            && (b.due.is_some_and(|d| d <= now) || self.building_full(b) || self.room_blocked())
+        {
             self.freeze();
         }
     }
@@ -285,6 +427,10 @@ impl Owner {
             batch: self.batch_counter,
         };
         let (ns, epoch) = (self.ns.clone(), self.epoch);
+        let expiry_cutoff_ms = self.next_cutoff();
+        if self.config.max_put_rate.is_some() {
+            self.pacing.last_freeze = Some(self.now);
+        }
         let Some(st) = self.serving_mut() else {
             return;
         };
@@ -359,6 +505,7 @@ impl Owner {
                 first_seq,
                 last_seq: Seq(seq),
                 prev_hash,
+                expiry_cutoff_ms,
             },
             entries,
         };
@@ -382,7 +529,7 @@ impl Owner {
             self.put_segment();
         }
         for (hash, bytes) in blobs {
-            let key = keys::blob(&self.ns, &hash);
+            let key = keys::blob(&self.ns, slot, &hash);
             self.send(
                 Purpose::PutBlob(hash),
                 StorageRequest::PutIfAbsent { key, bytes },
@@ -487,12 +634,12 @@ impl Owner {
         let Some(st) = self.serving() else {
             return;
         };
-        let Some((filled, hash, len)) = st
+        let Some((filled, hash, bytes)) = st
             .inflight
             .as_ref()
             .filter(|f| f.slot == slot)
             .and_then(|f| f.put.as_ref())
-            .map(|p| (p.filled.clone(), p.hash, p.bytes.len()))
+            .map(|p| (p.filled.clone(), p.hash, p.bytes.clone()))
         else {
             // Only our in-flight slot's put is ever issued, and only after it was encoded.
             debug_assert!(
@@ -532,7 +679,10 @@ impl Owner {
             self.ack(tag, outcome);
         }
         self.backoff.reset();
-        self.checkpoint_after_commit(len);
+        self.outbox.push_back(Output::Committed {
+            segment: slot,
+            bytes,
+        });
     }
 
     /// Acks every op of both batches, in-flight first, then building, each in arrival order:

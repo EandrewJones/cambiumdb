@@ -151,6 +151,7 @@ mod tests {
             count(|o| matches!(o, O::NotCommitted))
         );
         assert_eq!(acks["unknown"], count(|o| matches!(o, O::Unknown)));
+        assert_eq!(acks["expired"], count(|o| matches!(o, O::Expired)));
         assert_eq!(acks["lost"], report.lost.len() as u64);
     }
 

@@ -119,3 +119,34 @@ async fn list_returns_all_keys_unordered_ok() {
     let dir = tempfile::tempdir().unwrap();
     list_returns_all(&LocalFsStorage::new(dir.path().to_path_buf()).unwrap()).await;
 }
+
+/// Every backend under test, fresh, with its temp dir kept alive.
+fn backends() -> Vec<(&'static str, Arc<dyn Storage>, Option<tempfile::TempDir>)> {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFsStorage::new(dir.path().to_path_buf()).unwrap();
+    vec![
+        ("memory", Arc::new(MemoryStorage::new()), None),
+        ("localfs", Arc::new(fs), Some(dir)),
+    ]
+}
+
+mod delete {
+    use super::*;
+    use cambiumdb_storage::conformance as c;
+    macro_rules! scenario {
+        ($name:ident) => {
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn $name() {
+                for (label, s, _dir) in backends() {
+                    let trace = c::$name(s, "del/").await;
+                    assert!(!trace.is_empty(), "{label}");
+                    assert_eq!(check(&trace), Ok(()), "{label}");
+                }
+            }
+        };
+    }
+    scenario!(delete_then_get_none);
+    scenario!(delete_missing_ok);
+    scenario!(recreate_after_delete_created);
+    scenario!(delete_leaves_neighbours);
+}

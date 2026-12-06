@@ -2,6 +2,7 @@ use bytes::Bytes;
 use cambiumdb_core::owner::{Input, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId, Seq};
+use cambiumdb_sim::scheduler::CompactorSetup;
 use cambiumdb_sim::{FaultRates, LatencyProfile, Sim, SimConfig};
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -19,6 +20,10 @@ fn cfg(seed: u64, ops: u32, faults: FaultRates) -> SimConfig {
         pause_rate: 0.0,
         max_resubmits: 0,
         max_steps: 1_000_000,
+        compactors: CompactorSetup::none(),
+        idle_tail_us: 0,
+        readers: 0,
+        damage: false,
     }
 }
 
@@ -29,6 +34,8 @@ fn some_faults() -> FaultRates {
         transient: 0.1,
         stall: 0.0,
         corrupt_checkpoint: 0.0,
+        notice_loss: 0.0,
+        clock_skew_ms: 0,
     }
 }
 
@@ -59,6 +66,9 @@ fn key(n: u64) -> Key {
 }
 
 impl StateMachine for Mock {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, now: Instant) {
         match input {
             Input::Submit { tag, .. } => {
@@ -84,6 +94,7 @@ impl StateMachine for Mock {
                 }
             }
             Input::Tick => self.ticks.push(now),
+            Input::WallClock { .. } => {}
             Input::Storage { req, resp } => {
                 let tag = self.tags.iter().find(|(r, _)| *r == req).unwrap().1;
                 let outcome = match resp {
@@ -175,7 +186,7 @@ fn mock_machine_wakeups_fire_in_time_order() {
 
 fn blank_op() -> Op {
     Op {
-        op_id: OpId([0; 16]),
+        op_id: OpId::new(0, [0; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),
@@ -305,8 +316,243 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
         FaultProfile::Standard,
     );
     let run = real::simulate(cfg, FaultProfile::Standard.owner_config());
-    // Pinned from the parent commit ae24ba0, before the fault existed:
-    // `cargo run -p cambiumdb-sim -- replay --seed 7` printed "steps 247, trace 30".
-    assert_eq!(run.report.steps, 247);
-    assert_eq!(run.report.trace_len, 30);
+    // Pinned from `cargo run -p cambiumdb-sim -- replay --seed 7` ("steps 297, trace 66") after
+    // the ratio checkpoint trigger (sim policy: 4 to 8 segments; it was "steps 315, trace 72"
+    // with a checkpoint every 8) and the format-v3 change (time-embedded op ids shift the
+    // workload's ids and the encoded sizes). The wall clock, skew and 20 s retention leave this
+    // seed's run as it was (no resubmit of it is acked `Expired`). It was "steps 247, trace 30"
+    // before the corrupt-checkpoint fault existed; what this test guards is that the fault stays
+    // off in the standard profile, not the exact numbers.
+    // Checkpoint thinning then added a List and a Delete after confirmed checkpoints ("steps 295,
+    // trace 70"): the trace grew by those requests, and the run's shape moved a little with the
+    // timing (fewer resubmits).
+    // Compactors then took over checkpointing ("steps 502, trace 188"): the compactor's own
+    // requests (its loads, tail reads, fallback polls, checkpoint, read-back and summary puts)
+    // and steps (notices, grants, ticks) joined the run, and its draws from the shared random
+    // stream moved the owners' timing. With the compactor left out, this seed's owner trace is
+    // byte-identical to the one before.
+    // The fence witness then added a `List ckpt/` after each fence ("steps 353, trace 99"):
+    // its latency draw moved the shared random stream, and this seed now starts 2 owners,
+    // not 4, and ends at 31 s, not 71 s. With the witness skipped (`SkipFenceWitness`) the
+    // run is the one before.
+    // Trim markers then made retention-off thinning put its checkpoint marker before its
+    // deletes and delete it after (spec section 3.6.5), and the witness lists `trim/` instead
+    // of `ckpt/` ("steps 356, trace 101"): the two marker requests, and their draws. (Ruling
+    // R68 later removed the checkpoint marker again.)
+    // The namespace's log retention setting then made every open after the first Get the
+    // newest epoch record before claiming (spec section 3.6.11; "steps 357, trace 102"): the
+    // one Get, and its draw. Ruling R68 then removed retention-off thinning's checkpoint
+    // marker ("steps 355, trace 100"): its put and delete, and their draws.
+    assert_eq!(run.report.steps, 355);
+    assert_eq!(run.report.trace_len, 100);
+}
+
+mod storage_model_delete {
+    use bytes::Bytes;
+    use cambiumdb_core::conformance::check;
+    use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
+    use cambiumdb_core::types::Instant;
+    use cambiumdb_sim::faults::Fault;
+    use cambiumdb_sim::stepping::ReqOp;
+    use cambiumdb_sim::{FaultRates, LatencyProfile, StorageModel};
+
+    fn model() -> StorageModel {
+        StorageModel::new(LatencyProfile::seaweedfs_local(), FaultRates::none())
+    }
+
+    fn k(s: &str) -> Key {
+        Key::new(s.to_string()).unwrap()
+    }
+
+    /// Runs one request to completion at `t`, with `fault`.
+    fn run(m: &mut StorageModel, req: StorageRequest, fault: Fault, t: u64) -> StorageResponse {
+        m.complete(req, fault, Instant(t), Instant(t + 1))
+    }
+
+    fn put(key: &str, b: &'static [u8]) -> StorageRequest {
+        StorageRequest::PutIfAbsent {
+            key: k(key),
+            bytes: Bytes::from_static(b),
+        }
+    }
+
+    fn del(key: &str) -> StorageRequest {
+        StorageRequest::Delete { key: k(key) }
+    }
+
+    fn get(key: &str) -> StorageRequest {
+        StorageRequest::Get {
+            key: k(key),
+            range: None,
+        }
+    }
+
+    #[test]
+    fn model_delete_then_get_none() {
+        let mut m = model();
+        run(
+            &mut m,
+            put("n/log/00000000000000000001", b"v"),
+            Fault::None,
+            0,
+        );
+        assert_eq!(
+            run(&mut m, del("n/log/00000000000000000001"), Fault::None, 10),
+            StorageResponse::Delete(Ok(()))
+        );
+        assert_eq!(
+            run(&mut m, get("n/log/00000000000000000001"), Fault::None, 20),
+            StorageResponse::Get(Ok(None))
+        );
+        // Missing keys delete fine and leave no mark.
+        assert_eq!(
+            run(&mut m, del("n/nothing"), Fault::None, 30),
+            StorageResponse::Delete(Ok(()))
+        );
+        assert!(m.ever_deleted().contains(&k("n/log/00000000000000000001")));
+        assert!(!m.ever_deleted().contains(&k("n/nothing")));
+        check(m.trace()).expect("model trace conforms");
+    }
+
+    #[test]
+    fn history_keeps_first_version_after_recreate() {
+        let mut m = model();
+        run(&mut m, put("n/k", b"one"), Fault::None, 0);
+        run(&mut m, put("n/k", b"ignored"), Fault::None, 10); // AlreadyExists: not a version
+        run(&mut m, del("n/k"), Fault::None, 20);
+        assert_eq!(
+            run(&mut m, put("n/k", b"two"), Fault::None, 30),
+            StorageResponse::Put(Ok(PutOutcome::Created))
+        );
+        let h = &m.history()[&k("n/k")];
+        assert_eq!(
+            h,
+            &vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")]
+        );
+        assert_eq!(m.objects()[&k("n/k")], Bytes::from_static(b"two"));
+        check(m.trace()).expect("model trace conforms");
+    }
+
+    #[test]
+    fn ambiguous_delete_landed_and_not() {
+        let mut m = model();
+        run(&mut m, put("n/a", b"x"), Fault::None, 0);
+        run(&mut m, put("n/b", b"y"), Fault::None, 10);
+        let amb = StorageResponse::Delete(Err(StorageError::Ambiguous));
+        assert_eq!(run(&mut m, del("n/a"), Fault::LandsButAmbiguous, 20), amb);
+        assert!(!m.contains(&k("n/a")));
+        assert!(m.ever_deleted().contains(&k("n/a")));
+        assert_eq!(run(&mut m, del("n/b"), Fault::AmbiguousNotLanded, 30), amb);
+        assert!(m.contains(&k("n/b")));
+        assert!(!m.ever_deleted().contains(&k("n/b")));
+        assert_eq!(
+            run(&mut m, del("n/b"), Fault::Transient, 40),
+            StorageResponse::Delete(Err(StorageError::Transient))
+        );
+        assert!(m.contains(&k("n/b")));
+        let c = m.fault_counts();
+        assert_eq!(
+            (
+                c.put_lands_but_ambiguous,
+                c.put_ambiguous_not_landed,
+                c.transient
+            ),
+            (1, 1, 1)
+        );
+        check(m.trace()).expect("model trace conforms");
+    }
+
+    #[test]
+    fn counts_by_kind_and_prefix() {
+        let mut m = model();
+        run(
+            &mut m,
+            put("n/epoch/00000000000000000001", b"e"),
+            Fault::None,
+            0,
+        );
+        run(
+            &mut m,
+            put("n/log/00000000000000000001", b"l"),
+            Fault::None,
+            1,
+        );
+        run(
+            &mut m,
+            put("n/log/00000000000000000002", b"l"),
+            Fault::None,
+            2,
+        );
+        run(&mut m, get("n/log/00000000000000000001"), Fault::None, 3);
+        run(
+            &mut m,
+            del("n/ckpt/00000000000000000009-00000000000000000009"),
+            Fault::None,
+            4,
+        );
+        run(
+            &mut m,
+            del("n/ckpt/00000000000000000009-00000000000000000009"),
+            Fault::Transient,
+            5,
+        );
+        run(
+            &mut m,
+            StorageRequest::List {
+                prefix: k("n/ckpt/"),
+            },
+            Fault::None,
+            6,
+        );
+        run(&mut m, put("n/blob/ab", b"b"), Fault::None, 7);
+        run(
+            &mut m,
+            put("n/sum/00000000000000000001", b"s"),
+            Fault::None,
+            8,
+        );
+        run(&mut m, put("n/other", b"o"), Fault::None, 9);
+        let want = [
+            ((ReqOp::Put, "epoch"), 1),
+            ((ReqOp::Put, "log"), 2),
+            ((ReqOp::Get, "log"), 1),
+            ((ReqOp::Delete, "ckpt"), 2),
+            ((ReqOp::List, "ckpt"), 1),
+            ((ReqOp::Put, "blob"), 1),
+            ((ReqOp::Put, "sum"), 1),
+            ((ReqOp::Put, "other"), 1),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(m.request_counts(), &want);
+    }
+
+    #[test]
+    fn delete_rolls_ambiguous_and_transient_faults_but_a_get_only_transient() {
+        use rand_chacha::rand_core::SeedableRng;
+        let rates = |f: fn(&mut FaultRates)| {
+            let mut r = FaultRates::none();
+            f(&mut r);
+            StorageModel::new(LatencyProfile::seaweedfs_local(), r)
+        };
+        let cases: [(Fault, StorageModel, bool); 3] = [
+            (
+                Fault::LandsButAmbiguous,
+                rates(|r| r.put_lands_but_ambiguous = 1.0),
+                false,
+            ),
+            (
+                Fault::AmbiguousNotLanded,
+                rates(|r| r.put_ambiguous_not_landed = 1.0),
+                false,
+            ),
+            (Fault::Transient, rates(|r| r.transient = 1.0), true),
+        ];
+        for (want, m, get_too) in cases {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
+            assert_eq!(m.issue(&mut rng, &del("n/a")).fault, want);
+            let got = m.issue(&mut rng, &get("n/a")).fault;
+            assert_eq!(got == want, get_too, "{want:?}: get rolled {got:?}");
+        }
+    }
 }

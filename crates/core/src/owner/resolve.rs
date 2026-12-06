@@ -13,6 +13,7 @@
 //! | a higher epoch                       | `Closed(Fenced)`; both batches acked `NotCommitted`|
 //! | a lower epoch, writing our fence     | replay it; freeze a new fence at `s + 1`           |
 //! | a lower epoch, at a batch slot       | `Closed(Corrupt)`                                  |
+//! | bytes that do not decode, fencing    | the failure witness: restart or `Closed(Corrupt)`  |
 //! | the Get fails                        | retry it after backoff (`take_read`)               |
 //!
 //! A lower epoch can only win a slot before our fence lands: a predecessor puts only at the
@@ -51,8 +52,12 @@ struct Awaited {
 enum SlotRead {
     Ours,
     Empty,
-    /// A lower epoch's segment that won the slot before our fence: history to replay.
-    Predecessor(Segment, [u8; 32]),
+    /// A lower epoch's segment that won the slot before our fence: history to replay. With
+    /// its bytes and their hash.
+    Predecessor(Box<Segment>, Bytes, [u8; 32]),
+    /// While fencing, bytes that do not decode: a replay failure at this slot, which the
+    /// failure witness judges like any other (damage below the floor restarts).
+    Undecodable(String),
 }
 
 impl Owner {
@@ -125,10 +130,11 @@ impl Owner {
                 };
                 self.send_later(Purpose::PutSegment(s), request);
             }
-            Ok(SlotRead::Predecessor(seg, hash)) => {
+            Ok(SlotRead::Predecessor(seg, bytes, hash)) => {
                 self.coverage.record(Transition::T21);
-                self.absorb(seg, hash)
+                self.absorb(s, seg, bytes, hash)
             }
+            Ok(SlotRead::Undecodable(reason)) => self.check_trim(s, reason, Transition::T23),
             Err(CloseReason::Fenced) => self.close_fenced(),
             Err(reason) => self.close_as(Transition::T23, reason),
         }
@@ -142,7 +148,13 @@ impl Owner {
             self.coverage.record_slot(SlotCase::Empty);
             return Ok(SlotRead::Empty);
         };
-        let seg = self.decode_slot(s.0, &bytes)?;
+        let seg = match self.decode_slot(s.0, &bytes) {
+            Ok(seg) => seg,
+            Err(CloseReason::Corrupt(why)) if a.absorbable => {
+                return Ok(SlotRead::Undecodable(why))
+            }
+            Err(e) => return Err(e),
+        };
         let h = &seg.header;
         if h.writer == a.writer {
             if bytes != a.bytes {
@@ -158,7 +170,7 @@ impl Owner {
         if crate::mutation::absorbs_higher_epoch(h.epoch, self.epoch, a.absorbable) {
             self.coverage.record_slot(SlotCase::Newer);
             let hash = segment_hash(&bytes);
-            return Ok(SlotRead::Predecessor(seg, hash));
+            return Ok(SlotRead::Predecessor(Box::new(seg), bytes, hash));
         }
         if h.epoch > self.epoch {
             self.coverage.record_slot(SlotCase::Newer);
@@ -181,7 +193,7 @@ impl Owner {
         }
         self.coverage.record_slot(SlotCase::OlderWhileFencing);
         let hash = segment_hash(&bytes);
-        Ok(SlotRead::Predecessor(seg, hash))
+        Ok(SlotRead::Predecessor(Box::new(seg), bytes, hash))
     }
 
     /// Our frozen bytes are durable at `s`: answered `Created`, or found by the slot rule.
@@ -194,12 +206,22 @@ impl Owner {
     }
 
     /// A predecessor won our fence's slot: replay its segment as history (progress; entering
-    /// the new fence phase resets the backoff), then freeze a new fence at the next slot.
-    fn absorb(&mut self, seg: Segment, hash: [u8; 32]) {
+    /// the new fence phase resets the backoff), then freeze a new fence at the next slot. A
+    /// segment that does not chain on, or does not apply, is a replay failure: the failure
+    /// witness decides between a restart and `Corrupt` (the suspect of a break is the slot
+    /// before, as in the probe).
+    fn absorb(&mut self, slot: SegNo, seg: Box<Segment>, bytes: Bytes, hash: [u8; 32]) {
+        if let Some(reason) = self.hash_break(&seg) {
+            return self.check_trim(SegNo(slot.0.saturating_sub(1)), reason, Transition::T24);
+        }
         if let Err(e) = self.index.apply_chained(&seg, hash) {
-            return self.close(corrupt(e.reason));
+            return self.check_trim(slot, e.reason, Transition::T24);
         }
         self.coverage.record(Transition::T22);
+        self.outbox.push_back(Output::Committed {
+            segment: slot,
+            bytes,
+        });
         self.start_fence();
     }
 

@@ -7,15 +7,27 @@
 //! - **Per step**, as the scheduler's [`Monitor`]. Each newly created `log/` object is checked
 //!   at once for invariants 2, 7 and 8, its blob references (3) and the model (3, 4, 6). Each
 //!   `Committed` or `Conflict` ack is checked against what storage holds at that moment (1),
-//!   so an owner that acks before its segment is durable is caught.
-//! - **At the end**, over the whole log. The order is chosen so a planted bug is reported
-//!   under the most specific invariant: the per-step result, 9 if the run hit its step cap
-//!   (nothing after it is meaningful on an unfinished run), 10 (the storage trace), owner
-//!   closes, 2, 8 and 7 (log shape), 1 (acks), 3, 4 and 6 (the model), 9 (every `Unknown`
-//!   resolves) and 5 (every owner's checkpoint skip is of a damaged checkpoint, the final
-//!   owner skips exactly the damaged ones newest first, and every owner's index and every
-//!   checkpoint equal the model at their segment).
-use crate::scheduler::Monitor;
+//!   so an owner that acks before its segment is durable is caught. Each `Expired` ack is
+//!   checked against the acking owner's expiry cutoff at that step (11). A log key that a
+//!   `Delete` emptied and a put filled again must hold an empty fence (12), which is not
+//!   history: the model keeps the segment that first landed there.
+//! - **At the end**, over the whole log. The order is chosen so a planted bug is reported under the
+//!   most specific invariant: the per-step result, 9 if the run hit its step cap (nothing after it
+//!   is meaningful on an unfinished run), 10 (the storage trace), owner 12, 13 and 15 (what log
+//!   retention deleted and what landed in the holes; `trim`), owner closes, 2, 8 and 7 (log shape),
+//!   1 (acks), 3, 4 and 6 (the model), 14 (every live entry, of the final state and of each
+//!   eligible checkpoint at or above the highest floor, resolves to stored bytes that match;
+//!   `trim`), 9 (every `Unknown` resolves) and 5 (every owner's and compactor's checkpoint skip is
+//!   of a damaged checkpoint, or of one deleted under it, the final owner skips exactly the damaged
+//!   ones newest first, every intact checkpoint equals core's replay of the log up to it and every
+//!   summary matches its checkpoint (`checkpoint_matches_log`), each compactor lists `ckpt/` right
+//!   before each checkpoint put, and every owner's and compactor's index and every checkpoint equal
+//!   the model at their segment, thinned ones read from `history`) and 13a (the newest checkpoint
+//!   that ever landed is still stored; its id is 13).
+//!
+//! Compactors write every checkpoint and summary and do all thinning. A compactor that closes
+//! fails the run like an owner closing `Corrupt` (2) or `StoragePermanent` (10).
+use crate::scheduler::{Actor, Damage, Monitor, ReadRecord};
 use crate::storage_model::StorageModel;
 use bytes::Bytes;
 use cambiumdb_core::conformance::{self, TraceEvent};
@@ -23,13 +35,25 @@ use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
 use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice};
-use cambiumdb_core::storage::{Key, StorageRequest};
+use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::{
     Checkpoint, ClientTag, Content, Entry, Epoch, FailedRequirement, InstanceId, Instant, Location,
     LogStatus, LoggedUpdate, Metadata, Namespace, Op, OpId, Outcome, Path, Requirement, SegNo,
     Segment, Seq, Update, MAX_METADATA_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+mod checkpoints;
+mod markers;
+mod trim;
+
+pub use checkpoints::checkpoints_at_start;
+use checkpoints::{
+    check_checkpoints_match_log, check_list_before_checkpoint_put, check_newest_checkpoint_present,
+    check_skip_notices,
+};
+pub use markers::{damage_boundary, damage_candidates, marker_landed, Needed};
+pub use trim::junk_readers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvariantViolation {
@@ -59,6 +83,20 @@ pub struct RunContext<'a> {
     pub lost: &'a [ClientTag],
     /// Every owner's committed state: the crashed ones as they died, and the rest at the end.
     pub owner_indexes: Vec<&'a Index>,
+    /// Every compactor's resident index: the crashed ones' as they died, and the rest at the
+    /// end. A compactor without one (evicted, or never built) adds nothing.
+    pub compactor_indexes: Vec<&'a Index>,
+    /// Every compactor notice, with the compactor slot that emitted it, in order.
+    pub compactor_notices: &'a [(usize, Notice)],
+    /// Why each compactor that closed did so.
+    pub compactor_closed: &'a [CloseReason],
+    /// Who issued each event of the trace, parallel to it.
+    pub trace_actors: &'a [Actor],
+    /// The floors of GC passes cut short (by a crash) after choosing one; a pass that ended
+    /// reported its floor in `compactor_notices`.
+    pub gc_floors_cut_short: Vec<SegNo>,
+    /// Each compactor slot's `log_retention.keep_checkpoints`, by slot (0 without retention).
+    pub compactor_keep: Vec<u32>,
     /// `outcome()` of the machine still in a slot at the end; `None` if the slot crashed.
     pub slot_outcome: &'a dyn Fn(usize, &OpId) -> Option<Option<Outcome>>,
     /// The owner started on the finished log: its phase and index, and its `outcome()`.
@@ -68,11 +106,33 @@ pub struct RunContext<'a> {
     pub per_step: Option<&'a InvariantViolation>,
     /// Every notice, with the owner slot that emitted it, in order.
     pub notices: &'a [(usize, Notice)],
+    /// When each of `notices` was emitted, parallel to it.
+    pub notice_times: &'a [Instant],
+    /// The owner slot of each owner close, parallel to the closes.
+    pub close_slots: &'a [usize],
+    /// Every read the run's reader actors finished.
+    pub reads: &'a [ReadRecord],
+    /// What the damage phase did, if it ran. The final owner then opened on a damaged store.
+    pub damage: Option<&'a Damage>,
     /// The slot of the owner started on the finished log.
     pub final_slot: usize,
     /// When that owner started. The run was quiescent then, so every trace event starting at
     /// or after it is the final owner's.
     pub final_start: Instant,
+}
+
+impl RunContext<'_> {
+    /// The damage phase ran and `f`, the final owner, closed after it.
+    fn final_closed_by_damage(&self, f: &FinalOwner) -> bool {
+        self.damage.is_some() && f.phase == "closed"
+    }
+
+    /// Whether the final owner closed after the damage phase.
+    fn final_closed(&self) -> bool {
+        self.final_owner
+            .as_ref()
+            .is_some_and(|f| self.final_closed_by_damage(f))
+    }
 }
 
 pub struct FinalOwner<'a> {
@@ -81,17 +141,38 @@ pub struct FinalOwner<'a> {
     pub outcome: &'a dyn Fn(&OpId) -> Option<Outcome>,
 }
 
-/// The log's slots 1..=n as stored. A missing slot below an existing one is invariant 2.
+/// The log's slots 1..=n as stored. A missing slot below an existing one is invariant 2. A slot
+/// a `Delete` ever removed is read as the first object that landed there (its `history`), so
+/// retention does not hide the segment from the checks, unless the store now holds bytes that
+/// never landed (a planted `overwrite`), which are read as stored; every other slot is read as
+/// stored too.
 fn log_objects(
     storage: &StorageModel,
     ns: &Namespace,
 ) -> Result<Vec<(u64, Bytes)>, InvariantViolation> {
     let prefix = keys::log_prefix(ns);
     let mut log = Vec::new();
-    for (key, bytes) in storage.objects() {
+    // Keys that landed (history) and keys planted without a request (objects only).
+    let all: BTreeSet<&Key> = storage
+        .objects()
+        .keys()
+        .chain(storage.history().keys())
+        .collect();
+    for key in all {
         if !key.as_str().starts_with(prefix.as_str()) {
             continue;
         }
+        let first = storage
+            .history()
+            .get(key)
+            .filter(|_| storage.ever_deleted().contains(key));
+        let bytes = match (storage.objects().get(key), first) {
+            // Stored bytes that are not the newest landed version were planted: read them.
+            (Some(cur), Some(v)) if v.last() != Some(cur) => Some(cur),
+            (_, Some(v)) => v.first(),
+            (cur, None) => cur,
+        };
+        let Some(bytes) = bytes else { continue };
         let Some(slot) = keys::parse_number(key) else {
             return fail(2, format!("unparseable log key {}", key.as_str()));
         };
@@ -133,6 +214,11 @@ pub struct Model {
     pub last_segment: SegNo,
     pub last_hash: [u8; 32],
     pub max_epoch: Epoch,
+    /// The largest `expiry_cutoff_ms` of any header so far. `outcomes` holds only ids at or
+    /// above it.
+    pub expiry_cutoff_ms: u64,
+    /// Every entry each path ever had, in log order, for [`Model::entries_at`].
+    pub versions: BTreeMap<Path, Vec<Entry>>,
 }
 
 impl Model {
@@ -144,7 +230,22 @@ impl Model {
             last_segment: SegNo(0),
             last_hash: [0; 32],
             max_epoch: Epoch(0),
+            expiry_cutoff_ms: 0,
+            versions: BTreeMap::new(),
         }
+    }
+
+    /// The committed state at `seq`: each path's newest entry with a version at or below it.
+    pub fn entries_at(&self, seq: Seq) -> BTreeMap<Path, Entry> {
+        self.versions
+            .iter()
+            .filter_map(|(p, v)| {
+                v.iter()
+                    .rev()
+                    .find(|e| e.version <= seq)
+                    .map(|e| (p.clone(), e.clone()))
+            })
+            .collect()
     }
 
     fn state(&self, p: &Path) -> (Seq, bool) {
@@ -170,6 +271,12 @@ impl Model {
         }
         if ck.epoch != self.max_epoch {
             return Some(format!("epoch {} vs {}", ck.epoch.0, self.max_epoch.0));
+        }
+        if ck.expiry_cutoff_ms != self.expiry_cutoff_ms {
+            return Some(format!(
+                "expiry cutoff {} vs {} modelled",
+                ck.expiry_cutoff_ms, self.expiry_cutoff_ms
+            ));
         }
         let paths: BTreeSet<&Path> = ck.entries.keys().chain(self.entries.keys()).collect();
         for p in paths {
@@ -308,6 +415,9 @@ impl LogChecker {
         m.last_segment = SegNo(slot);
         m.last_hash = segment_hash(bytes);
         m.max_epoch = m.max_epoch.max(seg.header.epoch);
+        m.expiry_cutoff_ms = m.expiry_cutoff_ms.max(seg.header.expiry_cutoff_ms);
+        let cutoff = m.expiry_cutoff_ms;
+        m.outcomes.retain(|id, _| id.unix_ms() >= cutoff);
         Ok(())
     }
 
@@ -337,8 +447,30 @@ impl LogChecker {
                 ),
             );
         }
+        // Cutoffs only rise along the log, and an entry's id is not below the cutoff in force
+        // before its segment: such an op was to be acked `Expired`, not logged.
+        let cutoff = self.model.expiry_cutoff_ms;
+        if h.expiry_cutoff_ms < cutoff {
+            return fail(
+                2,
+                format!(
+                    "slot {slot}: expiry cutoff {} after {cutoff}",
+                    h.expiry_cutoff_ms
+                ),
+            );
+        }
         let mut next = h.first_seq.0;
         for e in &seg.entries {
+            if e.op_id.unix_ms() < cutoff {
+                return fail(
+                    2,
+                    format!(
+                        "slot {slot}: op {} (id time {} ms) logged below the cutoff {cutoff}",
+                        hex(&e.op_id.0),
+                        e.op_id.unix_ms()
+                    ),
+                );
+            }
             if let LogStatus::Committed { seq } = e.status {
                 if seq.0 != next {
                     return fail(
@@ -462,6 +594,11 @@ impl LogChecker {
                                 ),
                             );
                         }
+                        self.model
+                            .versions
+                            .entry(p.clone())
+                            .or_default()
+                            .push(entry.clone());
                         self.model.entries.insert(p, entry);
                     }
                     self.model
@@ -514,7 +651,9 @@ impl LogChecker {
                     format!("op {id} acked Conflict, but the stored log has {other:?}"),
                 ),
             },
-            Outcome::NotCommitted | Outcome::Unknown => Ok(()),
+            // `Expired` is never logged; invariant 11 (`on_ack`) checks it against the acking
+            // owner's cutoff.
+            Outcome::NotCommitted | Outcome::Unknown | Outcome::Expired => Ok(()),
         }
     }
 
@@ -551,9 +690,25 @@ impl Monitor for LogChecker {
         {
             return Ok(());
         }
+        // The scheduler calls this when the put created the object, so it is stored; a key a
+        // `Delete` already removed has nothing left to check here (the end-of-run replay reads
+        // it from `history`).
+        let Some(stored) = storage.objects().get(key) else {
+            return Ok(());
+        };
+        // 12: a key a `Delete` emptied takes only an empty fence, which is not history, or
+        // the segment that first landed there again: the model keeps that one.
+        if let Some(first) = trim::refilled(storage, key) {
+            return trim::check_refill(key, stored, first);
+        }
         // 3: a segment's blobs are stored before its put is even issued, so a crash between
         // the two can never leave a segment pointing at a missing blob.
-        let seg = decode_segment(&storage.objects()[key]).ok();
+        let seg = decode_segment(stored).ok();
+        let seg_slot = match &seg {
+            Some(s) => s.header.segment,
+            // An undecodable object has no blob references to check.
+            None => SegNo(0),
+        };
         for e in seg.iter().flat_map(|s| &s.entries) {
             for u in e.updates.values() {
                 if let LoggedUpdate::Put {
@@ -561,7 +716,7 @@ impl Monitor for LogChecker {
                     ..
                 } = u
                 {
-                    let blob = keys::blob(&self.ns, hash);
+                    let blob = keys::blob(&self.ns, seg_slot, hash);
                     if self.blob_landed.get(&blob).is_none_or(|t| *t > issued) {
                         return fail(
                             3,
@@ -578,16 +733,33 @@ impl Monitor for LogChecker {
         }
         let slot = keys::parse_number(key)
             .ok_or_else(|| violation(2, format!("unparseable log key {}", key.as_str())))?;
-        let bytes = storage.objects()[key].clone();
-        self.push(slot, &bytes, storage)?;
+        self.push(slot, &stored.clone(), storage)?;
         match self.model_violation.take() {
             Some(v) => Err(v),
             None => Ok(()),
         }
     }
 
-    fn on_ack(&mut self, op: &Op, outcome: &Outcome) -> Result<(), InvariantViolation> {
-        self.check_ack(&op.op_id, outcome)
+    fn on_ack(
+        &mut self,
+        op: &Op,
+        outcome: &Outcome,
+        frozen_cutoff_ms: u64,
+    ) -> Result<(), InvariantViolation> {
+        self.check_ack(&op.op_id, outcome)?;
+        // 11: an `Expired` ack means the owner's own cutoff is past the op id's time.
+        if *outcome == Outcome::Expired && op.op_id.unix_ms() >= frozen_cutoff_ms {
+            return fail(
+                11,
+                format!(
+                    "op {} (id time {} ms) acked Expired by an owner whose cutoff is {} ms",
+                    hex(&op.op_id.0),
+                    op.op_id.unix_ms(),
+                    frozen_cutoff_ms
+                ),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -649,13 +821,20 @@ fn modelled_entries(
                         if *hash != segment_hash(content) || *size != content.len() as u64 {
                             return bad("blob reference does not match the content".into());
                         }
-                        if storage.objects().get(&keys::blob(ns, hash)) != Some(content) {
+                        // As it landed: GC may delete a blob no longer live (14 checks
+                        // that every live one is still stored).
+                        if landed_bytes(storage, &keys::blob(ns, SegNo(slot), hash))
+                            != Some(content)
+                        {
                             return bad(format!(
                                 "blob of {} is not stored (yet) with its content",
                                 p.as_str()
                             ));
                         }
-                        Location::Blob { hash: *hash }
+                        Location::Blob {
+                            segment: SegNo(slot),
+                            hash: *hash,
+                        }
                     }
                 };
                 Entry {
@@ -672,7 +851,98 @@ fn modelled_entries(
     Ok(out)
 }
 
-/// Checks invariants 1-10 on a finished run. See the module doc for the order.
+/// Invariant 10: the trace passes the conformance checker. A key the checker could only partly
+/// check (too many separated ambiguous deletes, see `conformance::MAX_AMBIGUOUS_DELETES`) fails
+/// the run too: skipping it silently would let a violation through, and no workload comes near
+/// the cap, so a run that reaches it needs a person to look.
+pub(crate) fn check_conformance(
+    trace: &[TraceEvent],
+    exempt: &BTreeSet<Key>,
+) -> Result<(), InvariantViolation> {
+    match conformance::check_except_report(trace, exempt) {
+        Err(v) => fail(
+            10,
+            format!("conformance property {}: {}", v.property, v.detail),
+        ),
+        Ok(unchecked) if unchecked.is_empty() => Ok(()),
+        Ok(unchecked) => fail(
+            10,
+            format!(
+                "conformance check was only partial for {} key(s), first {}: more than {} \
+                 separated ambiguous deletes",
+                unchecked.len(),
+                unchecked[0].as_str(),
+                conformance::MAX_AMBIGUOUS_DELETES
+            ),
+        ),
+    }
+}
+
+/// 2 and 17 on the owners' closes: honest storage never corrupts the log and never fails
+/// permanently, so the only `Corrupt` close allowed is the final owner's, opening after the
+/// damage phase actually damaged an object; every owner opens with the run's `log_retention`,
+/// so none closes `InvalidConfig`; and every `HistoryTrimmed` close has a
+/// `RestartCapReached` notice, which 17 proves.
+fn check_closes(closed: &[CloseReason], ctx: &RunContext) -> Result<(), InvariantViolation> {
+    let capped = ctx
+        .notices
+        .iter()
+        .filter(|(_, n)| matches!(n, Notice::RestartCapReached { .. }))
+        .count();
+    let damaged = ctx.damage.is_some_and(|d| d.target.is_some());
+    let mut trimmed = 0;
+    for (c, slot) in closed.iter().zip(ctx.close_slots) {
+        match c {
+            CloseReason::Fenced => {}
+            CloseReason::Corrupt(_) if damaged && *slot == ctx.final_slot => {}
+            CloseReason::Corrupt(m) => {
+                return fail(2, format!("owner slot {slot} closed Corrupt: {m}"))
+            }
+            CloseReason::StoragePermanent(m) => {
+                return fail(10, format!("an owner closed StoragePermanent: {m}"))
+            }
+            CloseReason::HistoryTrimmed => trimmed += 1,
+            // Every owner of a run opens with the run's one log_retention.
+            CloseReason::InvalidConfig(m) => {
+                return fail(2, format!("owner slot {slot} closed InvalidConfig: {m}"))
+            }
+        }
+    }
+    if trimmed > capped {
+        return fail(
+            17,
+            format!(
+                "{trimmed} owner(s) closed HistoryTrimmed, {capped} with a RestartCapReached \
+                 notice"
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// `trace` without what the damage phase changed: from its time on, every request for a
+/// damaged key and every List whose prefix covers one. (Their earlier requests are checked;
+/// a damaged key is also exempt from the Get check, as a corrupted one is.)
+fn without_damage(trace: &[TraceEvent], storage: &StorageModel, d: &Damage) -> Vec<TraceEvent> {
+    use cambiumdb_core::storage::StorageRequest;
+    let damaged = storage.damaged();
+    let touches = |e: &TraceEvent| match &e.req {
+        StorageRequest::List { prefix } => damaged
+            .keys()
+            .any(|k| k.as_str().starts_with(prefix.as_str())),
+        StorageRequest::PutIfAbsent { key, .. }
+        | StorageRequest::Get { key, .. }
+        | StorageRequest::Delete { key } => damaged.contains_key(key),
+    };
+    trace
+        .iter()
+        .filter(|e| e.start < d.at || !touches(e))
+        .cloned()
+        .collect()
+}
+
+/// Checks invariants 1-11 on a finished run (11 was judged per step; see [`LogChecker`]). See
+/// the module doc for the order.
 pub fn check_invariants(
     storage: &StorageModel,
     acks: &[(ClientTag, Outcome, Instant)],
@@ -690,20 +960,29 @@ pub fn check_invariants(
     }
     // 10: the storage model honoured the conformance properties, except on the keys its
     // checkpoint-damage fault corrupted on purpose.
-    if let Err(v) = conformance::check_except(trace, storage.corrupted()) {
-        return fail(
-            10,
-            format!("conformance property {}: {}", v.property, v.detail),
-        );
+    match ctx.damage {
+        None => check_conformance(trace, storage.corrupted())?,
+        Some(d) => check_conformance(&without_damage(trace, storage, d), storage.corrupted())?,
     }
-    // Honest storage never corrupts the log and never fails permanently.
-    for c in closed {
+    // 12, 13 and 15: what log retention deleted, and what owners put in the holes. Before the
+    // closes: an owner that served on a fence in a hole may then close for another reason.
+    trim::check_refills(storage, acks, trace, ctx)?;
+    trim::check_kept_fences(storage, trace, ctx.ns)?;
+    trim::check_deletes_witnessed(storage, trace, ctx)?;
+    markers::check_deletes_covered(storage, trace, ctx)?;
+    if let Some(d) = ctx.damage {
+        markers::check_damage_target(storage, ctx.ns, d)?;
+    }
+    // 17: every restart, and every `HistoryTrimmed` close's evidence, is proven by a marker.
+    markers::check_restarts_proven(storage, ctx)?;
+    check_closes(closed, ctx)?;
+    // A compactor is never fenced: any close is a bug or a permanent storage error.
+    if let Some(c) = ctx.compactor_closed.first() {
         match c {
-            CloseReason::Fenced => {}
-            CloseReason::Corrupt(m) => return fail(2, format!("an owner closed Corrupt: {m}")),
             CloseReason::StoragePermanent(m) => {
-                return fail(10, format!("an owner closed StoragePermanent: {m}"))
+                return fail(10, format!("a compactor closed StoragePermanent: {m}"))
             }
+            other => return fail(2, format!("a compactor closed: {other:?}")),
         }
     }
     let mut checker = LogChecker::new(ctx.ns.clone());
@@ -746,78 +1025,17 @@ pub fn check_invariants(
     if let Some(v) = checker.model_violation.take() {
         return Err(v);
     }
+    markers::check_reads(storage, ctx, checker.model())?;
+    trim::check_live_resolves(storage, ctx, checker.model())?;
     check_resolution(acks, ctx, &checker)?;
     check_skip_notices(storage, trace, ctx)?;
+    check_checkpoints_match_log(storage, ctx.ns)?;
+    check_list_before_checkpoint_put(trace, ctx)?;
+    check_newest_checkpoint_present(storage, trace, ctx.ns)?;
     match recovery {
         Some(v) => Err(v),
         None => Ok(()),
     }
-}
-
-/// The `ckpt/` segments stored when the final owner started, newest first: every stored
-/// checkpoint except those put at or after `final_start`, which are the final owner's own.
-pub fn checkpoints_at_start(
-    storage: &StorageModel,
-    trace: &[TraceEvent],
-    ns: &Namespace,
-    final_start: Instant,
-) -> Vec<SegNo> {
-    let prefix = keys::ckpt_prefix(ns);
-    let later: BTreeSet<&Key> = trace
-        .iter()
-        .filter(|e| e.start >= final_start)
-        .filter_map(|e| match &e.req {
-            StorageRequest::PutIfAbsent { key, .. } => Some(key),
-            _ => None,
-        })
-        .collect();
-    let mut found: Vec<SegNo> = storage
-        .objects()
-        .keys()
-        .filter(|k| k.as_str().starts_with(prefix.as_str()) && !later.contains(k))
-        .filter_map(keys::parse_number)
-        .map(SegNo)
-        .collect();
-    found.sort_unstable_by(|a, b| b.cmp(a));
-    found
-}
-
-/// 5: an owner skips only checkpoints the fault model damaged, and the final owner skips
-/// exactly the damaged ones it finds newest first, stopping at the first good one.
-fn check_skip_notices(
-    storage: &StorageModel,
-    trace: &[TraceEvent],
-    ctx: &RunContext,
-) -> Result<(), InvariantViolation> {
-    let damaged = |s: SegNo| storage.corrupted().contains(&keys::ckpt(ctx.ns, s));
-    let mut final_skips = Vec::new();
-    for (slot, notice) in ctx.notices {
-        let Notice::CheckpointSkipped { segment, reason } = notice;
-        if !damaged(*segment) {
-            return fail(
-                5,
-                format!("owner slot {slot} skipped a healthy checkpoint: {reason}"),
-            );
-        }
-        if *slot == ctx.final_slot {
-            final_skips.push(*segment);
-        }
-    }
-    let expected: Vec<SegNo> = checkpoints_at_start(storage, trace, ctx.ns, ctx.final_start)
-        .into_iter()
-        .take_while(|s| damaged(*s))
-        .collect();
-    if final_skips != expected {
-        return fail(
-            5,
-            format!(
-                "the final owner skipped checkpoints {:?}, expected {:?}",
-                final_skips.iter().map(|s| s.0).collect::<Vec<_>>(),
-                expected.iter().map(|s| s.0).collect::<Vec<_>>()
-            ),
-        );
-    }
-    Ok(())
 }
 
 /// Everything invariant 5 compares with the model, keyed by the segment it claims to be at:
@@ -835,17 +1053,44 @@ fn recovery_targets(
             .or_default()
             .push((format!("owner index #{i}"), idx.to_checkpoint(ns)));
     }
+    for (i, idx) in ctx.compactor_indexes.iter().enumerate() {
+        wanted
+            .entry(idx.last_segment().0)
+            .or_default()
+            .push((format!("compactor index #{i}"), idx.to_checkpoint(ns)));
+    }
     let ckpt_prefix = keys::ckpt_prefix(ns);
-    for (key, bytes) in storage.objects() {
-        if !key.as_str().starts_with(ckpt_prefix.as_str()) || storage.corrupted().contains(key) {
+    // Every checkpoint that landed: a thinned one is read as the first object that landed
+    // there (its `history`), so deleting it does not hide it from the comparison. One still
+    // stored is read as stored, which also covers a planted overwrite.
+    let landed: BTreeSet<&Key> = storage
+        .objects()
+        .keys()
+        .chain(storage.history().keys())
+        .filter(|k| k.as_str().starts_with(ckpt_prefix.as_str()))
+        .collect();
+    for key in landed {
+        if storage.corrupted().contains(key) {
             continue;
         }
+        let bytes = match storage.objects().get(key) {
+            Some(b) => b,
+            None => match storage.history().get(key).and_then(|v| v.first()) {
+                Some(b) => b,
+                None => continue,
+            },
+        };
         let ck = decode_checkpoint(bytes)
             .map_err(|e| violation(5, format!("{} does not decode: {}", key.as_str(), e.reason)))?;
-        if keys::parse_number(key) != Some(ck.segment.0) || ck.namespace != *ns {
+        if keys::parse_ckpt(key) != Some((ck.segment, ck.last_seq)) || ck.namespace != *ns {
             return fail(
                 5,
-                format!("{} names segment {}", key.as_str(), ck.segment.0),
+                format!(
+                    "{} names segment {} last_seq {}",
+                    key.as_str(),
+                    ck.segment.0,
+                    ck.last_seq.0
+                ),
             );
         }
         wanted
@@ -861,6 +1106,8 @@ fn recovery_targets(
                 .or_default()
                 .push(("the final owner".into(), f.index.to_checkpoint(ns)));
         }
+        // After the damage phase the final owner may close (2 allows it only `Corrupt`).
+        Some(f) if ctx.final_closed_by_damage(f) => {}
         Some(f) => {
             return fail(
                 5,
@@ -874,6 +1121,14 @@ fn recovery_targets(
         None => return fail(5, "no final owner".into()),
     }
     Ok(wanted)
+}
+
+/// The bytes of `key` the checks read: as stored, or, once deleted, as it first landed.
+fn landed_bytes<'s>(storage: &'s StorageModel, key: &Key) -> Option<&'s Bytes> {
+    storage
+        .objects()
+        .get(key)
+        .or_else(|| storage.history().get(key).and_then(|v| v.first()))
 }
 
 /// 1: every `Committed{seq}` and `Conflict` ack agrees with the log; and a `NotCommitted`
@@ -909,10 +1164,10 @@ fn check_acks(
 }
 
 /// 9: every op resolves. Each valid submitted `op_id` got a definitive ack (`Committed` or
-/// `Conflict`, which 1 matched to the log), and a malformed one only `NotCommitted`. For each
-/// op acked `Unknown` or lost, the final owner's `outcome()` is the log's truth, and every
-/// surviving owner that acked it `Unknown` reports either nothing or that truth. A run cut
-/// off at its step cap fails 9 before any of this, in [`check_invariants`].
+/// `Conflict`, which 1 matched to the log, or `Expired`, which 11 justified), and a malformed one
+/// only `NotCommitted`. For each op acked `Unknown` or lost, the final owner's `outcome()` is the
+/// log's truth, and every surviving owner that acked it `Unknown` reports either nothing or that
+/// truth. A run cut off at its step cap fails 9 before any of this, in [`check_invariants`].
 fn check_resolution(
     acks: &[(ClientTag, Outcome, Instant)],
     ctx: &RunContext,
@@ -949,6 +1204,12 @@ fn check_resolution(
                     }
                 }
             }
+            // The namespace no longer remembers the op, and says to inspect state: the client
+            // has its answer. Whether it committed is the log's business (1 and 11 judged the
+            // ack).
+            Outcome::Expired => {
+                resolved.insert(op.op_id);
+            }
             Outcome::NotCommitted => {}
         }
     }
@@ -970,7 +1231,15 @@ fn check_resolution(
     let Some(f) = &ctx.final_owner else {
         return fail(9, "no final owner to resolve outcomes".into());
     };
+    // A final owner that the damage closed has nothing to say.
+    if ctx.final_closed_by_damage(f) {
+        return Ok(());
+    }
     for op_id in &doubtful {
+        // A final owner that has pruned the outcome has nothing to say about it.
+        if op_id.unix_ms() < f.index.expiry_cutoff_ms() {
+            continue;
+        }
         let truth = checker.truth(op_id);
         let said = (f.outcome)(op_id);
         if said != truth {
@@ -1013,10 +1282,10 @@ fn valid(op: &Op) -> bool {
         })
 }
 
-/// `ns/<n>/blob/`, from core's blob key minus its 64-digit hash.
+/// `ns/<n>/blob/`, from core's blob key minus its slot and 64-digit hash.
 fn blob_prefix(ns: &Namespace) -> String {
-    let k = keys::blob(ns, &[0; 32]);
-    k.as_str()[..k.as_str().len() - 64].to_string()
+    let k = keys::blob(ns, SegNo(0), &[0; 32]);
+    k.as_str()[..k.as_str().len() - 20 - 1 - 64].to_string()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -1026,37 +1295,120 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::real::{namespace, standard_faults};
+    use crate::faults::FaultRates;
+    use crate::real::namespace;
     use crate::storage_model::LatencyProfile;
+    use cambiumdb_core::storage::StorageRequest;
 
     #[test]
-    fn a_skip_of_a_healthy_checkpoint_is_invariant_5() {
-        let ns = namespace();
-        let storage = StorageModel::new(LatencyProfile::s3_standard(), standard_faults());
-        let notices = [(
-            0,
-            Notice::CheckpointSkipped {
-                segment: SegNo(4),
-                reason: format!("{}: bad", keys::ckpt(&ns, SegNo(4)).as_str()),
-            },
-        )];
-        let slot_outcome = |_: usize, _: &OpId| None;
-        let ctx = RunContext {
-            ns: &ns,
-            submissions: &BTreeMap::new(),
-            ack_owners: &[],
-            instances: &[],
-            lost: &[],
-            owner_indexes: Vec::new(),
-            slot_outcome: &slot_outcome,
-            final_owner: None,
-            hit_step_cap: false,
-            per_step: None,
-            notices: &notices,
-            final_slot: 0,
-            final_start: Instant(0),
+    fn a_capped_conformance_key_fails_invariant_10() {
+        use cambiumdb_core::storage::{PutOutcome, StorageError, StorageResponse};
+        let key = Key::new("p/a".to_string()).unwrap();
+        let ev = |req, resp, start, end| TraceEvent {
+            req,
+            resp,
+            start: Instant(start),
+            end: Instant(end),
         };
-        let v = check_skip_notices(&storage, &[], &ctx).expect_err("the skip is caught");
-        assert_eq!(v.id, 5, "{}", v.detail);
+        let put = ev(
+            StorageRequest::PutIfAbsent {
+                key: key.clone(),
+                bytes: Bytes::from_static(b"x"),
+            },
+            StorageResponse::Put(Ok(PutOutcome::Created)),
+            0,
+            1,
+        );
+        let mut trace = vec![put];
+        // Each ambiguous delete is followed by a Get, so no two are interchangeable.
+        for i in 0..=conformance::MAX_AMBIGUOUS_DELETES as u64 {
+            trace.push(ev(
+                StorageRequest::Delete { key: key.clone() },
+                StorageResponse::Delete(Err(StorageError::Ambiguous)),
+                10 + 10 * i,
+                12 + 10 * i,
+            ));
+            trace.push(ev(
+                StorageRequest::Get {
+                    key: key.clone(),
+                    range: None,
+                },
+                StorageResponse::Get(Ok(Some(Bytes::from_static(b"x")))),
+                14 + 10 * i,
+                15 + 10 * i,
+            ));
+        }
+        let none = BTreeSet::new();
+        let v = check_conformance(&trace, &none).unwrap_err();
+        assert_eq!(v.id, 10);
+        assert!(
+            v.detail.contains("partial") && v.detail.contains("p/a"),
+            "{}",
+            v.detail
+        );
+        // One fewer separated delete is fully checked.
+        trace.truncate(trace.len() - 2);
+        assert_eq!(check_conformance(&trace, &none), Ok(()));
+    }
+
+    #[test]
+    fn deleted_log_slots_read_as_their_first_version() {
+        use cambiumdb_core::storage::StorageResponse;
+        let ns = namespace();
+        let mut storage = StorageModel::new(LatencyProfile::s3_standard(), FaultRates::none());
+        let slot = |n| keys::log(&ns, SegNo(n));
+        let mut run = |req: StorageRequest, t: u64| {
+            storage.complete(req, crate::faults::Fault::None, Instant(t), Instant(t + 1))
+        };
+        for n in 1..=3u64 {
+            let r = run(
+                StorageRequest::PutIfAbsent {
+                    key: slot(n),
+                    bytes: Bytes::from(vec![n as u8]),
+                },
+                n,
+            );
+            assert!(matches!(r, StorageResponse::Put(Ok(_))));
+        }
+        // Slot 2 is deleted and recreated with other bytes, slot 1 is deleted outright.
+        run(StorageRequest::Delete { key: slot(2) }, 10);
+        run(
+            StorageRequest::PutIfAbsent {
+                key: slot(2),
+                bytes: Bytes::from_static(b"later"),
+            },
+            20,
+        );
+        run(StorageRequest::Delete { key: slot(1) }, 30);
+        let log = log_objects(&storage, &ns).unwrap();
+        let got: Vec<(u64, Vec<u8>)> = log.into_iter().map(|(s, b)| (s, b.to_vec())).collect();
+        assert_eq!(got, vec![(1, vec![1]), (2, vec![2]), (3, vec![3])]);
+    }
+
+    #[test]
+    fn planted_overwrites_are_seen_by_the_log_reader() {
+        let ns = namespace();
+        let mut storage = StorageModel::new(LatencyProfile::s3_standard(), FaultRates::none());
+        let slot = |n| keys::log(&ns, SegNo(n));
+        // Slot 1 never landed through a request; slot 2 landed, was deleted, and is planted.
+        storage.overwrite(slot(1), Bytes::from_static(b"planted"));
+        let mut run = |req: StorageRequest, t: u64| {
+            storage.complete(req, crate::faults::Fault::None, Instant(t), Instant(t + 1))
+        };
+        run(
+            StorageRequest::PutIfAbsent {
+                key: slot(2),
+                bytes: Bytes::from_static(b"orig"),
+            },
+            1,
+        );
+        run(StorageRequest::Delete { key: slot(2) }, 2);
+        storage.overwrite(slot(2), Bytes::from_static(b"planted2"));
+        let got: Vec<Vec<u8>> = log_objects(&storage, &ns)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| b.to_vec())
+            .collect();
+        assert_eq!(got, vec![b"planted".to_vec(), b"planted2".to_vec()]);
     }
 }

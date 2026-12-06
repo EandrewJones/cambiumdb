@@ -14,7 +14,7 @@ pub mod arb;
 use bytes::Bytes;
 use cambiumdb_core::encoding::{encode_segment_filled, segment_hash};
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, Retention, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +59,8 @@ pub struct ScriptedStorage {
     pub notices: Vec<Notice>,
     /// Every `WakeAt` the owner emitted.
     pub wakes: Vec<Instant>,
+    /// Every `Committed` notice the owner emitted: the landed slot and its bytes.
+    pub committed: Vec<(SegNo, Bytes)>,
     pub max_outstanding: usize,
     pub max_outstanding_log_gets: usize,
     outstanding: Vec<(ReqId, StorageRequest)>,
@@ -85,6 +87,7 @@ impl ScriptedStorage {
             closed: None,
             notices: Vec::new(),
             wakes: Vec::new(),
+            committed: Vec::new(),
             max_outstanding: 0,
             max_outstanding_log_gets: 0,
             outstanding: Vec::new(),
@@ -129,9 +132,31 @@ impl ScriptedStorage {
         self.objects.insert(key, bytes);
     }
 
-    /// Starts an owner against this storage and drives it to quiescence.
+    /// Starts an owner (log retention off) against this storage and drives it to quiescence.
     pub fn start(&mut self, config: OwnerConfig, ns: &Namespace, instance: InstanceId) -> Owner {
-        let (mut owner, initial) = Owner::new(config, ns.clone(), instance, self.now);
+        self.start_retained(config, ns, instance, None)
+    }
+
+    /// `start`, beside a compactor running `log_retention`.
+    pub fn start_retained(
+        &mut self,
+        config: OwnerConfig,
+        ns: &Namespace,
+        instance: InstanceId,
+        log_retention: Option<cambiumdb_core::retention::LogRetention>,
+    ) -> Owner {
+        self.start_as(config, ns, instance, Retention::Compactor(log_retention))
+    }
+
+    /// `start`, with the owner's `retention`.
+    pub fn start_as(
+        &mut self,
+        config: OwnerConfig,
+        ns: &Namespace,
+        instance: InstanceId,
+        retention: Retention,
+    ) -> Owner {
+        let (mut owner, initial) = Owner::new(config, ns.clone(), instance, retention, self.now);
         for out in initial {
             self.accept(out);
         }
@@ -173,6 +198,7 @@ impl ScriptedStorage {
                 self.closed = Some(reason);
             }
             Output::Notice(n) => self.notices.push(n),
+            Output::Committed { segment, bytes } => self.committed.push((segment, bytes)),
             Output::WakeAt(t) => {
                 self.wakes.push(t);
                 self.wake = Some(t);
@@ -186,9 +212,20 @@ impl ScriptedStorage {
         }
     }
 
+    /// Moves simulated time to `t`: answers requests (storage is instant) and fires each
+    /// wake-up due by `t` at its own instant, but never one after `t`.
+    pub fn advance_to(&mut self, owner: &mut Owner, t: u64) {
+        self.run_until(owner, Some(t));
+        self.now = self.now.max(Instant(t));
+    }
+
     /// Answers requests (and fires wake-ups) until nothing is outstanding and no wake-up is
     /// pending. Held requests stay held.
     pub fn run(&mut self, owner: &mut Owner) {
+        self.run_until(owner, None);
+    }
+
+    fn run_until(&mut self, owner: &mut Owner, limit: Option<u64>) {
         let mut steps = 0u64;
         loop {
             steps += 1;
@@ -211,6 +248,9 @@ impl ScriptedStorage {
                     }
                 }
                 continue;
+            }
+            if limit.is_some_and(|l| self.wake.is_some_and(|w| w.0 > l)) {
+                return;
             }
             if let Some(t) = self.wake.take() {
                 self.now = self.now.max(t);
@@ -265,6 +305,10 @@ impl ScriptedStorage {
                     Some(r) => b.slice(r.start as usize..r.end as usize),
                 });
                 StorageResponse::Get(Ok(got))
+            }
+            StorageRequest::Delete { key } => {
+                self.objects.remove(key);
+                StorageResponse::Delete(Ok(()))
             }
             StorageRequest::List { prefix } => {
                 // Unordered by contract: answer in reverse key order to catch order assumptions.
@@ -341,6 +385,41 @@ pub fn is_list_of(r: &StorageRequest, k: &Key) -> bool {
     matches!(r, StorageRequest::List { prefix } if prefix == k)
 }
 
+// ---- a plain store, for sans-IO readers ---------------------------------------------------
+
+/// A bare object store: key to bytes.
+pub type Store = BTreeMap<Key, Bytes>;
+
+/// Executes `req` against `store` as a strongly consistent object store would (ranged Gets,
+/// put-if-absent, deletes of missing keys are `Ok`).
+pub fn store_exec(store: &mut Store, req: &StorageRequest) -> StorageResponse {
+    match req {
+        StorageRequest::Get { key, range } => {
+            StorageResponse::Get(Ok(store.get(key).map(|b| match range {
+                Some(r) => b.slice(r.start as usize..r.end as usize),
+                None => b.clone(),
+            })))
+        }
+        StorageRequest::List { prefix } => StorageResponse::List(Ok(store
+            .keys()
+            .filter(|k| k.as_str().starts_with(prefix.as_str()))
+            .cloned()
+            .collect())),
+        StorageRequest::PutIfAbsent { key, bytes } => {
+            if store.contains_key(key) {
+                StorageResponse::Put(Ok(PutOutcome::AlreadyExists))
+            } else {
+                store.insert(key.clone(), bytes.clone());
+                StorageResponse::Put(Ok(PutOutcome::Created))
+            }
+        }
+        StorageRequest::Delete { key } => {
+            store.remove(key);
+            StorageResponse::Delete(Ok(()))
+        }
+    }
+}
+
 // ---- log building -------------------------------------------------------------------------
 
 pub fn ns() -> Namespace {
@@ -398,10 +477,10 @@ pub fn build_next(
         .iter()
         .map(|(o, p, c)| {
             seq += 1;
-            let mut id = [*o; 16];
+            let mut id = [*o; 10];
             id[..8].copy_from_slice(&op_salt.to_le_bytes());
             LogEntry {
-                op_id: OpId(id),
+                op_id: OpId::new(0, id),
                 origin: "test".into(),
                 status: LogStatus::Committed { seq: Seq(seq) },
                 updates: BTreeMap::from([(
@@ -431,6 +510,7 @@ pub fn build_next(
             first_seq: Seq(last_seq + 1),
             last_seq: Seq(seq),
             prev_hash,
+            expiry_cutoff_ms: 0,
         },
         entries,
     };
@@ -465,14 +545,20 @@ impl ScriptedStorage {
     }
 
     /// Stores `epoch/<e>` for each epoch, holding some other owner's record.
+    /// Epoch records of other owners (log retention off) at `epochs`.
     pub fn insert_epochs(&mut self, ns: &Namespace, epochs: &[u64]) {
         for e in epochs {
-            self.insert(
-                keys::epoch(ns, Epoch(*e)),
-                Bytes::from(format!("other owner {e}")),
-            );
+            self.insert(keys::epoch(ns, Epoch(*e)), epoch_record(*e as u8, false));
         }
     }
+}
+
+/// The record of an epoch claimed by instance `[id; 16]`, with log retention on or off.
+pub fn epoch_record(id: u8, log_retention: bool) -> Bytes {
+    cambiumdb_core::encoding::encode_epoch_record(&cambiumdb_core::encoding::EpochRecord {
+        instance: InstanceId([id; 16]),
+        log_retention,
+    })
 }
 
 /// Replays `log` from scratch, for expected-state comparisons.

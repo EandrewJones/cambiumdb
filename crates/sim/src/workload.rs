@@ -1,4 +1,5 @@
 //! Seeded client workload: a fixed schedule of ops, generated up front.
+use crate::faults::{clock_ms, Clock};
 use crate::scheduler::SimConfig;
 use bytes::Bytes;
 use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Path, Requirement, Seq, Update};
@@ -28,6 +29,8 @@ const BLOB_MIN_BYTES: u64 = 16_385;
 /// - One op in five records a read (a path and the seq it saw); the owner only logs it.
 /// - One op in a hundred is malformed (no updates), to exercise admission rejection.
 /// - One op in twenty is a duplicate: an exact copy, same `op_id`, of an earlier op.
+/// - An op's id is stamped with its client's clock at the arrival time: true time plus that
+///   client's fixed skew (see [`crate::faults::skew_ms`]).
 pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
     let clients = cfg.clients.max(1);
     let paths = cfg.paths.max(1);
@@ -96,13 +99,21 @@ pub fn generate(cfg: &SimConfig, rng: &mut ChaCha8Rng) -> Vec<Submission> {
             // Malformed: no updates. Admission must reject it and never log it.
             updates.clear();
         }
-        let mut id = [0u8; 16];
+        let mut id = [0u8; 10];
         rng.fill_bytes(&mut id);
         out.push(Submission {
             at,
             tag,
             op: Op {
-                op_id: OpId(id),
+                op_id: OpId::new(
+                    clock_ms(
+                        cfg.seed,
+                        Clock::Client(client as u32),
+                        cfg.faults.clock_skew_ms,
+                        at.0,
+                    ),
+                    id,
+                ),
                 origin: format!("client-{client}"),
                 requirements,
                 updates,

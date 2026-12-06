@@ -15,7 +15,10 @@ const MS: u64 = 1_000;
 const WINDOW: u64 = 10 * MS;
 
 fn cfg() -> OwnerConfig {
-    OwnerConfig::default()
+    OwnerConfig {
+        window_us: WINDOW,
+        ..OwnerConfig::default()
+    }
 }
 
 /// For tests that hold requests across long simulated time or count wake-ups: no op deadline,
@@ -28,9 +31,9 @@ fn no_deadline() -> OwnerConfig {
 }
 
 fn oid(n: u32) -> OpId {
-    let mut id = [0xA0; 16];
+    let mut id = [0xA0; 10];
     id[..4].copy_from_slice(&n.to_le_bytes());
-    OpId(id)
+    OpId::new(0, id)
 }
 
 fn put(content: &[u8]) -> Update {
@@ -525,12 +528,21 @@ fn stale_created_for_superseded_put_is_dropped() {
         },
         WINDOW + 10 * MS,
     );
+    let StorageRequest::PutIfAbsent { bytes, .. } = put3 else {
+        panic!("a put: {put3:?}");
+    };
     assert_eq!(
         outs,
-        vec![Output::Ack {
-            tag: ClientTag(1),
-            outcome: committed(1)
-        }]
+        vec![
+            Output::Ack {
+                tag: ClientTag(1),
+                outcome: committed(1)
+            },
+            Output::Committed {
+                segment: SegNo(1),
+                bytes
+            }
+        ]
     );
     assert_eq!(owner.index().last_segment(), SegNo(1));
 }
@@ -600,4 +612,39 @@ fn our_token_with_other_bytes_closes_corrupt() {
         "{:?}",
         s.closed
     );
+}
+
+#[test]
+fn wall_clock_before_a_tick_does_not_double_the_wake() {
+    // The driver sends `WallClock` before each `Tick`. The `WallClock` fires the due window and
+    // re-arms for the op deadline; the `Tick` that follows must not arm it a second time, or
+    // every tick would schedule two more and the timer queue would grow without bound.
+    let mut owner = Owner::new_serving(
+        cfg(),
+        ns(),
+        US,
+        cambiumdb_core::index::Index::empty(),
+        Epoch(1),
+        Instant(0),
+    );
+    let outs = step(
+        &mut owner,
+        Input::Submit {
+            op: put_op(1, "q", b"x"),
+            tag: ClientTag(1),
+        },
+        0,
+    );
+    assert_eq!(outs, vec![Output::WakeAt(Instant(WINDOW))]);
+    let mut wakes = Vec::new();
+    for input in [Input::WallClock { unix_ms: 1 }, Input::Tick] {
+        for out in step(&mut owner, input, WINDOW) {
+            if let Output::WakeAt(t) = out {
+                wakes.push(t);
+            }
+        }
+    }
+    let mut unique = wakes.clone();
+    unique.dedup();
+    assert_eq!(wakes, unique, "the same wake emitted twice: {wakes:?}");
 }

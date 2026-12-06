@@ -164,12 +164,13 @@ pub enum Event {
     Quiesced { reason: QuiesceReason },                 // drained | step_cap | violation
     Finished { ok: bool, hit_step_cap: bool },
 }
-// ReqOp: put | get | list.  KeyClass: epoch | log | ckpt | blob | other.
+// ReqOp: put | get | list | delete.  KeyClass: epoch | log | ckpt | blob | other.
 // FaultName: none | lands_but_ambiguous | ambiguous_not_landed | transient | stall | corrupt_checkpoint.
-// ReplyResult (tag "result"): created | already_exists | found { bytes } | not_found | listed { keys }
+// ReplyResult (tag "result"): created | already_exists | found { bytes } | not_found | listed { keys } | deleted
 //   | ambiguous { landed: bool } | transient.  A corrupted checkpoint replies `created`, with planned_fault telling why.
 //   Flattened into reply: {"kind": "reply", …, "result": "ambiguous", "landed": true}.
-// AckOutcome: committed | conflict | not_committed | unknown.
+// AckOutcome: committed | conflict | not_committed | unknown | expired.  `expired` (issue #9): the op id's
+//   time is below the owner's expiry cutoff, so its outcome was forgotten; seq is null and it is not retried.
 // phase_changed has from == to when only the epoch moved. It is computed at the end of the scheduler
 //   step, after that step's random crash and pause draws, so it may follow a crashed, paused or
 //   owner_started of the same step; an owner crashed in the same step reports no phase change.
@@ -183,7 +184,7 @@ pub enum Event {
 //   at the finish, because the end check sees it too.
 ```
 
-`op_id` is the 16-byte id as 32 lowercase hex characters. No payload bytes cross: puts report their size.
+`op_id` is the 16-byte id as 32 lowercase hex characters. Since issue #9 (format v3) its first 12 hex characters are the id's time in Unix milliseconds, big-endian; the sim's workload stamps every id with time 0. No payload bytes cross: puts report their size.
 
 ```rust
 pub struct Snapshot {
@@ -201,20 +202,24 @@ pub struct Snapshot {
 }
 pub struct OwnerView { pub owner: usize, pub instance: String, pub epoch: u64, pub phase: String,
     pub status: OwnerStatus /* live | paused { until_us } | crashed | closed { reason } */,
-    pub inflight: u32, pub open_submissions: u32, pub last_seq: u64, pub last_segment: u64, pub is_final: bool }
+    pub inflight: u32, pub open_submissions: u32, pub last_seq: u64, pub last_segment: u64,
+    pub expiry_cutoff_ms: u64, pub clock_skew_ms: i64, pub is_final: bool }
 pub struct LogSlot { pub segment: u64, pub epoch: u64, pub writer_owner: Option<usize>,
-    pub first_seq: u64, pub last_seq: u64, pub entries: u32, pub fence: bool, pub bytes: u32, pub landed_at_us: u64 }
+    pub first_seq: u64, pub last_seq: u64, pub entries: u32, pub fence: bool, pub bytes: u32, pub landed_at_us: u64,
+    pub expiry_cutoff_ms: u64 }
 pub struct InflightView { pub owner: usize, pub req: u64, pub op: ReqOp, pub class: KeyClass, pub key: String,
     pub issued_us: u64, pub due_us: u64, pub stale: bool, pub planned_fault: FaultName, pub forced: bool }
 pub struct AckSummary { pub committed: u32, pub conflict: u32, pub not_committed: u32, pub unknown: u32,
-    pub lost: u32, pub recent: Vec<Event> /* last 20 Acked events */ }
+    pub expired: u32, pub lost: u32, pub recent: Vec<Event> /* last 20 Acked events */ }
 pub struct InvariantStatus { pub per_step: Option<Violation>, pub end: EndCheck /* pending | ok | violated { id, detail } */ }
 pub struct OverrideStatus { pub index: usize, pub state: OverrideState /* pending | applied { sim_step } | inapplicable { sim_step, why } */ }
 ```
 
+Issue #9 (retention) added, without a schema bump since each is additive: the `expired` ack outcome and `AckSummary::expired`; `expiry_cutoff_ms` (Unix ms; the outcomes of op ids older than it are forgotten, so such an id whose outcome is no longer known is acked `expired`) on `OwnerView`, read from the owner's index, and on `LogSlot`, read from the segment header; and `clock_skew_ms` (signed ms) on `OwnerView`, the offset of that owner's wall clock from true time. Op ids are stamped with a client clock that has its own skew, and each owner is fed its own skewed clock before every submit and timer, so a fast owner or a slow client yields a spurious `expired`. Checkpoint thinning (#9, PR 1) adds no field: a `delete` reply (or an ambiguous one that landed) removes the checkpoint from `Snapshot::checkpoints` and the log slot from `Snapshot::log`, read from storage after the step, so the snapshot lists only what is stored. Compactors (#9, PR 2) add, again without a bump: compactors are named by their own slot index (`compactor`, counted apart from owners), and every event about one is a new kind, so no owner event changes meaning: `compactor_started { compactor, cause }` (`initial` or `restart`), `compactor_request_sent` and `compactor_reply` (the fields of `request_sent` and `reply`, with `compactor` for `owner`), `notice_sent { owner, compactor, segment, lost, due_us }` (an owner's landed segment going to a compactor, or dropped by the notice-loss fault), `granted { compactor }`, `released { compactor, resident_bytes }`, `evicted { compactor }`, `compactor_checkpoint_skipped { compactor, segment, reason }`, `compactor_reloaded { compactor, reason }`, `compactor_phase_changed { compactor, from, to }` (computed at the end of the step, like `phase_changed`), `compactor_crashed { compactor }` and `compactor_closed { compactor, reason }`; and `Snapshot::compactors: Vec<CompactorView { compactor, phase, status, inflight, granted, resident_bytes, known_tail }>` (status `live`, `crashed` or `closed { reason }`). Owners no longer put or delete checkpoints; the snapshot's `checkpoints` follow the compactors' replies. `inflight` still lists owners' requests only. `quiesced { reason: drained }` now means nothing is left but idle compactors' poll timers. Log retention (#9, PR 3) adds, again without a bump: the `compactor_started` cause `late` (the trim profile's second compactor, started at a random time), the owner phase `check_break` (the break witness's `sum/` List after a broken hash chain in recovery) in `phase_changed`, and GC deletes of `log/`, `blob/`, `ckpt/` and `sum/` keys in `compactor_request_sent` and `compactor_reply`. Later #9 work extends this list.
+
 Enums that carry data in a snapshot (`OwnerStatus`, `EndCheck`, `OverrideState`) are tagged with `"state"`; the unit-only `Stage` is a lowercase string. `OverrideStatus` flattens its state, so it reads `{"index":0,"state":"pending"}`, `{"index":1,"state":"applied","sim_step":7}` or `{"index":2,"state":"inapplicable","sim_step":9,"why":"…"}`. `EndCheck` is `pending` (not finished, or events off), `ok` or `violated { id, detail }`.
 
-A crashed owner's `phase` is the last phase it was seen in, and its `last_seq` and `last_segment` are 0 (the crash discards the machine they are read from). Every other owner reports them. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
+A crashed owner's `phase` is the last phase it was seen in, and its `last_seq`, `last_segment` and `expiry_cutoff_ms` are 0 (the crash discards the machine they are read from). Every other owner reports them. `stale` marks a request whose owner crashed: its reply will be dropped, but its effect on storage will still happen. `planned_fault` shows the outcome the model already decided (the page may hide it).
 
 ## Constraints
 

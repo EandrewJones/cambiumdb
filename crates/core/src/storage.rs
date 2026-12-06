@@ -24,9 +24,22 @@ impl Key {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StorageRequest {
-    PutIfAbsent { key: Key, bytes: Bytes },
-    Get { key: Key, range: Option<Range<u64>> },
-    List { prefix: Key },
+    PutIfAbsent {
+        key: Key,
+        bytes: Bytes,
+    },
+    Get {
+        key: Key,
+        range: Option<Range<u64>>,
+    },
+    List {
+        prefix: Key,
+    },
+    /// Remove an object. A missing key is `Ok`; `Ambiguous` means the delete may or may not
+    /// have taken effect and is safe to retry.
+    Delete {
+        key: Key,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +52,7 @@ pub enum PutOutcome {
 pub enum StorageError {
     /// Safe to retry; the request did not take effect.
     Transient,
-    /// A put whose effect is unknown.
+    /// A put or delete whose effect is unknown.
     Ambiguous,
     Permanent(String),
 }
@@ -50,4 +63,5 @@ pub enum StorageResponse {
     Get(Result<Option<Bytes>, StorageError>),
     /// Complete and unordered.
     List(Result<Vec<Key>, StorageError>),
+    Delete(Result<(), StorageError>),
 }

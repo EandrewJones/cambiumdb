@@ -16,4 +16,4 @@ pub mod workload;
 
 pub use faults::FaultRates;
 pub use scheduler::{Monitor, Sim, SimConfig, SimReport};
-pub use storage_model::{FaultCounts, LatencyProfile, StorageModel};
+pub use storage_model::{DamageKind, FaultCounts, LatencyProfile, StorageModel};

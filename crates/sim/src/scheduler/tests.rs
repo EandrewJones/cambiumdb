@@ -21,6 +21,10 @@ fn cfg(seed: u64, ops: u32) -> SimConfig {
         pause_rate: 0.0,
         max_resubmits: 0,
         max_steps: 1_000_000,
+        compactors: CompactorSetup::none(),
+        idle_tail_us: 0,
+        readers: 0,
+        damage: false,
     }
 }
 
@@ -28,9 +32,14 @@ fn cfg(seed: u64, ops: u32) -> SimConfig {
 struct Mock {
     out: VecDeque<Output>,
     tags: Vec<(ReqId, ClientTag)>,
+    /// What every ack answers.
+    outcome: Outcome,
 }
 
 impl StateMachine for Mock {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, _now: Instant) {
         match input {
             Input::Submit { tag, .. } => {
@@ -44,12 +53,12 @@ impl StateMachine for Mock {
                     },
                 });
             }
-            Input::Tick => {}
+            Input::Tick | Input::WallClock { .. } => {}
             Input::Storage { req, .. } => {
                 let tag = self.tags.iter().find(|(r, _)| *r == req).unwrap().1;
                 self.out.push_back(Output::Ack {
                     tag,
-                    outcome: Outcome::Committed { seq: Seq(1) },
+                    outcome: self.outcome.clone(),
                 });
             }
         }
@@ -64,11 +73,16 @@ fn recording_sim() -> Sim<Mock> {
 }
 
 fn recording_sim_with(cfg: SimConfig) -> Sim<Mock> {
-    let mk = |_: Instant, _: &mut ChaCha8Rng| {
+    recording_sim_acking(cfg, Outcome::Committed { seq: Seq(1) })
+}
+
+fn recording_sim_acking(cfg: SimConfig, outcome: Outcome) -> Sim<Mock> {
+    let mk = move |_: Instant, _: &mut ChaCha8Rng| {
         (
             Mock {
                 out: VecDeque::new(),
                 tags: vec![],
+                outcome: outcome.clone(),
             },
             vec![],
         )
@@ -134,6 +148,29 @@ fn events_for_one_submission() {
     assert_eq!(reply["result"], "created");
     assert_eq!(reply["created"], true);
     let _: Value = serde_json::to_value(&events[0]).unwrap();
+}
+
+/// `expired` reaches the page as an ack outcome with no sequence number, and is not retried.
+#[test]
+fn expired_ack_is_recorded_and_not_resubmitted() {
+    let mut c = cfg(1, 1);
+    c.max_resubmits = 5;
+    let mut sim = recording_sim_acking(c, Outcome::Expired);
+    sim.run();
+    let events = sim.take_events();
+    assert_eq!(
+        kinds(&events),
+        [
+            "owner_started",
+            "submitted",
+            "request_sent",
+            "reply",
+            "acked"
+        ]
+    );
+    let acked = serde_json::to_value(&events[4]).unwrap();
+    assert_eq!(acked["outcome"], "expired");
+    assert!(acked["seq"].is_null());
 }
 
 #[test]
@@ -236,7 +273,7 @@ fn classify_names_the_key() {
         (KeyClass::Epoch, Some(2))
     );
     assert_eq!(
-        classify(&k("ns/sim/ckpt/00000000000000000016")),
+        classify(&k("ns/sim/ckpt/00000000000000000016-00000000000000000016")),
         (KeyClass::Ckpt, Some(16))
     );
     assert_eq!(classify(&k("ns/sim/log/")), (KeyClass::Log, None));
@@ -249,9 +286,12 @@ struct CkptTwice {
     out: VecDeque<Output>,
 }
 
-const CKPT_KEY: &str = "ns/sim/ckpt/00000000000000000001";
+const CKPT_KEY: &str = "ns/sim/ckpt/00000000000000000001-00000000000000000001";
 
 impl StateMachine for CkptTwice {
+    type Input = Input;
+    type Output = Output;
+
     fn handle(&mut self, input: Input, _now: Instant) {
         let put = |req| Output::Storage {
             req: ReqId(req),
@@ -347,4 +387,61 @@ fn forced_corrupt_checkpoint_on_existing_key_is_inapplicable() {
         matches!(&status[..], [OverrideStatus { index: 0, state: OverrideState::Inapplicable { why, .. } }] if why == "the checkpoint already existed"),
         "{status:?}"
     );
+}
+
+/// A delete request maps to the `delete` op, names its key, and its Ok reply is `deleted`.
+/// (A pure mapping check; the model's delete behaviour is tested in the harness tests.)
+#[test]
+fn delete_maps_to_the_delete_op() {
+    let key = Key::new("ns/ckpt/00000000000000000001-00000000000000000001".to_owned()).unwrap();
+    let request = StorageRequest::Delete { key: key.clone() };
+    assert_eq!(request_op(&request), ReqOp::Delete);
+    assert_eq!(request_key(&request), &key);
+    assert_eq!(op_name(&request), "delete");
+    assert_eq!(
+        reply_result(&StorageResponse::Delete(Ok(())), Fault::None),
+        ReplyResult::Deleted
+    );
+    assert_eq!(
+        serde_json::to_value(ReqOp::Delete).unwrap(),
+        json!("delete")
+    );
+    assert_eq!(
+        serde_json::to_value(ReplyResult::Deleted).unwrap(),
+        json!({"result": "deleted"})
+    );
+}
+
+#[test]
+fn delete_replies_match_the_fault_outcome() {
+    let ok = StorageResponse::Delete(Ok(()));
+    let amb = StorageResponse::Delete(Err(StorageError::Ambiguous));
+    let tr = StorageResponse::Delete(Err(StorageError::Transient));
+    assert_eq!(reply_result(&ok, Fault::None), ReplyResult::Deleted);
+    assert_eq!(
+        reply_result(&amb, Fault::LandsButAmbiguous),
+        ReplyResult::Ambiguous { landed: true }
+    );
+    assert_eq!(
+        reply_result(&amb, Fault::AmbiguousNotLanded),
+        ReplyResult::Ambiguous { landed: false }
+    );
+    assert_eq!(reply_result(&tr, Fault::Transient), ReplyResult::Transient);
+}
+
+#[test]
+fn ambiguous_faults_can_be_forced_on_deletes_but_corruption_cannot() {
+    let del = StorageRequest::Delete {
+        key: Key::new("n/ckpt/00000000000000000001-00000000000000000001".to_string()).unwrap(),
+    };
+    let forced = |f: ForcedFault| forced_outcome(&f, &del, KeyClass::Ckpt, 5);
+    assert_eq!(
+        forced(ForcedFault::LandsButAmbiguous),
+        Ok((Fault::LandsButAmbiguous, 5))
+    );
+    assert_eq!(
+        forced(ForcedFault::AmbiguousNotLanded),
+        Ok((Fault::AmbiguousNotLanded, 5))
+    );
+    assert!(forced(ForcedFault::CorruptCheckpoint { byte: 1 }).is_err());
 }

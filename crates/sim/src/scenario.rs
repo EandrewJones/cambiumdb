@@ -20,11 +20,13 @@ pub const DEFAULT_STALL_US: u64 = 31_000_000;
 pub const MAX_DELAY_US: u64 = 86_400_000_000;
 
 /// The phase names a trigger may wait for.
-pub const PHASES: [&str; 6] = [
+pub const PHASES: [&str; 8] = [
     "claim_epoch",
     "load_checkpoint",
     "probe_tail",
     "write_fence",
+    "check_fence",
+    "check_trim",
     "serving",
     "closed",
 ];
@@ -167,6 +169,8 @@ struct FaultRatesJson {
     transient: f64,
     stall: f64,
     corrupt_checkpoint: f64,
+    /// Optional: the profile's rate when left out.
+    notice_loss: Option<f64>,
 }
 
 impl RunJson {
@@ -207,7 +211,7 @@ impl RunJson {
         let profile = match &self.faults {
             None => FaultProfile::Standard,
             Some(n) => FaultProfile::parse(n).ok_or(format!(
-                "run.faults: unknown fault profile {n:?} (standard or checkpoint-damage)"
+                "run.faults: unknown fault profile {n:?} (standard, checkpoint-damage or trim)"
             ))?,
         };
         let mut cfg = sim_config(
@@ -242,6 +246,11 @@ impl RunJson {
                 transient: p("transient", f.transient)?,
                 stall: p("stall", f.stall)?,
                 corrupt_checkpoint: p("corrupt_checkpoint", f.corrupt_checkpoint)?,
+                notice_loss: match f.notice_loss {
+                    Some(v) => p("notice_loss", v)?,
+                    None => cfg.faults.notice_loss,
+                },
+                clock_skew_ms: cfg.faults.clock_skew_ms,
             };
         }
         if let Some(v) = self.max_resubmits {

@@ -15,7 +15,7 @@ test_package = ["cambiumdb-core", "cambiumdb-sim"]
 profile = "sweep"
 
 # The leading `--` hands the rest to the test harness. `--include-ignored` runs the ignored
-# tests too: `mutant_sweep` (500 seeds) and `corner_genomes_finish` (the genome-bound corners,
+# tests too: `mutant_sweep` (750 seeds) and `corner_genomes_finish` (the genome-bound corners,
 # about 3 s per mutant). It would also run the 30000-seed coverage test, so that one is
 # skipped: CI's sweeps already apply its gate.
 additional_cargo_test_args = [
@@ -26,9 +26,12 @@ additional_cargo_test_args = [
 ]
 
 # A mutant that makes a loop spin or a run hang is cut off at this multiple of the unmutated
-# test time (and at least `minimum_test_timeout` seconds).
+# test time (and at least `minimum_test_timeout` seconds). The baseline cargo-mutants times
+# runs only cambiumdb-core's tests (about 2 s), so the multiple alone would cut off the ~33 s
+# core-and-sim run of every mutant; the floor is what binds, with room for a slow runner
+# (ruling R49).
 timeout_multiplier = 5
-minimum_test_timeout = 60
+minimum_test_timeout = 180
 
 # Whole files are excluded with `exclude_globs`, individual mutants with `exclude_re` (matched
 # against the names `cargo mutants --list` prints).
@@ -51,20 +54,58 @@ exclude_re = [
   # Anchored to the function, not the line: re-check it if the function gains another matching
   # operator.
   '^crates/core/src/owner/mod\.rs:\d+:\d+: replace \+= with -= in Owner::send$',
-  # The `s == slot` guards on a checkpoint response cannot be false: only one checkpoint
-  # request is outstanding at a time, a response is matched to its request by `ReqId` before
-  # it gets here, and the in-flight checkpoint is cleared only by that request's own answer or
-  # by closing (which drops every pending request). Defensive, so `true` is equivalent.
+  # `TailReader::arrived` handling a `None` at `slot` (the owner's and the compactor's tail
+  # probe; it was `Owner::on_probe` before the tail reader was shared): `slot < n` (is this a
+  # lower end than the one known?) and `retain(|&r| r < slot)` (keep only refetches below the
+  # end) differ from `<=` only when `slot` equals the known end or a pending refetch. Neither
+  # can happen: only an outstanding slot's answer is taken, a slot is answered once per issue,
+  # nothing at or above the known end is issued again, and a slot leaves `refetch` when it is
+  # re-issued, so the slot answering `None` is in neither. Equivalent.
   # Anchored to the function, not the line: re-check it if the function gains another matching
   # operator.
-  '^crates/core/src/owner/checkpoint\.rs:\d+:\d+: replace match guard s == slot with true in Owner::on_checkpoint_response$',
-  # `Owner::on_probe` handling a `None` at `slot`: `slot < n` (is this a lower end than the one
-  # known?) and `retain(|&r| r < slot)` (keep only refetches below the end) differ from `<=`
-  # only when `slot` equals the known end or a pending refetch. Neither can happen: a slot is
-  # answered once per issue, nothing at or above the known end is issued again, and a slot
-  # leaves `refetch` when it is re-issued, so the slot answering `None` is in neither.
+  '^crates/core/src/tail\.rs:\d+:\d+: replace < with <= in TailReader::arrived$',
+  # `Compactor::offer` holds bytes ahead of the resident index with `else if slot > next`,
+  # the branch after `if slot == next`: there `slot != next`, so `>=` is the same test.
   # Equivalent.
   # Anchored to the function, not the line: re-check it if the function gains another matching
   # operator.
-  '^crates/core/src/owner/recovery\.rs:\d+:\d+: replace < with <= in Owner::on_probe$',
+  '^crates/core/src/compactor/mod\.rs:\d+:\d+: replace > with >= in Compactor::offer$',
+  # `Compactor::on_storage` hands a response to `on_gc_response` only `if matches!(self.phase,
+  # Phase::Gc(_))`. Outside a GC pass no GC request is pending (`enter` clears every pending
+  # request, `end_gc` the GC ones), so the only responses reaching that arm are of read
+  # purposes whose kind does not match, and `on_gc_response` closes on those with the same
+  # `StoragePermanent("response kind does not match request")` as the fallback arm.
+  # Equivalent.
+  '^crates/core/src/compactor/mod\.rs:\d+:\d+: replace match guard matches!\(self\.phase, Phase::Gc\(_\)\) with true in Compactor::on_storage$',
+  # `Compactor::on_gc_summary` keeps a summary read from `sum/<s>-<seq>` only if its header
+  # names that same checkpoint (`d.segment == s && d.last_seq == seq`). With `||`, one naming
+  # the right segment but another seq (or the reverse) is kept under the key's slot, but it
+  # still cannot count: `eligible_newest_first` matches checkpoints by the summary's own
+  # (segment, last_seq), and the floor is looked up by that pair, so it makes neither its key's
+  # checkpoint nor another one a floor. Only a forged summary has such a header; what is left
+  # of it is its `blobs_written`, which steady-state passes take from every held summary as
+  # deletion candidates only (the floor's pins decide; see `plan_gc`), so it could at most add
+  # deletes of blobs the floor does not pin. Not strictly equivalent, but harmless by design:
+  # the check is defence in depth, and a test would have to forge a summary to see it.
+  '^crates/core/src/compactor/gc\.rs:\d+:\d+: replace && with \|\| in Compactor::on_gc_summary$',
+  # `Purpose::is_gc` decides which requests and timers `end_gc` drops. With `false` it drops
+  # none, but none of GC's is left by then: a pass plans only once its last summary Get has
+  # answered, deletes only once its marker put has, and finishes only once its last delete
+  # has, and a GC request answered `Transient` is re-sent from its timer before that. (`true`,
+  # which would drop the resident index's reads too, is caught by
+  # `gc_pass_keeps_the_resident_index_reads`.) Equivalent.
+  '^crates/core/src/compactor/state\.rs:\d+:\d+: replace Purpose::is_gc -> bool with false$',
+  # `Compactor::on_existing` takes stored bytes equal to ours as present at once
+  # (`Some(b) if *b == w.bytes`). With `false`, those bytes go to `classify_checkpoint`,
+  # which accepts them: they are the checkpoint this compactor encoded and decoded back
+  # before putting it. A fast path. Equivalent.
+  '^crates/core/src/compactor/write\.rs:\d+:\d+: replace match guard \*b == w\.bytes with false in Compactor::on_existing$',
+  # `Compactor::thin` forgets `summarised` entries below ours that the `ckpt/` listing lacks
+  # (`*s >= segment || listed.binary_search_by_key(..)`), checkpoints a racing compactor
+  # deleted. Eligibility, the doomed set and their summaries are all taken from the listing
+  # filtered by `summarised`, so a stale entry is never consulted: the retain only bounds
+  # memory, which no output shows. Equivalent in behaviour.
+  # Anchored to the function, not the line: re-check it if the function gains another matching
+  # operator.
+  '^crates/core/src/compactor/write\.rs:\d+:\d+: replace >= with < in Compactor::thin$',
 ]

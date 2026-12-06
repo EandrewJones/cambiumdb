@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use cambiumdb_core::conformance::check;
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
+use cambiumdb_storage::conformance as suite;
 use cambiumdb_storage::conformance::run_suite;
 use cambiumdb_storage::s3::{S3Config, S3Storage};
 use cambiumdb_storage::Storage;
@@ -304,4 +305,59 @@ async fn put_412_is_already_exists_and_408_timeouts_classify() {
         })
         .await;
     assert_eq!(r, StorageResponse::Get(Err(StorageError::Transient)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seaweedfs_delete_scenarios_conform() {
+    let sw = start_seaweed().await;
+    let s: Arc<dyn Storage> = Arc::new(S3Storage::new(cfg(&sw.endpoint)).unwrap());
+    for trace in [
+        suite::delete_then_get_none(s.clone(), "d/then/").await,
+        suite::delete_missing_ok(s.clone(), "d/missing/").await,
+        suite::recreate_after_delete_created(s.clone(), "d/recreate/").await,
+        suite::delete_leaves_neighbours(s.clone(), "d/neighbours/").await,
+    ] {
+        assert!(!trace.is_empty());
+        assert_eq!(check(&trace), Ok(()));
+    }
+}
+
+fn delete_req(key: &str) -> StorageRequest {
+    StorageRequest::Delete { key: k(key) }
+}
+
+#[tokio::test]
+async fn delete_timeout_maps_to_ambiguous() {
+    let endpoint = silent_server().await;
+    let mut c = cfg(&endpoint);
+    c.request_timeout = Duration::from_millis(200);
+    let s = S3Storage::new(c).unwrap();
+    assert_eq!(
+        s.execute(delete_req("a")).await,
+        StorageResponse::Delete(Err(StorageError::Ambiguous))
+    );
+}
+
+#[tokio::test]
+async fn delete_statuses_classify_with_one_attempt() {
+    for (status, want) in [
+        ("500 Internal Server Error", Err(StorageError::Ambiguous)),
+        ("503 Slow Down", Err(StorageError::Ambiguous)),
+        ("404 Not Found", Ok(())),
+    ] {
+        let (endpoint, hits) = canned_server(status).await;
+        let s = S3Storage::new(cfg(&endpoint)).unwrap();
+        assert_eq!(
+            s.execute(delete_req("a")).await,
+            StorageResponse::Delete(want),
+            "{status}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{status}: one attempt");
+    }
+    let (endpoint, _) = canned_server("403 Forbidden").await;
+    let s = S3Storage::new(cfg(&endpoint)).unwrap();
+    assert!(matches!(
+        s.execute(delete_req("a")).await,
+        StorageResponse::Delete(Err(StorageError::Permanent(_)))
+    ));
 }

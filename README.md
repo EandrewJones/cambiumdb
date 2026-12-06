@@ -38,10 +38,15 @@ cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000
 
 - Log engine slice 1: one owner per namespace, multi-path operations with preconditions, conflict records, exactly-once op ids, read sets recorded with every operation, checkpoints, reading history, and the deterministic simulator.
 
+- Cost controls ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 1): op ids that embed time with a bounded exactly-once window, a ratio checkpoint trigger, checkpoint thinning, knobs and presets (`latency`, `balanced`, `cost`), a pure `cost_estimate`, an operator guide ([docs/operations.md](docs/operations.md)) and a per-preset request budget in CI.
+
+- Compaction ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 2): a separate compactor, off the commit path, that writes the checkpoints and their summaries and thins old ones, on a pool of worker threads with round-robin grants and a memory budget; modelled in the simulator and the model checker.
+
+- Log retention ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 3; #9 is done): opt-in deletion of history below a retention floor, fixed per namespace when it is created. The compactor garbage-collects log segments and slot-keyed blobs that no retained checkpoint pins, each pass only after it writes a trim marker; kept fences stop stale owners from resurrecting deleted history, and readers and recovery classify every failure by the markers: `Trimmed` and `HistoryTrimmed` only for deliberate deletion, `Corrupt` only for damage, `Busy` for contention. Gated by a 10,000-seed `--faults trim` sweep with racing compactors, faulted deletes, readers and a damage phase, and a Stateright model of a deleting compactor, two owners, a damage and a read.
+
 **Next**
 
 - Verification: property tests, transition coverage, mutation testing in CI, and model checking the real owner with Stateright ([#7](https://github.com/EandrewJones/cambiumdb/issues/7)).
-- Compaction and retention: a separate checkpointer, a retention floor and garbage collection ([#9](https://github.com/EandrewJones/cambiumdb/issues/9)).
 - Failover: leases so a new owner can take over a namespace safely.
 
 **The research part**

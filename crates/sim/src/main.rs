@@ -19,7 +19,7 @@
 //! `coverage` prints it, such as `T21`, `slot:OlderWhileFencing` or `outcome:Unknown`, or a
 //! transition pair `T20>T21`) and the invariants hold; it exits 1 if there are none.
 //! Profiles: `s3-standard` (default), `s3-express`, `seaweedfs-local`. Fault profiles:
-//! `standard` (default), `checkpoint-damage`.
+//! `standard` (default), `checkpoint-damage`, `trim`.
 //!
 //! `search` runs the coverage-guided genome search (`cambiumdb_sim::search`) for N seconds of
 //! wall time, writing each kept genome to `DIR/NNNN.genome` as it is found (default
@@ -49,6 +49,7 @@ use cambiumdb_sim::genome::Genome;
 use cambiumdb_sim::invariants::InvariantViolation;
 use cambiumdb_sim::real::{sim_config, simulate, FaultProfile, RealRun};
 use cambiumdb_sim::scenario::Scenario;
+use cambiumdb_sim::scheduler::Actor;
 use cambiumdb_sim::search::Search;
 use cambiumdb_sim::stepping::{OverrideState, Run};
 use cambiumdb_sim::{LatencyProfile, SimConfig, SimReport};
@@ -63,7 +64,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   cambiumdb-sim run --seeds A..B [--profile s3-standard|s3-express|seaweedfs-local]
-      [--faults standard|checkpoint-damage] [--zombie] [--jobs N]
+      [--faults standard|checkpoint-damage|trim] [--zombie] [--jobs N]
       --jobs N   worker threads (default 4, fixed; the sweep never sizes itself to the machine)
   cambiumdb-sim replay --seed S [--trace] [--profile P] [--faults F] [--zombie]
   cambiumdb-sim replay --genome FILE [--trace]
@@ -275,9 +276,16 @@ struct Totals {
     conflicts: u64,
     unknown: u64,
     not_committed: u64,
+    expired: u64,
     fenced: u64,
     corrupted_checkpoints: u64,
     skipped_checkpoints: u64,
+    compactor_crashes: u64,
+    notices_lost: u64,
+    compactor_skips: u64,
+    compactor_reloads: u64,
+    gc_passes: u64,
+    gc_deleted: u64,
     failures: Vec<(u64, InvariantViolation)>,
     /// Every owner's coverage, over every seed (failed ones too).
     coverage: Coverage,
@@ -297,12 +305,27 @@ impl Totals {
             .iter()
             .filter(|(_, n)| matches!(n, Notice::CheckpointSkipped { .. }))
             .count() as u64;
+        self.compactor_crashes += u64::from(r.compactor_crashes);
+        self.notices_lost += u64::from(r.notices_lost);
+        for (_, n) in &r.compactor_notices {
+            match n {
+                Notice::CheckpointSkipped { .. } => self.compactor_skips += 1,
+                Notice::CompactorReloaded { .. } => self.compactor_reloads += 1,
+                Notice::GcPass { deleted, .. } => {
+                    self.gc_passes += 1;
+                    self.gc_deleted += deleted;
+                }
+                // Only owners restart recovery.
+                Notice::RecoveryRestarted { .. } | Notice::RestartCapReached { .. } => {}
+            }
+        }
         for (_, o, _) in &r.acks {
             match o {
                 Outcome::Committed { .. } => self.committed += 1,
                 Outcome::Conflict { .. } => self.conflicts += 1,
                 Outcome::Unknown => self.unknown += 1,
                 Outcome::NotCommitted => self.not_committed += 1,
+                Outcome::Expired => self.expired += 1,
             }
         }
     }
@@ -349,7 +372,8 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
     );
     println!(
         "  steps {}, crashes {}, pauses {}, resubmits {}, closes {}; acks: committed {}, \
-         conflict {}, unknown {}, not-committed {}; checkpoints: corrupted {}, skipped {}",
+         conflict {}, unknown {}, not-committed {}, expired {}; checkpoints: corrupted {}, \
+         skipped {}",
         t.steps,
         t.crashes,
         t.pauses,
@@ -359,8 +383,19 @@ fn run((lo, hi): (u64, u64), args: &Args) -> ExitCode {
         t.conflicts,
         t.unknown,
         t.not_committed,
+        t.expired,
         t.corrupted_checkpoints,
         t.skipped_checkpoints
+    );
+    println!(
+        "  compactors: crashes {}, notices lost {}, checkpoints skipped {}, reloads {}, \
+         gc passes {} deleting {} objects (C rows below: their transitions)",
+        t.compactor_crashes,
+        t.notices_lost,
+        t.compactor_skips,
+        t.compactor_reloads,
+        t.gc_passes,
+        t.gc_deleted
     );
     for (seed, v) in &t.failures {
         println!("  FAIL seed {seed}: invariant {}: {}", v.id, v.detail);
@@ -423,9 +458,20 @@ fn replay(label: &str, cfg: SimConfig, owner: OwnerConfig, args: &Args) -> ExitC
 /// verdict); true if the invariants hold.
 fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
     if args.trace {
-        for (i, e) in run.sim.trace().iter().enumerate() {
+        for (i, (e, actor)) in run
+            .sim
+            .trace()
+            .iter()
+            .zip(run.sim.trace_actors())
+            .enumerate()
+        {
+            let who = match actor {
+                Actor::Owner(o) => format!("owner {o}"),
+                Actor::Compactor(c) => format!("compactor {c}"),
+                Actor::Reader(r) => format!("reader {r}"),
+            };
             println!(
-                "{i:>6} {:>10}..{:>10}us {} -> {}",
+                "{i:>6} {:>10}..{:>10}us {who:<12} {} -> {}",
                 e.start.0,
                 e.end.0,
                 describe_request(&e.req),
@@ -443,11 +489,41 @@ fn replay_report(label: &str, run: &RealRun, args: &Args) -> bool {
         }
         for (owner, n) in &run.report.notices {
             match n {
-                Notice::CheckpointSkipped { segment, reason } => {
+                Notice::CheckpointSkipped {
+                    segment, reason, ..
+                } => {
                     println!(
                         "notice owner {owner}: skipped checkpoint segment {}: {reason}",
                         segment.0
                     );
+                }
+                Notice::CompactorReloaded { reason } => {
+                    println!("notice owner {owner}: compactor reloaded: {reason}");
+                }
+                Notice::GcPass { .. }
+                | Notice::RecoveryRestarted { .. }
+                | Notice::RestartCapReached { .. } => {
+                    println!("notice owner {owner}: {n:?}")
+                }
+            }
+        }
+        for (c, n) in &run.report.compactor_notices {
+            match n {
+                Notice::CheckpointSkipped {
+                    segment, reason, ..
+                } => {
+                    println!(
+                        "notice compactor {c}: skipped checkpoint segment {}: {reason}",
+                        segment.0
+                    );
+                }
+                Notice::CompactorReloaded { reason } => {
+                    println!("notice compactor {c}: reloaded: {reason}");
+                }
+                Notice::GcPass { .. }
+                | Notice::RecoveryRestarted { .. }
+                | Notice::RestartCapReached { .. } => {
+                    println!("notice compactor {c}: {n:?}")
                 }
             }
         }
@@ -736,6 +812,7 @@ fn faults_label(f: FaultProfile) -> &'static str {
     match f {
         FaultProfile::Standard => "",
         FaultProfile::CheckpointDamage => " (checkpoint-damage)",
+        FaultProfile::Trim => " (trim)",
     }
 }
 
@@ -746,6 +823,7 @@ fn describe_request(r: &StorageRequest) -> String {
         }
         StorageRequest::Get { key, range } => format!("GET {} {range:?}", key.as_str()),
         StorageRequest::List { prefix } => format!("LIST {}", prefix.as_str()),
+        StorageRequest::Delete { key } => format!("DELETE {}", key.as_str()),
     }
 }
 
@@ -756,5 +834,6 @@ fn describe_response(r: &StorageResponse) -> String {
         StorageResponse::Get(r) => format!("{r:?}"),
         StorageResponse::List(Ok(keys)) => format!("Ok({} keys)", keys.len()),
         StorageResponse::List(r) => format!("{r:?}"),
+        StorageResponse::Delete(r) => format!("{r:?}"),
     }
 }

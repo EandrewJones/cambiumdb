@@ -1,7 +1,9 @@
 //! The state of a run at one step, as the page reads it. Field names are the contract with
 //! the page (see [`super::event`] for the naming rules): snake_case, enums as lowercase
 //! strings, or tagged with `"state"` when a variant carries data.
-use super::event::{hex, AckOutcome, Event, FaultName, KeyClass, ReqOp, SCHEMA_VERSION};
+use super::event::{
+    hex, AckOutcome, Event, FaultName, KeyClass, ReplyResult, ReqOp, SCHEMA_VERSION,
+};
 use super::Run;
 use crate::scheduler::{request_key, request_op};
 use crate::storage_model::classify;
@@ -59,6 +61,28 @@ pub struct Snapshot {
     pub invariants: InvariantStatus,
     /// Per scenario override, in list order.
     pub overrides: Vec<OverrideStatus>,
+    /// By compactor slot (issue #9, PR 2). Their requests in flight are not in `inflight`,
+    /// which lists owners' requests only.
+    pub compactors: Vec<CompactorView>,
+}
+
+/// One compactor slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompactorView {
+    pub compactor: usize,
+    /// `idle`, `waiting`, `load`, `follow`, `write` or `closed`. A crashed compactor keeps the
+    /// last phase it was seen in.
+    pub phase: String,
+    /// `live`, `crashed` or `closed { reason }` (never `paused`).
+    pub status: OwnerStatus,
+    /// Storage requests issued and not completed, stale ones included.
+    pub inflight: u32,
+    /// It holds the pool's one worker.
+    pub granted: bool,
+    /// The size of the index it kept, as it last reported it to the pool; 0 once evicted.
+    pub resident_bytes: u64,
+    /// The highest log slot it knows to have landed; 0 for a crashed compactor.
+    pub known_tail: u64,
 }
 
 /// One owner slot.
@@ -81,6 +105,14 @@ pub struct OwnerView {
     pub last_seq: u64,
     /// Its index's last segment; 0 for a crashed owner.
     pub last_segment: u64,
+    /// Its index's expiry cutoff (Unix ms). The owner has forgotten the outcome of every op id
+    /// older than this, so it acks such an id `expired` when it is submitted and its outcome
+    /// is no longer known (an id still pending, or whose outcome is stored, is answered as
+    /// usual). 0 for a crashed owner.
+    pub expiry_cutoff_ms: u64,
+    /// How far this owner's wall clock is from true time (ms, signed): the skew the run gave
+    /// it. Its cutoffs follow its own clock, so a fast one expires ids early.
+    pub clock_skew_ms: i64,
     /// The owner started on the finished log for the final recovery.
     pub is_final: bool,
 }
@@ -110,6 +142,8 @@ pub struct LogSlot {
     pub bytes: u32,
     /// When the put that created it completed.
     pub landed_at_us: u64,
+    /// The expiry cutoff (Unix ms) its header records: op ids older than this are forgotten.
+    pub expiry_cutoff_ms: u64,
 }
 
 /// One checkpoint object.
@@ -144,6 +178,7 @@ pub struct AckSummary {
     pub conflict: u32,
     pub not_committed: u32,
     pub unknown: u32,
+    pub expired: u32,
     /// Submissions that never got an ack.
     pub lost: u32,
     /// The last 20 `acked` events, oldest first.
@@ -222,9 +257,12 @@ pub(super) struct Book {
     conflict: u32,
     not_committed: u32,
     unknown: u32,
+    expired: u32,
     recent: VecDeque<Event>,
     /// Why each slot closed, by slot.
     closed: Vec<Option<String>>,
+    /// Why each compactor closed, by compactor slot.
+    compactor_closed: Vec<Option<String>>,
     end: Option<EndCheck>,
 }
 
@@ -244,7 +282,31 @@ impl Run {
             match e {
                 Event::Reply {
                     key, created: true, ..
+                }
+                | Event::CompactorReply {
+                    key, created: true, ..
                 } => self.observe_created(key),
+                // A delete that took effect: the reply cannot say (an ambiguous one may or may
+                // not have), so read storage, which holds what the reply left.
+                Event::Reply {
+                    key,
+                    result: ReplyResult::Deleted | ReplyResult::Ambiguous { .. },
+                    created: false,
+                    ..
+                }
+                | Event::CompactorReply {
+                    key,
+                    result: ReplyResult::Deleted | ReplyResult::Ambiguous { .. },
+                    created: false,
+                    ..
+                } => self.observe_removed(key),
+                Event::CompactorClosed { compactor, reason } => {
+                    let b = &mut self.book;
+                    if b.compactor_closed.len() <= *compactor {
+                        b.compactor_closed.resize(compactor + 1, None);
+                    }
+                    b.compactor_closed[*compactor] = Some(reason.clone());
+                }
                 Event::Acked { outcome, .. } => {
                     let b = &mut self.book;
                     match outcome {
@@ -252,6 +314,7 @@ impl Run {
                         AckOutcome::Conflict => b.conflict += 1,
                         AckOutcome::NotCommitted => b.not_committed += 1,
                         AckOutcome::Unknown => b.unknown += 1,
+                        AckOutcome::Expired => b.expired += 1,
                     }
                     if b.recent.len() == RECENT_ACKS {
                         b.recent.pop_front();
@@ -278,6 +341,23 @@ impl Run {
                 Event::Finished { ok: true, .. } => self.book.end = Some(EndCheck::Ok),
                 _ => {}
             }
+        }
+    }
+
+    /// Drops a checkpoint or log slot the book holds that storage no longer does. Only these
+    /// two are deleted (epochs and blobs are not yet), and a reply that is not a delete's
+    /// finds nothing of the book's missing from storage.
+    fn observe_removed(&mut self, key: &str) {
+        let Ok(k) = Key::new(key.to_owned()) else {
+            return;
+        };
+        if self.sim.storage().contains(&k) {
+            return;
+        }
+        match classify(&k) {
+            (KeyClass::Ckpt, Some(n)) => self.book.checkpoints.retain(|c| c.segment != n),
+            (KeyClass::Log, Some(n)) => self.book.log.retain(|l| l.segment != n),
+            _ => {}
         }
     }
 
@@ -324,6 +404,7 @@ impl Run {
                     fence: seg.entries.is_empty(),
                     bytes: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
                     landed_at_us: self.sim.now().0,
+                    expiry_cutoff_ms: h.expiry_cutoff_ms,
                 };
                 insert_sorted(&mut self.book.log, slot, |l| l.segment);
             }
@@ -375,6 +456,7 @@ impl Run {
                 conflict: b.conflict,
                 not_committed: b.not_committed,
                 unknown: b.unknown,
+                expired: b.expired,
                 lost: u32::try_from(self.sim.lost_count()).unwrap_or(u32::MAX),
                 recent: b.recent.iter().cloned().collect(),
             },
@@ -386,7 +468,46 @@ impl Run {
                 end: b.end.clone().unwrap_or(EndCheck::Pending),
             },
             overrides: self.override_status(),
+            compactors: self.compactor_views(),
         }
+    }
+
+    fn compactor_views(&self) -> Vec<CompactorView> {
+        (0..self.sim.compactor_count())
+            .map(|compactor| {
+                let slot = self.sim.compactor_view(compactor);
+                let machine = self.sim.compactor(compactor);
+                let phase = match (machine, self.compactor_phases.get(compactor)) {
+                    (Some(m), _) => m.phase_name().to_owned(),
+                    (None, Some(Some(p))) => (*p).to_owned(),
+                    _ => String::new(),
+                };
+                let status = if !slot.live_machine {
+                    OwnerStatus::Crashed
+                } else if slot.closed {
+                    OwnerStatus::Closed {
+                        reason: self
+                            .book
+                            .compactor_closed
+                            .get(compactor)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    OwnerStatus::Live
+                };
+                CompactorView {
+                    compactor,
+                    phase,
+                    status,
+                    inflight: slot.inflight,
+                    granted: slot.granted,
+                    resident_bytes: slot.resident_bytes,
+                    known_tail: machine.map_or(0, |m| m.known_tail().0),
+                }
+            })
+            .collect()
     }
 
     fn owner_views(&self) -> Vec<OwnerView> {
@@ -427,6 +548,8 @@ impl Run {
                     open_submissions: u32::try_from(slot.open).unwrap_or(u32::MAX),
                     last_seq: machine.map_or(0, |m| m.index().last_seq().0),
                     last_segment: machine.map_or(0, |m| m.index().last_segment().0),
+                    expiry_cutoff_ms: machine.map_or(0, |m| m.index().expiry_cutoff_ms()),
+                    clock_skew_ms: self.sim.clock_skew_of(owner),
                     is_final: self.stage != Stage::Main && owner == self.final_owner,
                 }
             })

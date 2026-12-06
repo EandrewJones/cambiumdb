@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
 use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::*;
 use std::collections::BTreeMap;
@@ -32,15 +33,21 @@ fn owner_config_defaults_match_spec() {
             c.max_batch_ops,
             c.inline_threshold
         ),
-        (10_000, 8 << 20, 10_000, 16 << 10)
+        (50_000, 8 << 20, 10_000, 16 << 10)
     );
     assert_eq!(
-        (
-            c.op_deadline_us,
-            c.checkpoint_every_segments,
-            c.checkpoint_every_bytes
-        ),
-        (30_000_000, 1_000, 256 << 20)
+        (c.max_put_rate, c.target_ops_per_segment, c.window_max_us),
+        (None, None, 1_000_000)
+    );
+    assert_eq!(c.op_deadline_us, 30_000_000);
+    assert_eq!(
+        CheckpointPolicy::default(),
+        CheckpointPolicy {
+            ratio_permille: 500,
+            max_segments: 10_000,
+            min_segments: 100,
+            keep_checkpoints: 2,
+        }
     );
     assert_eq!(
         (
@@ -55,7 +62,7 @@ fn owner_config_defaults_match_spec() {
 #[test]
 fn op_validate_rejects_metadata_over_4kib() {
     let mut op = Op {
-        op_id: OpId([0; 16]),
+        op_id: OpId::new(0, [0; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),
@@ -76,7 +83,7 @@ fn op_validate_rejects_metadata_over_4kib() {
 #[test]
 fn op_validate_rejects_empty_updates() {
     let op = Op {
-        op_id: OpId([0; 16]),
+        op_id: OpId::new(0, [0; 10]),
         origin: "t".into(),
         requirements: BTreeMap::new(),
         updates: BTreeMap::new(),

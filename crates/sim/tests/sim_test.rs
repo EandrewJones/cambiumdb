@@ -1,10 +1,13 @@
 //! The simulator driving the real owner, checked against spec section 5.7's invariants.
+use cambiumdb_core::coverage::{CompactorTransition, Item, Transition};
 use cambiumdb_core::encoding::{encode_segment, segment_hash};
 use cambiumdb_core::keys;
 use cambiumdb_core::owner::{CloseReason, Notice};
-use cambiumdb_core::types::{LogStatus, Outcome, Seq};
+use cambiumdb_core::storage::StorageRequest;
+use cambiumdb_core::types::{Location, LogStatus, Outcome, Seq};
 use cambiumdb_sim::invariants::read_log;
 use cambiumdb_sim::real::{self, namespace, FaultProfile};
+use cambiumdb_sim::scheduler::Actor;
 use cambiumdb_sim::{LatencyProfile, SimConfig};
 
 fn profile() -> LatencyProfile {
@@ -38,6 +41,7 @@ fn seeds_0_to_200_pass_all_invariants() {
                 Outcome::Conflict { .. } => conflicts += 1,
                 Outcome::Unknown => unknown += 1,
                 Outcome::NotCommitted => not_committed += 1,
+                Outcome::Expired => {}
             }
         }
         let faults = run.sim.storage().fault_counts();
@@ -68,6 +72,52 @@ fn seeds_0_to_200_pass_all_invariants() {
     assert!(crashes > 0, "crashes {crashes}");
     assert!(pauses > 0, "pauses {pauses}");
     assert!(blobs > 0, "blobs {blobs}");
+}
+
+#[test]
+fn memory_stays_bounded_on_the_seeds_that_once_ran_away() {
+    // These seeds once ran away, each using gigabytes. A resumed owner's fresh ops were first
+    // given random id times (far future: `NotCommitted` for ever, a pause per round), then the
+    // original's time (stale: answered `Expired` with no write, so the owner went idle and was
+    // paused again, a near-critical cascade). Two ticks per tick did the same to timers. The
+    // scheduler now fails such a run at once with invariant 9 ("runaway") when it passes 400
+    // owner slots or 200,000 queued events, so a regression fails here, fast, instead of
+    // exhausting memory; and every run must end well inside the bounds below.
+    for seed in [0, 5, 103, 180, 203] {
+        let run = simulate(standard(seed, false));
+        run.check()
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        assert!(!run.report.hit_step_cap, "seed {seed} hit the step cap");
+        assert!(
+            run.report.steps < 20_000,
+            "seed {seed}: {} steps",
+            run.report.steps
+        );
+        assert!(
+            run.sim.owner_count() < 100,
+            "seed {seed}: {} owners",
+            run.sim.owner_count()
+        );
+    }
+}
+
+#[test]
+fn expired_reached_in_standard_profile() {
+    // The standard run keeps op ids for 20 s and its clocks are skewed by up to 2 s, so a
+    // client retry after a stall or a pause finds its outcome pruned.
+    let mut expired = 0;
+    for seed in 0..200 {
+        let run = simulate(standard(seed, false));
+        run.check()
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        expired += run
+            .report
+            .acks
+            .iter()
+            .filter(|(_, o, _)| *o == Outcome::Expired)
+            .count();
+    }
+    assert!(expired > 0, "no Expired ack in seeds 0..200");
 }
 
 #[test]
@@ -255,4 +305,133 @@ fn checkpoint_damage_reaches_full_replay() {
         existed >= 1 && skipped == existed
     });
     assert!(full_replay.is_some(), "no all-bad final recovery in 0..300");
+}
+
+#[test]
+fn compactor_writes_checkpoints() {
+    // Owners write no checkpoint: every `ckpt/` and `sum/` put is a compactor's. Checkpoints
+    // and their summaries land in almost every standard run, the final recovery loads one, and the
+    // compactors write them through the whole sequence (C6, C7).
+    let (mut with_ckpt, mut with_sum, mut loaded) = (0, 0, 0);
+    let mut cov = cambiumdb_core::coverage::Coverage::default();
+    for seed in 0..20 {
+        let run = simulate(standard(seed, false));
+        run.check()
+            .unwrap_or_else(|v| panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail));
+        assert!(run.sim.compactor_count() >= 1, "seed {seed}: no compactor");
+        let trace = run.sim.trace();
+        let actors = run.sim.trace_actors();
+        assert_eq!(trace.len(), actors.len());
+        for (e, actor) in trace.iter().zip(actors) {
+            if let StorageRequest::PutIfAbsent { key, .. } = &e.req {
+                let k = key.as_str();
+                if k.contains("/ckpt/") || k.contains("/sum/") {
+                    assert!(
+                        matches!(actor, Actor::Compactor(_)),
+                        "seed {seed}: {k} put by {actor:?}"
+                    );
+                }
+            }
+        }
+        let history = run.sim.storage().history();
+        with_ckpt += usize::from(history.keys().any(|k| k.as_str().contains("/ckpt/")));
+        with_sum += usize::from(history.keys().any(|k| k.as_str().contains("/sum/")));
+        let c = run.coverage();
+        let (skipped, existed) = run.final_skips();
+        loaded += usize::from(existed > skipped);
+        cov.merge(&c);
+    }
+    assert!(with_ckpt >= 18, "runs with a checkpoint: {with_ckpt}/20");
+    assert!(with_sum >= 18, "runs with a summary: {with_sum}/20");
+    assert!(
+        loaded >= 15,
+        "final recoveries that loaded a checkpoint: {loaded}/20"
+    );
+    for c in [CompactorTransition::C6, CompactorTransition::C7] {
+        assert!(cov.count(Item::Compactor(c)) > 0, "{c:?} never reached");
+    }
+}
+
+/// The blob half of invariant 14: a deleted blob that a live entry refers to fails the run,
+/// while a deleted blob that no live entry refers to, of the final state or of any stored
+/// checkpoint (what garbage collection may delete), does not.
+#[test]
+fn deleted_live_blob_is_invariant_14() {
+    let ns = namespace();
+    for seed in 0..50 {
+        let run = simulate(standard(seed, false));
+        run.check().expect("the unmodified run passes");
+        let log = read_log(run.sim.storage(), &ns).expect("log decodes");
+        let index = cambiumdb_core::index::replay(None, log).expect("the log replays");
+        let live: Vec<_> = index
+            .pinned_blobs()
+            .into_iter()
+            .map(|(s, h)| keys::blob(&ns, s, &h))
+            .collect();
+        let objects = run.sim.storage().objects();
+        let in_checkpoints: Vec<_> = objects
+            .iter()
+            .filter(|(k, _)| k.as_str().starts_with(keys::ckpt_prefix(&ns).as_str()))
+            .filter_map(|(_, b)| cambiumdb_core::encoding::decode_checkpoint(b).ok())
+            .flat_map(|ck| ck.entries.into_values())
+            .filter_map(|e| match e.location {
+                Location::Blob { segment, hash } => Some(keys::blob(&ns, segment, &hash)),
+                _ => None,
+            })
+            .collect();
+        let dead: Vec<_> = objects
+            .keys()
+            .filter(|k| k.as_str().starts_with(keys::blob_prefix(&ns).as_str()))
+            .filter(|k| !live.contains(k) && !in_checkpoints.contains(k))
+            .cloned()
+            .collect();
+        let (Some(live), Some(dead)) = (live.first(), dead.first()) else {
+            continue;
+        };
+        let mut run = run;
+        run.sim.storage_mut().remove_planted(dead);
+        run.check().expect("a dead blob may be deleted");
+        run.sim.storage_mut().remove_planted(live);
+        let v = run.check().expect_err("a live blob is gone");
+        assert_eq!(v.id, 14, "{}", v.detail);
+        return;
+    }
+    panic!("no seed in 0..50 left both a live and a dead blob");
+}
+
+/// The trim profile deletes history and drives stale owners into holes: over seeds 0..500 its
+/// compactors delete log slots, blobs, checkpoints and summaries, and some owner's fence
+/// witness restarts recovery (T27). Every run passes.
+#[test]
+fn trim_profile_deletes_and_restarts() {
+    let trim = FaultProfile::Trim;
+    let (mut log_deletes, mut blob_deletes, mut t27, mut passes) = (0, 0, 0, 0);
+    for seed in 0..500 {
+        let run = real::simulate(
+            real::sim_config(seed, profile(), false, trim),
+            trim.owner_config(),
+        );
+        if let Err(v) = run.check() {
+            panic!("seed {seed}: invariant {} violated: {}", v.id, v.detail);
+        }
+        let deleted = run.sim.storage().ever_deleted();
+        log_deletes += deleted
+            .iter()
+            .filter(|k| k.as_str().contains("/log/"))
+            .count();
+        blob_deletes += deleted
+            .iter()
+            .filter(|k| k.as_str().contains("/blob/"))
+            .count();
+        t27 += run.coverage().count(Item::Transition(Transition::T27));
+        passes += run
+            .report
+            .compactor_notices
+            .iter()
+            .filter(|(_, n)| matches!(n, Notice::GcPass { .. }))
+            .count();
+    }
+    eprintln!("trim 0..500: {passes} passes, {log_deletes} log and {blob_deletes} blob deletes, T27 {t27}");
+    assert!(passes > 0 && log_deletes > 0 && blob_deletes > 0);
+    assert!(t27 > 0, "no fence witness restarted recovery");
 }

@@ -30,7 +30,7 @@ pub struct S3Config {
     pub session_token: Option<String>,
     /// Use S3 Express One Zone session authentication.
     pub express: bool,
-    /// Per-request timeout; a put that hits it is `Ambiguous`.
+    /// Per-request timeout; a put or delete that hits it is `Ambiguous`.
     pub request_timeout: Duration,
 }
 
@@ -81,10 +81,13 @@ impl S3Config {
 
 pub struct S3Storage {
     store: AmazonS3,
+    /// Kept to build an independent client (`Storage::independent_client`).
+    cfg: S3Config,
 }
 
 impl S3Storage {
     pub fn new(cfg: S3Config) -> Result<Self, StorageError> {
+        let kept = cfg.clone();
         let express = cfg.express || is_directory_bucket(&cfg.bucket);
         let mut b = AmazonS3Builder::new()
             .with_bucket_name(cfg.bucket)
@@ -117,7 +120,7 @@ impl S3Storage {
         let store = b
             .build()
             .map_err(|e| StorageError::Permanent(e.to_string()))?;
-        Ok(S3Storage { store })
+        Ok(S3Storage { store, cfg: kept })
     }
 }
 
@@ -156,7 +159,8 @@ fn cause(e: &OsError) -> Cause {
     Cause::Unknown
 }
 
-fn put_error(e: &OsError) -> StorageError {
+/// A put or delete that failed: the server may have applied it.
+fn write_error(e: &OsError) -> StorageError {
     match cause(e) {
         Cause::Status(s) if (400..500).contains(&s) && s != 429 && s != 408 => {
             StorageError::Permanent(e.to_string())
@@ -194,7 +198,16 @@ impl S3Storage {
                 Cause::Status(409) => Err(StorageError::Transient),
                 _ => Ok(PutOutcome::AlreadyExists),
             },
-            Err(e) => Err(put_error(&e)),
+            Err(e) => Err(write_error(&e)),
+        }
+    }
+
+    /// A missing key is `Ok`. One attempt (retries are off), and any failure that leaves the
+    /// outcome unknown, a timeout above all, is `Ambiguous`; deleting again is safe.
+    async fn delete(&self, key: &Key) -> Result<(), StorageError> {
+        match self.store.delete(&path(key)?).await {
+            Ok(()) | Err(OsError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(write_error(&e)),
         }
     }
 
@@ -261,6 +274,12 @@ impl S3Storage {
 
 #[async_trait::async_trait]
 impl Storage for S3Storage {
+    /// A second `S3Storage` from the same config: its own HTTP client and connection pool.
+    fn independent_client(&self) -> Result<Option<std::sync::Arc<dyn Storage>>, String> {
+        let s = S3Storage::new(self.cfg.clone()).map_err(|e| format!("{e:?}"))?;
+        Ok(Some(std::sync::Arc::new(s)))
+    }
+
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
         match req {
             StorageRequest::PutIfAbsent { key, bytes } => {
@@ -268,6 +287,7 @@ impl Storage for S3Storage {
             }
             StorageRequest::Get { key, range } => StorageResponse::Get(self.get(&key, range).await),
             StorageRequest::List { prefix } => StorageResponse::List(self.list(&prefix).await),
+            StorageRequest::Delete { key } => StorageResponse::Delete(self.delete(&key).await),
         }
     }
 }
@@ -293,6 +313,27 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn independent_client_is_a_second_client() {
+        let s = S3Storage::new(S3Config {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            endpoint: Some("http://127.0.0.1:1".into()),
+            allow_http: true,
+            access_key: Some("k".into()),
+            secret_key: Some("s".into()),
+            session_token: None,
+            express: false,
+            request_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert!(matches!(s.independent_client(), Ok(Some(_))));
+        assert!(matches!(
+            crate::MemoryStorage::new().independent_client(),
+            Ok(None)
+        ));
     }
 
     #[test]

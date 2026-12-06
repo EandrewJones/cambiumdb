@@ -3,14 +3,26 @@
 //! ```text
 //! cambiumdb-demo walkthrough --backend <B>
 //! cambiumdb-demo bench       --backend <B> --rate <ops/s> --secs <n> --window-ms <w>
+//!                             [--preset <latency|balanced|cost>]
+//!                             [--checkpoint-ratio <r>] [--checkpoint-max-segments <n>]
 //! cambiumdb-demo cold-start  --backend <B> --paths <n> [--tail-segments 100] [--tail-bytes 65536]
 //!                             [--repeats 3] [--batch 1000] [--confirm-secs 120]
+//!                             [--preset <latency|balanced|cost>]
 //! ```
+//!
+//! `--preset` (default `balanced`) is the base engine configuration. The bucket kind it is
+//! resolved for comes from the backend: a bucket named `*--x-s3` is Express, anything else
+//! Standard. `bench` then replaces the preset's window with `--window-ms`, and its compactor's
+//! checkpoint ratio and segment cap with `--checkpoint-ratio` (a fraction, e.g. `0.5`) and
+//! `--checkpoint-max-segments` when given.
 //!
 //! `cold-start` reproduces the storage spike's M4: it seeds `--paths` paths, waits until a
 //! checkpoint covering them is confirmed in storage, writes a tail of `--tail-segments`
 //! segments of about `--tail-bytes` each, then opens the namespace `--repeats` times with a
-//! fresh engine and reports the open time split by recovery phase, with the median.
+//! fresh engine and reports the open time split by recovery phase, with the median. Seeding and
+//! the tail run no compactor, so the confirmed checkpoint (written by a compactor that
+//! checkpoints every segment) is the newest; the timed opens run the preset's compactor, as a
+//! real open does. Its requests are counted with the owner's, as of when `open` returns.
 //!
 //! `<B>` is `memory`, `localfs:<dir>` or `s3:<bucket>`. The S3 backend reads its settings from
 //! the environment:
@@ -25,12 +37,14 @@
 //! A bucket named `*--x-s3` is an S3 Express One Zone directory bucket and uses session auth.
 //!
 //! Each run uses a fresh namespace, so a backend can be reused between runs.
-use crate::api::{Engine, OpBuilder};
+use crate::api::{BucketKind, Engine, EngineConfig, OpBuilder, Preset};
 use bytes::Bytes;
+use cambiumdb_core::checkpoint_policy::CheckpointPolicy;
+use cambiumdb_core::compactor::CompactorConfig;
 use cambiumdb_core::keys;
 use cambiumdb_core::storage::{StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
-use cambiumdb_storage::s3::{S3Config, S3Storage};
+use cambiumdb_storage::s3::{is_directory_bucket, S3Config, S3Storage};
 use cambiumdb_storage::{LocalFsStorage, MemoryStorage, Storage};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,13 +53,21 @@ use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
-const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w>\n  cold-start: --paths <n> [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
+const USAGE: &str = "usage: cambiumdb-demo <walkthrough|bench|cold-start> --backend <memory|localfs:DIR|s3:BUCKET> [options]\n  (a bucket named *--x-s3 is an S3 Express directory bucket)\n  bench:      --rate <ops/s> --secs <n> --window-ms <w> [--preset <latency|balanced|cost>] [--checkpoint-ratio <r>] [--checkpoint-max-segments <n>]  (these override the preset's)\n  cold-start: --paths <n> [--preset <latency|balanced|cost>] [--tail-segments 100] [--tail-bytes 65536] [--repeats 3] [--batch 1000] [--confirm-secs 120]";
 
 pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     let accepts: &[&str] = match *cmd {
         "walkthrough" => &["--backend"],
-        "bench" => &["--backend", "--rate", "--secs", "--window-ms"],
+        "bench" => &[
+            "--backend",
+            "--rate",
+            "--secs",
+            "--window-ms",
+            "--preset",
+            "--checkpoint-ratio",
+            "--checkpoint-max-segments",
+        ],
         "cold-start" => &[
             "--backend",
             "--paths",
@@ -54,11 +76,14 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
             "--repeats",
             "--batch",
             "--confirm-secs",
+            "--preset",
         ],
         other => return Err(format!("unknown command {other:?}\n{USAGE}")),
     };
     let opts = Opts::parse(rest, accepts)?;
-    let storage = backend(opts.get("--backend").ok_or("missing --backend")?)?;
+    let backend_spec = opts.get("--backend").ok_or("missing --backend")?;
+    let storage = backend(backend_spec)?;
+    let base = preset_config(opts.get("--preset"), backend_spec)?;
     match *cmd {
         "walkthrough" => walkthrough(storage, out).await,
         "bench" => {
@@ -67,6 +92,11 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
                 opts.num("--rate")?,
                 opts.num("--secs")?,
                 opts.num("--window-ms")?,
+                Checkpoints {
+                    ratio: opts.opt_f64("--checkpoint-ratio")?,
+                    max_segments: opts.opt_num("--checkpoint-max-segments")?,
+                },
+                base,
                 out,
             )
             .await
@@ -80,7 +110,7 @@ pub async fn run(args: &[&str], out: &mut dyn Write) -> Res<()> {
                 batch: opts.opt_num("--batch")?.unwrap_or(1000),
                 confirm_secs: opts.opt_num("--confirm-secs")?.unwrap_or(120),
             };
-            cold_start(storage, args, out).await
+            cold_start(storage, args, base, out).await
         }
         _ => unreachable!("commands are matched above"),
     }
@@ -110,9 +140,35 @@ impl<'a> Opts<'a> {
             .map(|v| v.parse().map_err(|_| format!("{k}: not a number: {v}")))
             .transpose()
     }
+    fn opt_f64(&self, k: &str) -> Res<Option<f64>> {
+        self.get(k)
+            .map(|v| v.parse().map_err(|_| format!("{k}: not a number: {v}")))
+            .transpose()
+    }
     fn num(&self, k: &str) -> Res<u64> {
         self.opt_num(k)?.ok_or(format!("missing {k}"))
     }
+}
+
+/// The engine configuration of `--preset` (default `balanced`) for the backend's bucket kind: a
+/// bucket named `*--x-s3` is Express, anything else (including `memory` and `localfs:`) is
+/// Standard.
+fn preset_config(preset: Option<&str>, backend_spec: &str) -> Res<EngineConfig> {
+    let preset = match preset {
+        None | Some("balanced") => Preset::Balanced,
+        Some("latency") => Preset::LatencyFirst,
+        Some("cost") => Preset::CostFirst,
+        Some(other) => return Err(format!("unknown preset {other:?} (latency|balanced|cost)")),
+    };
+    let express = backend_spec
+        .strip_prefix("s3:")
+        .is_some_and(is_directory_bucket);
+    let bucket = if express {
+        BucketKind::Express
+    } else {
+        BucketKind::Standard
+    };
+    Ok(EngineConfig::preset(preset, bucket))
 }
 
 fn backend(spec: &str) -> Res<Arc<dyn Storage>> {
@@ -154,7 +210,7 @@ fn put(origin: &str, path: &str, content: &str) -> OpBuilder {
 
 async fn walkthrough(storage: Arc<dyn Storage>, out: &mut dyn Write) -> Res<()> {
     let name = fresh_ns("walkthrough");
-    let engine = Engine::new(storage, OwnerConfig::default());
+    let engine = Engine::new(storage);
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     writeln!(out, "namespace {name}\n").map_err(w)?;
 
@@ -278,6 +334,31 @@ fn pct(sorted: &[Duration], percent: usize) -> f64 {
     sorted[rank - 1].as_secs_f64() * 1e3
 }
 
+/// `bench`'s overrides of the preset's checkpoint trigger.
+struct Checkpoints {
+    /// The checkpoint ratio as a fraction (0.5 is 500 per-mille).
+    ratio: Option<f64>,
+    max_segments: Option<u64>,
+}
+
+impl Checkpoints {
+    fn apply(&self, mut c: CompactorConfig) -> Res<CompactorConfig> {
+        if let Some(r) = self.ratio {
+            if !(r > 0.0 && r <= 1_000.0) {
+                return Err(format!("--checkpoint-ratio must be in (0, 1000], got {r}"));
+            }
+            c.checkpoint.ratio_permille = (r * 1000.0).round() as u32;
+        }
+        if let Some(n) = self.max_segments {
+            if n == 0 {
+                return Err("--checkpoint-max-segments must be positive".into());
+            }
+            c.checkpoint.max_segments = n;
+        }
+        Ok(c)
+    }
+}
+
 /// Open-loop load: op `i` is scheduled at `i / rate` and its ack latency is measured from that
 /// scheduled time, as in the spike's M3 (so a slow commit cannot hide queueing delay).
 async fn bench(
@@ -285,17 +366,24 @@ async fn bench(
     rate: u64,
     secs: u64,
     window_ms: u64,
+    checkpoints: Checkpoints,
+    base: EngineConfig,
     out: &mut dyn Write,
 ) -> Res<()> {
     if rate == 0 || secs == 0 {
         return Err("--rate and --secs must be positive".into());
     }
-    let config = OwnerConfig {
-        window_us: window_ms * 1000,
-        ..OwnerConfig::default()
+    let compactor = base.compactor.map(|c| checkpoints.apply(c)).transpose()?;
+    let config = EngineConfig {
+        owner: OwnerConfig {
+            window_us: window_ms * 1000,
+            ..base.owner.clone()
+        },
+        compactor,
+        ..base
     };
     let name = fresh_ns("bench");
-    let engine = Engine::new(storage.clone(), config);
+    let engine = engine_of(storage.clone(), config);
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     let total = rate * secs;
     let content = Bytes::from(vec![b'x'; 200]);
@@ -387,6 +475,12 @@ struct CountingStorage {
 
 #[async_trait::async_trait]
 impl Storage for CountingStorage {
+    /// The inner client's, uncounted: cold-start reports the owner's recovery reads, and a
+    /// seeded compactor reads nothing at open.
+    fn independent_client(&self) -> Result<Option<Arc<dyn Storage>>, String> {
+        self.inner.independent_client()
+    }
+
     async fn execute(&self, req: StorageRequest) -> StorageResponse {
         let key = match &req {
             StorageRequest::Get { key, .. } => Some(key.as_str().to_string()),
@@ -414,6 +508,20 @@ async fn highest(storage: &dyn Storage, prefix: cambiumdb_core::storage::Key) ->
     }
 }
 
+/// The newest checkpoint under `prefix` as its segment and key, or `None` when there is none.
+async fn newest_checkpoint(
+    storage: &dyn Storage,
+    prefix: cambiumdb_core::storage::Key,
+) -> Res<Option<(u64, cambiumdb_core::storage::Key)>> {
+    match storage.execute(StorageRequest::List { prefix }).await {
+        StorageResponse::List(Ok(k)) => Ok(k
+            .into_iter()
+            .filter_map(|key| keys::parse_ckpt(&key).map(|(s, _)| (s.0, key)))
+            .max_by_key(|(s, _)| *s)),
+        other => Err(format!("list failed: {other:?}")),
+    }
+}
+
 async fn commit(ns: &crate::api::NamespaceHandle, op: OpBuilder) -> Res<()> {
     match ns.submit(op).await.map_err(|e| e.to_string())? {
         Outcome::Committed { .. } => Ok(()),
@@ -421,11 +529,31 @@ async fn commit(ns: &crate::api::NamespaceHandle, op: OpBuilder) -> Res<()> {
     }
 }
 
-fn no_checkpoints() -> OwnerConfig {
-    OwnerConfig {
-        checkpoint_every_segments: u64::MAX,
-        checkpoint_every_bytes: u64::MAX,
-        ..OwnerConfig::default()
+fn engine_of(storage: Arc<dyn Storage>, config: EngineConfig) -> Engine {
+    Engine::with_config(storage, config)
+}
+
+/// `base` with no compactor: nothing writes checkpoints.
+fn no_compactor(base: &EngineConfig) -> EngineConfig {
+    EngineConfig {
+        compactor: None,
+        ..base.clone()
+    }
+}
+
+/// `base` with a compactor that checkpoints every segment.
+fn checkpoint_every_segment(base: &EngineConfig) -> EngineConfig {
+    let c = base.compactor.unwrap_or_default();
+    EngineConfig {
+        compactor: Some(CompactorConfig {
+            checkpoint: CheckpointPolicy {
+                min_segments: 1,
+                max_segments: 1,
+                ..c.checkpoint
+            },
+            ..c
+        }),
+        ..base.clone()
     }
 }
 
@@ -446,7 +574,12 @@ fn median(mut v: Vec<Duration>) -> Option<Duration> {
 
 /// The spike's M4: seed `paths` paths, confirm a checkpoint covering them, write a tail, then
 /// time `repeats` cold opens, each split by recovery phase.
-async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write) -> Res<()> {
+async fn cold_start(
+    storage: Arc<dyn Storage>,
+    a: ColdStart,
+    base: EngineConfig,
+    out: &mut dyn Write,
+) -> Res<()> {
     const INLINE_MAX: u64 = 16 << 10;
     if a.batch == 0 || a.repeats == 0 {
         return Err("--batch and --repeats must be positive".into());
@@ -454,9 +587,9 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     let name = fresh_ns("coldstart");
     let ns_key = Namespace::new(&name).map_err(|e| e.to_string())?;
 
-    // 1. Seed, checkpoints off.
+    // 1. Seed, no compactor.
     let t = Instant::now();
-    let engine = Engine::new(storage.clone(), no_checkpoints());
+    let engine = engine_of(storage.clone(), no_compactor(&base));
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     let mut written = 0;
     while written < a.paths {
@@ -476,20 +609,21 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     drop(engine);
     let seed_secs = t.elapsed().as_secs_f64();
 
-    // 2. A new owner whose tail spans every seed segment checkpoints after one commit.
+    // 2. One more commit, then wait for the compactor's checkpoint covering it.
     let t = Instant::now();
-    let config = OwnerConfig {
-        checkpoint_every_segments: 1,
-        ..OwnerConfig::default()
-    };
-    let engine = Engine::new(storage.clone(), config);
+    let engine = engine_of(storage.clone(), checkpoint_every_segment(&base));
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     commit(&ns, put("cold", "marker", "m")).await?;
     let marker = highest(&*storage, keys::log_prefix(&ns_key))
         .await?
         .ok_or("no log segments after the marker commit")?;
     let deadline = Instant::now() + Duration::from_secs(a.confirm_secs);
-    while highest(&*storage, keys::ckpt_prefix(&ns_key)).await? != Some(marker) {
+    let ckpt_key = loop {
+        if let Some((seg, key)) = newest_checkpoint(&*storage, keys::ckpt_prefix(&ns_key)).await? {
+            if seg == marker {
+                break key;
+            }
+        }
         if Instant::now() >= deadline {
             return Err(format!(
                 "checkpoint covering the seed was not confirmed in {} s",
@@ -497,13 +631,13 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
             ));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
     drop(ns);
     drop(engine);
     let ckpt_secs = t.elapsed().as_secs_f64();
     let ckpt_size = match storage
         .execute(StorageRequest::Get {
-            key: keys::ckpt(&ns_key, SegNo(marker)),
+            key: ckpt_key,
             range: None,
         })
         .await
@@ -514,7 +648,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
 
     // 3. The tail: one op per segment, each of inline puts adding up to `tail_bytes`.
     let puts = a.tail_bytes.div_ceil(INLINE_MAX).max(1);
-    let engine = Engine::new(storage.clone(), no_checkpoints());
+    let engine = engine_of(storage.clone(), no_compactor(&base));
     let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
     for k in 0..a.tail_segments {
         let mut op = OpBuilder::new("cold");
@@ -546,7 +680,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     .map_err(w)?;
 
     // 4. Timed cold opens.
-    let mut rows: Vec<[Option<Duration>; 6]> = vec![];
+    let mut rows: Vec<[Option<Duration>; 8]> = vec![];
     let mut notes = vec![];
     let mut failure = None;
     for r in 0..a.repeats {
@@ -557,7 +691,7 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
             ckpt_gets: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
         });
-        let engine = Engine::new(counting.clone(), no_checkpoints());
+        let engine = engine_of(counting.clone(), base.clone());
         let t = Instant::now();
         let ns = engine.open(&name).await.map_err(|e| e.to_string())?;
         let open = t.elapsed();
@@ -580,6 +714,8 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
             Some(load.in_handle),
             Some(probe.wall),
             wall("write_fence"),
+            wall("check_fence"),
+            wall("check_trim"),
             Some(open),
         ]);
         notes.push(format!(
@@ -609,22 +745,22 @@ async fn cold_start(storage: Arc<dyn Storage>, a: ColdStart, out: &mut dyn Write
     // 5. Report.
     writeln!(
         out,
-        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | open total (ms) |\n|---|---|---|---|---|---|---|"
+        "| run | claim_epoch (ms) | ckpt list+get (ms) | ckpt decode (ms) | probe_tail (ms) | write_fence (ms) | check_fence (ms) | check_trim (ms) | open total (ms) |\n|---|---|---|---|---|---|---|---|---|"
     )
     .map_err(w)?;
-    let line = |label: &str, row: &[Option<Duration>; 6]| {
+    let line = |label: &str, row: &[Option<Duration>; 8]| {
         let cells: Vec<String> = row.iter().map(|d| ms(*d)).collect();
         format!("| {label} | {} |", cells.join(" | "))
     };
     for (r, row) in rows.iter().enumerate() {
         writeln!(out, "{}", line(&(r + 1).to_string(), row)).map_err(w)?;
     }
-    let med: [Option<Duration>; 6] =
+    let med: [Option<Duration>; 8] =
         std::array::from_fn(|c| median(rows.iter().filter_map(|row| row[c]).collect()));
     writeln!(out, "{}", line("median", &med)).map_err(w)?;
     writeln!(
         out,
-        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build).\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
+        "\nckpt list+get covers the List of ckpt/ as well as the Get; ckpt decode is time inside the owner (decode and index build); check_fence is the fence witness's List of trim/; check_trim is the failure witness's List of trim/, which only an open that meets a replay failure makes (`-` otherwise).\nRepeat 1 reads --tail-segments + 1 tail segments (the tail-writing engine's own fence), and each open writes another empty fence segment, so repeat n reads n - 1 more than repeat 1.\n"
     )
     .map_err(w)?;
     for n in notes {

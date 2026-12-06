@@ -1,6 +1,6 @@
 # cambiumdb-core
 
-Sans-IO core of the CambiumDB log engine. It holds the data model (paths, ops, requirements, outcomes), segment and checkpoint encoding, the pure `Index` with `replay`, the storage vocabulary (`StorageRequest` / `StorageResponse`) and the `Owner` state machine that does group commit, epoch fencing, ambiguity resolution and checkpointing.
+Sans-IO core of the CambiumDB log engine. It holds the data model (paths, ops, requirements, outcomes), segment and checkpoint encoding, the pure `Index` with `replay`, the storage vocabulary (`StorageRequest` / `StorageResponse`), the `Owner` state machine that does group commit, epoch fencing and ambiguity resolution, and the `Compactor` that follows the log, writes verified checkpoints and their summaries, thins old checkpoints and, with log retention on, garbage-collects history below a summary-witnessed floor after writing a trim marker (`retention`; see [docs/operations.md](../../docs/operations.md#log-retention)), and the `reader` that classifies a failed read as `Trimmed`, `Busy` or `Corrupt` by those markers. Keys are built and parsed in `keys` (`epoch/`, `log/`, `blob/`, `ckpt/`, `sum/`, `trim/`).
 
 The core does no I/O, reads no clock and uses no `rand`: the owner takes inputs and a caller-supplied `now`, and returns outputs. It compiles for `wasm32-unknown-unknown`. The async driver is in `cambiumdb-engine`; the deterministic simulator is in `cambiumdb-sim`.
 
@@ -21,7 +21,7 @@ assert!(index.check(&path, &Requirement::Absent).is_ok());
 assert!(index.check(&path, &Requirement::Exists).is_err());
 ```
 
-To drive an `Owner` yourself, call `Owner::new(config, namespace, instance, now)`, feed `Input::Submit`, `Input::Tick` and `Input::Storage` to `handle`, and drain `Output` values with `poll`. `crates/core/tests/owner_commit_test.rs` shows complete examples.
+To drive an `Owner` yourself, call `Owner::new(config, namespace, instance, retention, now)` (`Retention::NoCompactor` when nothing beside it deletes), feed `Input::Submit`, `Input::Tick` and `Input::Storage` to `handle`, and drain `Output` values with `poll`. `crates/core/tests/owner_commit_test.rs` shows complete examples.
 
 ## Features
 

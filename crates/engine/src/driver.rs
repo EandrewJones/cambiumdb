@@ -1,9 +1,10 @@
 //! Mechanical tokio driver: pumps a `StateMachine`, executes its storage
 //! requests, delivers its wake-ups and resolves client calls. It makes no
 //! decisions: no retries, no backoff, no interpretation of responses.
+use bytes::Bytes;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::StorageResponse;
-use cambiumdb_core::types::{ClientTag, Instant, Op, Outcome, ReqId};
+use cambiumdb_core::types::{ClientTag, Instant, Op, Outcome, ReqId, SegNo};
 use cambiumdb_storage::Storage;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
@@ -14,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // Wall-clock time for timings; `Instant` here is the state machine's own clock type.
 use std::time::Instant as WallInstant;
 use tokio::sync::{mpsc, oneshot};
@@ -22,18 +23,27 @@ use tokio::sync::{mpsc, oneshot};
 /// Source of monotonic time for the state machine.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+    /// Wall-clock Unix milliseconds, fed to the state machine as `Input::WallClock`.
+    fn unix_ms(&self) -> u64;
 }
 
 /// Monotonic microseconds since construction, on tokio's clock so paused-time
 /// tests are deterministic.
+///
+/// Wall time is read from `SystemTime` once, at construction, and advanced by the monotonic
+/// elapsed time, so it never steps backwards.
 pub struct SystemClock {
     start: tokio::time::Instant,
+    start_unix_ms: u64,
 }
 
 impl SystemClock {
     pub fn new() -> Self {
         SystemClock {
             start: tokio::time::Instant::now(),
+            start_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
         }
     }
 }
@@ -47,6 +57,10 @@ impl Default for SystemClock {
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant(self.start.elapsed().as_micros() as u64)
+    }
+
+    fn unix_ms(&self) -> u64 {
+        self.start_unix_ms + self.start.elapsed().as_millis() as u64
     }
 }
 
@@ -204,7 +218,7 @@ impl Shared {
     }
 }
 
-fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = p.downcast_ref::<String>() {
@@ -212,6 +226,13 @@ fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
     } else {
         "non-string panic".to_string()
     }
+}
+
+/// Where the driver sends the owner's `Output::Committed`: the namespace's compactor. The
+/// driver drops it when it stops, before draining its in-flight requests.
+pub trait CommittedSink: Send {
+    /// Slot `segment` landed holding `bytes`.
+    fn committed(&mut self, segment: SegNo, bytes: Bytes);
 }
 
 /// Dropping the last handle shuts the driver down: it stops accepting
@@ -277,33 +298,47 @@ pub struct Driver;
 type StorageFuture = Pin<Box<dyn Future<Output = (ReqId, Result<StorageResponse, String>)> + Send>>;
 
 impl Driver {
-    pub fn spawn<M: StateMachine + Send + 'static>(
+    pub fn spawn<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
         machine: M,
         initial: Vec<Output>,
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
     ) -> DriverHandle<M> {
-        Self::spawn_inner(machine, initial, storage, clock, None)
+        Self::spawn_inner(machine, initial, storage, clock, None, None)
     }
 
     /// Like `spawn`, and also records wall and in-`handle` time per phase, as named by
     /// `phase_of`, until it first returns `"serving"` or `"closed"`.
-    pub fn spawn_with_phases<M: StateMachine + Send + 'static>(
+    pub fn spawn_with_phases<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
         machine: M,
         initial: Vec<Output>,
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
         phase_of: fn(&M) -> &'static str,
     ) -> DriverHandle<M> {
-        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of))
+        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of), None)
     }
 
-    fn spawn_inner<M: StateMachine + Send + 'static>(
+    /// Like `spawn_with_phases`, and also hands every `Output::Committed` to `sink`. Without a
+    /// sink the driver drops them.
+    pub fn spawn_with_sink<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
+        machine: M,
+        initial: Vec<Output>,
+        storage: Arc<dyn Storage>,
+        clock: Arc<dyn Clock>,
+        phase_of: fn(&M) -> &'static str,
+        sink: Box<dyn CommittedSink>,
+    ) -> DriverHandle<M> {
+        Self::spawn_inner(machine, initial, storage, clock, Some(phase_of), Some(sink))
+    }
+
+    fn spawn_inner<M: StateMachine<Input = Input, Output = Output> + Send + 'static>(
         machine: M,
         initial: Vec<Output>,
         storage: Arc<dyn Storage>,
         clock: Arc<dyn Clock>,
         phase_of: Option<fn(&M) -> &'static str>,
+        sink: Option<Box<dyn CommittedSink>>,
     ) -> DriverHandle<M> {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -322,6 +357,7 @@ impl Driver {
             pending: HashMap::new(),
             in_flight: FuturesUnordered::new(),
             wake: None,
+            sink,
         };
         tokio::spawn(task.run(initial));
         DriverHandle {
@@ -357,9 +393,10 @@ struct Task<M> {
     pending: HashMap<ClientTag, oneshot::Sender<Outcome>>,
     in_flight: FuturesUnordered<StorageFuture>,
     wake: Option<Instant>,
+    sink: Option<Box<dyn CommittedSink>>,
 }
 
-impl<M: StateMachine + Send + 'static> Task<M> {
+impl<M: StateMachine<Input = Input, Output = Output> + Send + 'static> Task<M> {
     /// Handles one output. `Some(reason)` means the driver must stop.
     fn apply(&mut self, out: Output) -> Option<ClosedBy> {
         match out {
@@ -379,8 +416,40 @@ impl<M: StateMachine + Send + 'static> Task<M> {
             }
             Output::WakeAt(t) => self.wake = Some(t),
             Output::Closed { reason } => return Some(ClosedBy::Owner(reason)),
-            Output::Notice(Notice::CheckpointSkipped { segment, reason }) => {
+            Output::Notice(Notice::CheckpointSkipped {
+                segment, reason, ..
+            }) => {
                 tracing::warn!(segment = segment.0, %reason, "skipped a bad checkpoint")
+            }
+            // Only compactors emit these two; their own task logs them (`compaction`).
+            Output::Notice(Notice::CompactorReloaded { reason }) => {
+                tracing::warn!(%reason, "compactor reloaded its index")
+            }
+            Output::Notice(Notice::GcPass { .. }) => {}
+            Output::Notice(Notice::RecoveryRestarted {
+                cause,
+                suspect,
+                marker,
+            }) => tracing::info!(
+                ?cause,
+                suspect = suspect.0,
+                floor = marker.0 .0,
+                "recovery restarted: history it read was trimmed"
+            ),
+            Output::Notice(Notice::RestartCapReached {
+                cause,
+                suspect,
+                marker,
+            }) => tracing::warn!(
+                ?cause,
+                suspect = suspect.0,
+                floor = marker.0 .0,
+                "recovery gave up: history trimmed under it max_recovery_restarts times"
+            ),
+            Output::Committed { segment, bytes } => {
+                if let Some(sink) = &mut self.sink {
+                    sink.committed(segment, bytes);
+                }
             }
         }
         None
@@ -397,6 +466,14 @@ impl<M: StateMachine + Send + 'static> Task<M> {
                 return Some(r);
             }
         }
+    }
+
+    /// Feeds `Input::WallClock` and then `input`, so the machine sees the current wall time
+    /// before every `Submit` and `Tick`. It keeps the maximum wall time it has seen.
+    fn feed_timed(&mut self, input: Input) -> Option<ClosedBy> {
+        let unix_ms = self.clock.unix_ms();
+        self.feed(Input::WallClock { unix_ms })
+            .or_else(|| self.feed(input))
     }
 
     fn feed(&mut self, input: Input) -> Option<ClosedBy> {
@@ -430,6 +507,8 @@ impl<M: StateMachine + Send + 'static> Task<M> {
     /// cancelled mid-request; its response is discarded.
     async fn shutdown(&mut self, reason: ClosedBy) {
         self.shared.set_closed(reason);
+        // The compactor stops with the owner.
+        self.sink = None;
         self.pending.clear();
         self.rx.close();
         // Commands already buffered would otherwise wait out the drain; dropping
@@ -461,7 +540,7 @@ impl<M: StateMachine + Send + 'static> Task<M> {
                     None => Some(ClosedBy::Driver("shut down".into())),
                     Some(Command::Submit { op, tag, reply }) => {
                         self.pending.insert(tag, reply);
-                        self.feed(Input::Submit { op, tag })
+                        self.feed_timed(Input::Submit { op, tag })
                     }
                     Some(Command::Query(f)) => {
                         f(&self.machine);
@@ -476,7 +555,7 @@ impl<M: StateMachine + Send + 'static> Task<M> {
                 }
                 _ = async { sleep.unwrap().await }, if sleep.is_some() => {
                     self.wake = None;
-                    self.feed(Input::Tick)
+                    self.feed_timed(Input::Tick)
                 }
             };
         }

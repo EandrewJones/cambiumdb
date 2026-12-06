@@ -1,5 +1,5 @@
 //! The discrete-event scheduler that drives a `StateMachine` against a `StorageModel`.
-use crate::faults::{unit, Fault, FaultRates};
+use crate::faults::{clock_ms, skew_ms, unit, Clock, Fault, FaultRates};
 use crate::invariants::InvariantViolation;
 use crate::scenario::{ForcedFault, RequestMatch};
 use crate::stepping::event::hex;
@@ -9,14 +9,24 @@ use crate::stepping::{
 };
 use crate::storage_model::{classify, FaultCounts, Issued, LatencyProfile, StorageModel};
 use crate::workload;
+use cambiumdb_core::compactor::{Compactor, CompactorConfig, CompactorInput};
 use cambiumdb_core::conformance::TraceEvent;
 use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageError, StorageRequest, StorageResponse};
-use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId};
+use cambiumdb_core::types::{ClientTag, Instant, Op, OpId, Outcome, ReqId, Seq};
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+mod compactors;
+mod damage;
+mod readers;
+
+pub use compactors::CompactorSetup;
+use compactors::{CompactorSlot, Pool};
+use readers::ReaderSlot;
+pub use readers::{ReadRecord, ReadValue, ReadWhat};
 
 #[derive(Debug, Clone)]
 pub struct SimConfig {
@@ -43,6 +53,30 @@ pub struct SimConfig {
     pub max_resubmits: u32,
     /// `run` stops after this many steps and sets `SimReport::hit_step_cap`.
     pub max_steps: u64,
+    /// The compactors that follow the owners' notices and write checkpoints.
+    pub compactors: CompactorSetup,
+    /// Once the run is quiet (see [`Sim::advance`]) for the first time, it stays idle this much
+    /// longer before it stops, firing only the compactors' timers. 0 stops at once.
+    pub idle_tail_us: u64,
+    /// Reader actors started at random times over the workload (see `scheduler::readers`).
+    pub readers: u32,
+    /// After the run quiesces, the damage phase (see [`Sim::damage_phase`]) runs before the
+    /// final owner opens.
+    pub damage: bool,
+}
+
+/// Salt for [`Sim`]'s second random stream (`extra_rng`), seeded from the run's seed.
+const EXTRA_RNG_SALT: u64 = 0x7472_696d_2d65_7874;
+
+/// Who issued a storage request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    /// Owner slot `n`.
+    Owner(usize),
+    /// Compactor slot `n`.
+    Compactor(usize),
+    /// Reader `n` (see `scheduler::readers`).
+    Reader(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +97,15 @@ pub struct SimReport {
     pub lost: Vec<ClientTag>,
     /// The first violation the per-step monitor reported, if any. The run stops there.
     pub violation: Option<InvariantViolation>,
+    /// Every compactor notice, with the compactor slot that emitted it, in emission order.
+    pub compactor_notices: Vec<(usize, Notice)>,
+    /// Why each compactor that closed did so.
+    pub compactor_closed: Vec<CloseReason>,
+    pub compactor_crashes: u32,
+    /// Owner notices to compactors that the `notice_loss` fault dropped.
+    pub notices_lost: u32,
+    /// When the idle tail (`SimConfig::idle_tail_us`) began, if the run had one.
+    pub idle_from: Option<Instant>,
 }
 
 /// Checks run as the simulation goes, after the step that caused each event.
@@ -77,8 +120,14 @@ pub trait Monitor {
         issued: Instant,
         now: Instant,
     ) -> Result<(), InvariantViolation>;
-    /// An owner acked a submission of `op`.
-    fn on_ack(&mut self, op: &Op, outcome: &Outcome) -> Result<(), InvariantViolation>;
+    /// An owner acked a submission of `op`. `frozen_cutoff_ms` is that owner's expiry cutoff
+    /// (`StateMachine::frozen_cutoff_ms`) at the ack.
+    fn on_ack(
+        &mut self,
+        op: &Op,
+        outcome: &Outcome,
+        frozen_cutoff_ms: u64,
+    ) -> Result<(), InvariantViolation>;
 }
 
 /// Everything that can happen at a point in simulated time. Every event names the owner slot
@@ -110,6 +159,63 @@ enum EventKind {
     StartOwner,
     /// Ends the addressed owner's pause and sends it traffic.
     Resume,
+    /// A compactor's storage request completes. As for an owner, the effect happens even if
+    /// the compactor crashed since.
+    CompactorStorageDone {
+        compactor: usize,
+        req: ReqId,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+        forced: Option<usize>,
+    },
+    CompactorTick {
+        compactor: usize,
+    },
+    /// Starts the run's late compactor (`CompactorSetup::late`).
+    StartCompactor {
+        config: CompactorConfig,
+    },
+    /// A notice, grant or eviction for a compactor; dropped if it crashed first.
+    ToCompactor {
+        compactor: usize,
+        input: CompactorInput,
+    },
+    /// Starts a reader at a seq it draws.
+    StartReader,
+    /// A reader's storage request completes.
+    ReaderStorageDone {
+        reader: usize,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+    },
+}
+
+/// Who a scheduler step was for: what follows it draws crashes and pauses accordingly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Addressee {
+    Owner,
+    Compactor,
+    Reader,
+}
+
+impl EventKind {
+    /// A compactor's timer: the only kind of event an idle, caught-up run still queues.
+    fn is_compactor_tick(&self) -> bool {
+        matches!(self, EventKind::CompactorTick { .. })
+    }
+
+    fn addressee(&self) -> Addressee {
+        match self {
+            EventKind::CompactorStorageDone { .. }
+            | EventKind::CompactorTick { .. }
+            | EventKind::ToCompactor { .. }
+            | EventKind::StartCompactor { .. } => Addressee::Compactor,
+            EventKind::StartReader | EventKind::ReaderStorageDone { .. } => Addressee::Reader,
+            _ => Addressee::Owner,
+        }
+    }
 }
 
 struct Queued {
@@ -193,7 +299,7 @@ struct RequestOverride {
 /// instance id) from the simulation's RNG.
 type Factory<M> = Box<dyn FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>)>;
 
-pub struct Sim<M: StateMachine> {
+pub struct Sim<M: StateMachine<Input = Input, Output = Output>> {
     rng: ChaCha8Rng,
     now: Instant,
     queue: BinaryHeap<Reverse<Queued>>,
@@ -204,11 +310,18 @@ pub struct Sim<M: StateMachine> {
     crash_rate: f64,
     pause_rate: f64,
     max_resubmits: u32,
+    /// The seed and skew bound that fix every owner's clock; see [`Sim::wall_ms`].
+    seed: u64,
+    clock_skew_ms: u64,
+    /// The client index behind each `Op::origin` the workload uses.
+    client_of_origin: BTreeMap<String, u32>,
     storage: StorageModel,
     acks: Vec<(ClientTag, Outcome, Instant)>,
     /// The slot that emitted each entry of `acks`.
     ack_owners: Vec<usize>,
     closed: Vec<CloseReason>,
+    /// The owner slot of each entry of `closed`, parallel to it.
+    close_slots: Vec<usize>,
     notices: Vec<(usize, Notice)>,
     steps: u64,
     /// Every submission ever made, by tag.
@@ -216,6 +329,8 @@ pub struct Sim<M: StateMachine> {
     resubmits_of: BTreeMap<OpId, u32>,
     next_tag: u64,
     dead: Vec<M>,
+    /// The slot each of `dead` had, parallel to it.
+    dead_slots: Vec<usize>,
     crashes: u32,
     pauses: u32,
     resubmits: u32,
@@ -228,10 +343,48 @@ pub struct Sim<M: StateMachine> {
     events: Vec<Event>,
     /// The scenario's request overrides, in list order.
     request_overrides: Vec<RequestOverride>,
-    /// Requests issued so far by `(slot, class, op)`, and by `(class, op)` over all slots.
-    /// Counted only when there are request overrides.
+    /// Requests issued so far by `(owner slot, class, op)`, and by `(class, op)` over every
+    /// owner and compactor. Counted only when there are request overrides.
     issued_by_slot: BTreeMap<(usize, KeyClass, ReqOp), u32>,
     issued_all: BTreeMap<(KeyClass, ReqOp), u32>,
+    /// Who issued each storage trace event, parallel to the trace.
+    trace_actors: Vec<Actor>,
+    compactor_setup: CompactorSetup,
+    compactors: Vec<CompactorSlot>,
+    dead_compactors: Vec<Compactor>,
+    pool: Pool,
+    compactor_notices: Vec<(usize, Notice)>,
+    compactor_closed: Vec<CloseReason>,
+    compactor_crashes: u32,
+    notice_loss: f64,
+    notices_lost: u32,
+    /// Queued events other than compactor ticks.
+    busy_events: usize,
+    idle_tail_us: u64,
+    idle_from: Option<Instant>,
+    idle_until: Option<Instant>,
+    /// The second random stream: readers and the damage phase draw from it, so they never
+    /// move the main stream's draws.
+    extra_rng: ChaCha8Rng,
+    readers: Vec<ReaderSlot>,
+    reads: Vec<ReadRecord>,
+    /// When each entry of `notices` was emitted, parallel to it.
+    notice_times: Vec<Instant>,
+    /// What the damage phase did, if it ran.
+    damage: Option<Damage>,
+    /// `SimConfig::damage`.
+    damage_planned: bool,
+}
+
+/// What the damage phase did (see [`Sim::damage_phase`]).
+#[derive(Debug, Clone)]
+pub struct Damage {
+    /// When it happened: the run was quiescent, the compactors stopped.
+    pub at: Instant,
+    /// The object damaged and how; `None` when nothing in `Needed(G)` could be damaged.
+    pub target: Option<(Key, crate::storage_model::DamageKind)>,
+    /// Reads at or above this seq that fail must read `Corrupt`: `q_g` of the largest marker.
+    pub boundary: Seq,
 }
 
 /// Client retry delay: uniform in [1 ms, 50 ms).
@@ -240,10 +393,15 @@ const RESUBMIT_SPREAD_US: u64 = 49_000;
 /// A pause lasts uniformly 5-60 s.
 const PAUSE_MIN_US: u64 = 5_000_000;
 const PAUSE_SPREAD_US: u64 = 55_000_000;
+/// A run that starts more owner slots than this, or queues more events, is a runaway (a
+/// feedback loop of owners, or of timers): it fails invariant 9 at once instead of using memory
+/// until the process dies. Far above any run the sweeps make.
+const MAX_OWNER_SLOTS: usize = 400;
+const MAX_QUEUED_EVENTS: usize = 200_000;
 /// A resumed owner is sent this many ops, 1 ms apart.
 const RESUME_TRAFFIC: u64 = 8;
 
-impl<M: StateMachine> Sim<M> {
+impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
     pub fn new(
         cfg: SimConfig,
         make_machine: impl FnMut(Instant, &mut ChaCha8Rng) -> (M, Vec<Output>) + 'static,
@@ -284,16 +442,23 @@ impl<M: StateMachine> Sim<M> {
             crash_rate: cfg.crash_rate,
             pause_rate: cfg.pause_rate,
             max_resubmits: cfg.max_resubmits,
+            seed: cfg.seed,
+            clock_skew_ms: cfg.faults.clock_skew_ms,
+            client_of_origin: (0..cfg.clients.max(1))
+                .map(|c| (format!("client-{c}"), c))
+                .collect(),
             storage: StorageModel::new(cfg.latency, cfg.faults),
             acks: Vec::new(),
             ack_owners: Vec::new(),
             closed: Vec::new(),
+            close_slots: Vec::new(),
             notices: Vec::new(),
             steps: 0,
             submissions: BTreeMap::new(),
             resubmits_of: BTreeMap::new(),
             next_tag: 0,
             dead: Vec::new(),
+            dead_slots: Vec::new(),
             crashes: 0,
             pauses: 0,
             resubmits: 0,
@@ -306,6 +471,26 @@ impl<M: StateMachine> Sim<M> {
             request_overrides: Vec::new(),
             issued_by_slot: BTreeMap::new(),
             issued_all: BTreeMap::new(),
+            trace_actors: Vec::new(),
+            compactor_setup: cfg.compactors.clone(),
+            compactors: Vec::new(),
+            dead_compactors: Vec::new(),
+            pool: Pool::new(cfg.compactors.memory_bytes),
+            compactor_notices: Vec::new(),
+            compactor_closed: Vec::new(),
+            compactor_crashes: 0,
+            notice_loss: cfg.faults.notice_loss,
+            notices_lost: 0,
+            busy_events: 0,
+            idle_tail_us: cfg.idle_tail_us,
+            idle_from: None,
+            idle_until: None,
+            extra_rng: ChaCha8Rng::seed_from_u64(cfg.seed ^ EXTRA_RNG_SALT),
+            readers: Vec::new(),
+            reads: Vec::new(),
+            notice_times: Vec::new(),
+            damage: None,
+            damage_planned: cfg.damage,
         };
         sim.request_overrides = request_overrides
             .into_iter()
@@ -318,6 +503,9 @@ impl<M: StateMachine> Sim<M> {
             })
             .collect();
         let primary = sim.start_owner_as(Instant(0), StartCause::Initial);
+        for _ in 0..cfg.compactors.count {
+            sim.start_compactor(StartCause::Initial, cfg.compactors.config);
+        }
         let last_at = submissions.iter().map(|s| s.at.0).max().unwrap_or(0);
         for s in submissions {
             if cfg.zombie {
@@ -339,6 +527,15 @@ impl<M: StateMachine> Sim<M> {
             // In the first half of the workload, so that it recovers while clients still send.
             let at = sim.rng.next_u64() % (last_at / 2 + 1);
             sim.schedule(primary, Instant(at), EventKind::StartOwner);
+        }
+        if let Some(config) = cfg.compactors.late {
+            // Drawn only with a late compactor, so other runs keep their random stream.
+            let at = sim.rng.next_u64() % (last_at / 2 + 1);
+            sim.schedule_compactor(Instant(at), EventKind::StartCompactor { config });
+        }
+        for _ in 0..cfg.readers {
+            let at = sim.extra_rng.next_u64() % (last_at + 1);
+            sim.push(0, 0, Instant(at), EventKind::StartReader);
         }
         sim
     }
@@ -383,6 +580,7 @@ impl<M: StateMachine> Sim<M> {
         slot.generation += 1;
         let open = std::mem::take(&mut slot.open);
         self.dead.push(machine);
+        self.dead_slots.push(owner);
         self.crashes += 1;
         self.emit(|| Event::Crashed { owner, forced });
         for tag in open {
@@ -424,6 +622,16 @@ impl<M: StateMachine> Sim<M> {
         &mut self.storage
     }
 
+    /// Completes `request` at once, fault-free, as if `actor` had sent it: it lands in the
+    /// trace, attributed to `actor`, and the invariants judge it like any request. For
+    /// scripted tests that need an object written mid-run by an actor they do not drive.
+    pub fn complete_as(&mut self, actor: Actor, request: StorageRequest) -> StorageResponse {
+        let now = self.now;
+        let resp = self.storage.complete(request, Fault::None, now, now);
+        self.trace_actors.push(actor);
+        resp
+    }
+
     /// The owner's machine, or None once it has crashed.
     pub fn machine(&self, owner: usize) -> Option<&M> {
         self.machines[owner].machine.as_ref()
@@ -437,6 +645,17 @@ impl<M: StateMachine> Sim<M> {
     /// The machines dropped by `crash`, in crash order, as they were when they died.
     pub fn dead_machines(&self) -> &[M] {
         &self.dead
+    }
+
+    /// The slot each of [`Sim::dead_machines`] had, parallel to it. A slot never gets a second
+    /// machine, so a slot names one incarnation.
+    pub fn dead_machine_slots(&self) -> &[usize] {
+        &self.dead_slots
+    }
+
+    /// Who issued each event of [`Sim::trace`], parallel to it.
+    pub fn trace_actors(&self) -> &[Actor] {
+        &self.trace_actors
     }
 
     pub fn acks(&self) -> &[(ClientTag, Outcome, Instant)] {
@@ -466,9 +685,44 @@ impl<M: StateMachine> Sim<M> {
         self.steps
     }
 
-    /// True when nothing is queued.
+    /// The owner slot of each of [`SimReport::closed`], parallel to it.
+    pub fn close_slots(&self) -> &[usize] {
+        &self.close_slots
+    }
+
+    /// `SimConfig::damage`: the run ends with the damage phase.
+    pub(crate) fn damage_planned(&self) -> bool {
+        self.damage_planned
+    }
+
+    /// True when the run is quiet (see [`Sim::advance`]).
     pub(crate) fn is_drained(&self) -> bool {
-        self.queue.is_empty()
+        self.quiet()
+    }
+
+    /// Nothing is left to happen but idle compactors' timers: no request in flight, no owner
+    /// input or timer queued, the pool idle, and every live compactor idle and aware of the
+    /// whole log. Without compactors, the queue is empty.
+    fn quiet(&self) -> bool {
+        if self.busy_events > 0 || self.pool.holder.is_some() || !self.pool.waiting.is_empty() {
+            return false;
+        }
+        let live = || {
+            self.compactors
+                .iter()
+                .filter(|s| !s.closed)
+                .filter_map(|s| s.machine.as_ref())
+        };
+        if live().next().is_none() {
+            return true;
+        }
+        let last = self.storage.last_log_slot(&self.compactor_setup.namespace);
+        live().all(|m| m.phase_name() == "idle" && m.known_tail().0 >= last)
+    }
+
+    /// The time of the earliest queued event.
+    fn next_time(&self) -> Option<Instant> {
+        self.queue.peek().map(|Reverse(q)| q.time)
     }
 
     /// The first violation the monitor reported, if any.
@@ -486,6 +740,21 @@ impl<M: StateMachine> Sim<M> {
             paused_until: s.paused_until,
             live_machine: s.machine.is_some(),
         }
+    }
+
+    /// Owner slot `owner`'s clock now, in Unix milliseconds: true time plus its fixed skew.
+    pub(crate) fn wall_ms(&self, owner: usize) -> u64 {
+        clock_ms(
+            self.seed,
+            Clock::Owner(owner),
+            self.clock_skew_ms,
+            self.now.0,
+        )
+    }
+
+    /// How far slot `owner`'s clock is from true time, in milliseconds.
+    pub(crate) fn clock_skew_of(&self, owner: usize) -> i64 {
+        skew_ms(self.seed, Clock::Owner(owner), self.clock_skew_ms)
     }
 
     /// Every storage request still in the queue, in the order the queue will deliver them.
@@ -532,13 +801,16 @@ impl<M: StateMachine> Sim<M> {
             .collect()
     }
 
-    /// Counts a request just issued by `owner`, then applies the first pending override that
+    /// Counts a request just issued by `actor`, then applies the first pending override that
     /// matches it, if any, to `issued`. The draws are already made: only the outcome changes.
     /// Returns the override's scenario index when it set the fault. A forced
     /// `corrupt_checkpoint` is not yet applied then: [`Self::settle_corrupt`] decides it.
+    ///
+    /// A matcher naming an owner (`req`, or `nth` with an `owner`) matches only that owner's
+    /// requests; `nth` without one counts every owner's and compactor's requests together.
     fn force_request(
         &mut self,
-        owner: usize,
+        actor: Actor,
         req: ReqId,
         request: &StorageRequest,
         issued: &mut Issued,
@@ -548,9 +820,16 @@ impl<M: StateMachine> Sim<M> {
         }
         let class = classify(request_key(request)).0;
         let op = request_op(request);
-        let by_slot = self.issued_by_slot.entry((owner, class, op)).or_insert(0);
-        let nth_slot = *by_slot;
-        *by_slot += 1;
+        let owner = match actor {
+            Actor::Owner(o) => Some(o),
+            Actor::Compactor(_) | Actor::Reader(_) => None,
+        };
+        let nth_slot = owner.map(|o| {
+            let by_slot = self.issued_by_slot.entry((o, class, op)).or_insert(0);
+            let n = *by_slot;
+            *by_slot += 1;
+            n
+        });
         let all = self.issued_all.entry((class, op)).or_insert(0);
         let nth_all = *all;
         *all += 1;
@@ -562,7 +841,7 @@ impl<M: StateMachine> Sim<M> {
                     RequestMatch::Req {
                         owner: want_owner,
                         req: want_req,
-                    } => (want_owner, want_req) == (owner, req.0),
+                    } => (Some(want_owner), want_req) == (owner, req.0),
                     RequestMatch::Nth {
                         owner: slot,
                         class: c,
@@ -571,7 +850,7 @@ impl<M: StateMachine> Sim<M> {
                     } => {
                         (c, p) == (class, op)
                             && match slot {
-                                Some(s) => s == owner && nth == nth_slot,
+                                Some(s) => owner == Some(s) && Some(nth) == nth_slot,
                                 None => nth == nth_all,
                             }
                     }
@@ -672,28 +951,81 @@ impl<M: StateMachine> Sim<M> {
 
     /// The only way an event is recorded; does nothing, and builds nothing, when off.
     fn emit(&mut self, e: impl FnOnce() -> Event) {
-        if self.recording {
+        self.emit_if(e, true);
+    }
+
+    /// [`Self::emit`], only when `on`.
+    fn emit_if(&mut self, e: impl FnOnce() -> Event, on: bool) {
+        if self.recording && on {
             self.events.push(e());
         }
     }
 
-    /// Processes the earliest event. Returns false when the queue is empty.
-    fn step(&mut self) -> bool {
-        let Some(Reverse(ev)) = self.queue.pop() else {
-            return false;
-        };
+    /// Processes the earliest event. Returns `None` when the queue is empty, else whether
+    /// the event was addressed to a compactor.
+    fn step(&mut self) -> Option<Addressee> {
+        let Reverse(ev) = self.queue.pop()?;
+        if !ev.kind.is_compactor_tick() {
+            self.busy_events -= 1;
+        }
+        let addressee = ev.kind.addressee();
         self.now = self.now.max(ev.time);
         self.steps += 1;
         self.dispatch(ev);
-        true
+        Some(addressee)
     }
 
-    /// Takes one step, then crashes and pauses owners at their rates. Returns false, doing
-    /// nothing, once the queue is empty, the step cap is reached or the monitor has reported
-    /// a violation.
+    /// Takes one step, then, after a step of an owner (or a client), crashes and pauses owners at
+    /// their rates, or, after a compactor's step, crashes a compactor at the crash rate; so
+    /// compactor activity does not change how often owners crash or pause. Returns false, doing
+    /// nothing, once the run is quiet (nothing left but idle compactors' timers, see
+    /// [`Sim::is_drained`]; after the idle tail, the first time), the step cap is reached or the
+    /// monitor has reported a violation.
     pub fn advance(&mut self) -> bool {
-        if self.violation.is_some() || self.steps >= self.max_steps || !self.step() {
+        if self.violation.is_some() || self.steps >= self.max_steps {
             return false;
+        }
+        if self.quiet() {
+            if self.idle_tail_us > 0 && self.idle_from.is_none() {
+                self.idle_from = Some(self.now);
+                self.idle_until = Some(Instant(self.now.0.saturating_add(self.idle_tail_us)));
+            }
+            match self.idle_until {
+                Some(until) if self.next_time().is_some_and(|t| t <= until) => {}
+                Some(until) => {
+                    self.now = self.now.max(until);
+                    self.idle_until = None;
+                    return false;
+                }
+                None => return false,
+            }
+        }
+        let Some(addressee) = self.step() else {
+            return false;
+        };
+        if self.machines.len() > MAX_OWNER_SLOTS
+            || self.compactors.len() > MAX_OWNER_SLOTS
+            || self.queue.len() > MAX_QUEUED_EVENTS
+        {
+            let detail = format!(
+                "runaway: {} owner slots, {} compactor slots, {} queued events",
+                self.machines.len(),
+                self.compactors.len(),
+                self.queue.len()
+            );
+            self.observe(Err(InvariantViolation { id: 9, detail }));
+            return false;
+        }
+        match addressee {
+            Addressee::Compactor => {
+                if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
+                    self.crash_and_restart_compactor();
+                }
+                return true;
+            }
+            // Readers draw nothing from the main stream.
+            Addressee::Reader => return true,
+            Addressee::Owner => {}
         }
         // No draw when a fault is off, so runs without it keep their random stream.
         if self.crash_rate > 0.0 && unit(&mut self.rng) < self.crash_rate {
@@ -720,12 +1052,17 @@ impl<M: StateMachine> Sim<M> {
             notices: self.notices.clone(),
             trace_len: self.storage.trace().len(),
             fault_counts: self.storage.fault_counts(),
-            hit_step_cap: self.violation.is_none() && !self.queue.is_empty(),
+            hit_step_cap: self.violation.is_none() && !self.quiet(),
             crashes: self.crashes,
             pauses: self.pauses,
             resubmits: self.resubmits,
             lost: self.lost.clone(),
             violation: self.violation.clone(),
+            compactor_notices: self.compactor_notices.clone(),
+            compactor_closed: self.compactor_closed.clone(),
+            compactor_crashes: self.compactor_crashes,
+            notices_lost: self.notices_lost,
+            idle_from: self.idle_from,
         }
     }
 
@@ -786,13 +1123,19 @@ impl<M: StateMachine> Sim<M> {
         for i in 0..RESUME_TRAFFIC {
             let tag = tags[(self.rng.next_u64() % tags.len() as u64) as usize];
             let mut op = self.submissions[&tag].clone();
+            let at = Instant(self.now.0 + 1_000 * (i + 1));
             if i % 2 == 1 {
-                // A fresh op (new op_id), which the resumed owner can only answer by writing.
-                self.rng.fill_bytes(&mut op.op_id.0);
+                // A fresh op (new op_id), which the resumed owner can only answer by writing:
+                // stamped by its client's clock when it is sent, so it is neither expired nor
+                // from the future.
+                let mut fresh = [0u8; 16];
+                self.rng.fill_bytes(&mut fresh);
+                let client = self.client_of_origin.get(&op.origin).copied().unwrap_or(0);
+                let ms = clock_ms(self.seed, Clock::Client(client), self.clock_skew_ms, at.0);
+                op.op_id = OpId::new(ms, fresh[6..].try_into().expect("10 bytes"));
             }
             let new_tag = ClientTag(self.next_tag);
             self.resubmit_tags.insert(new_tag);
-            let at = Instant(self.now.0 + 1_000 * (i + 1));
             self.submit(owner, at, new_tag, op);
         }
     }
@@ -895,49 +1238,68 @@ impl<M: StateMachine> Sim<M> {
             } => {
                 // The storage effect happens whether or not the requester is still alive.
                 self.machines[owner].inflight = self.machines[owner].inflight.saturating_sub(1);
-                let corrupt = match (&request, forced, fault) {
-                    (
-                        StorageRequest::PutIfAbsent { bytes, .. },
-                        Some(index),
-                        Fault::CorruptCheckpoint { .. },
-                    ) => Some((index, bytes.is_empty())),
-                    _ => None,
-                };
-                let damaged_before = self.storage.fault_counts().corrupt_checkpoint;
-                let created = match &request {
-                    StorageRequest::PutIfAbsent { key, .. } if !self.storage.contains(key) => {
-                        Some(key.clone())
-                    }
-                    _ => None,
-                };
-                let reply_key = self
-                    .recording
-                    .then(|| request_key(&request).as_str().to_owned());
-                let resp = self.storage.complete(request, fault, start, now);
-                let created = created.filter(|k| self.storage.contains(k));
-                let damaged = self.storage.fault_counts().corrupt_checkpoint > damaged_before;
                 let delivered = current(self);
-                self.emit(|| Event::Reply {
-                    owner,
-                    req: req.0,
-                    key: reply_key.unwrap_or_default(),
-                    result: reply_result(&resp, fault),
-                    created: created.is_some(),
+                let resp = self.complete_request(
+                    Actor::Owner(owner),
+                    req,
+                    request,
+                    fault,
+                    start,
+                    forced,
                     delivered,
-                });
-                if let Some(key) = created {
-                    if let Some(m) = self.monitor.as_mut() {
-                        let r = m.on_landed(&key, &self.storage, start, now);
-                        self.observe(r);
-                    }
-                }
-                if let Some((index, empty)) = corrupt {
-                    self.settle_corrupt(index, damaged, empty);
-                }
+                );
                 if !delivered {
                     return;
                 }
                 (owner, Input::Storage { req, resp })
+            }
+            EventKind::CompactorStorageDone {
+                compactor,
+                req,
+                request,
+                fault,
+                start,
+                forced,
+            } => {
+                let slot = &mut self.compactors[compactor];
+                slot.inflight = slot.inflight.saturating_sub(1);
+                let delivered = slot.machine.is_some();
+                let resp = self.complete_request(
+                    Actor::Compactor(compactor),
+                    req,
+                    request,
+                    fault,
+                    start,
+                    forced,
+                    delivered,
+                );
+                self.feed_compactor(compactor, CompactorInput::Storage { req, resp });
+                return;
+            }
+            EventKind::CompactorTick { compactor } => {
+                self.feed_compactor(compactor, CompactorInput::Tick);
+                return;
+            }
+            EventKind::StartCompactor { config } => {
+                self.start_compactor(StartCause::Late, config);
+                return;
+            }
+            EventKind::ToCompactor { compactor, input } => {
+                self.feed_compactor(compactor, input);
+                return;
+            }
+            EventKind::StartReader => {
+                self.start_reader(None);
+                return;
+            }
+            EventKind::ReaderStorageDone {
+                reader,
+                request,
+                fault,
+                start,
+            } => {
+                self.reader_storage_done(reader, request, fault, start);
+                return;
             }
             EventKind::Tick => {
                 let delivered = current(self);
@@ -992,9 +1354,18 @@ impl<M: StateMachine> Sim<M> {
             self.schedule(owner, until, EventKind::Deliver(input));
             return;
         }
+        // A submit or a timer is when an owner would read its clock: it learns the wall time
+        // first, from a clock that is off by this owner's skew.
+        let wall =
+            (matches!(input, Input::Submit { .. } | Input::Tick)).then(|| Input::WallClock {
+                unix_ms: self.wall_ms(owner),
+            });
         let Some(machine) = self.machines[owner].machine.as_mut() else {
             return;
         };
+        if let Some(wall) = wall {
+            machine.handle(wall, now);
+        }
         machine.handle(input, now);
         let mut outs = Vec::new();
         while let Some(out) = machine.poll() {
@@ -1003,31 +1374,103 @@ impl<M: StateMachine> Sim<M> {
         self.process_outputs(owner, outs);
     }
 
+    /// Applies a completed request to storage (whether or not its requester is still alive),
+    /// records who issued it, reports the reply and what landed, and returns the response.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_request(
+        &mut self,
+        actor: Actor,
+        req: ReqId,
+        request: StorageRequest,
+        fault: Fault,
+        start: Instant,
+        forced: Option<usize>,
+        delivered: bool,
+    ) -> StorageResponse {
+        let now = self.now;
+        let corrupt = match (&request, forced, fault) {
+            (
+                StorageRequest::PutIfAbsent { bytes, .. },
+                Some(index),
+                Fault::CorruptCheckpoint { .. },
+            ) => Some((index, bytes.is_empty())),
+            _ => None,
+        };
+        let damaged_before = self.storage.fault_counts().corrupt_checkpoint;
+        let created = match &request {
+            StorageRequest::PutIfAbsent { key, .. } if !self.storage.contains(key) => {
+                Some(key.clone())
+            }
+            _ => None,
+        };
+        let reply_key = self
+            .recording
+            .then(|| request_key(&request).as_str().to_owned());
+        let resp = self.storage.complete(request, fault, start, now);
+        self.trace_actors.push(actor);
+        let created = created.filter(|k| self.storage.contains(k));
+        let damaged = self.storage.fault_counts().corrupt_checkpoint > damaged_before;
+        // Readers are not on the page: no event.
+        let on_page = !matches!(actor, Actor::Reader(_));
+        self.emit_if(
+            || {
+                let (key, result, created) = (
+                    reply_key.unwrap_or_default(),
+                    reply_result(&resp, fault),
+                    created.is_some(),
+                );
+                match actor {
+                    Actor::Owner(owner) => Event::Reply {
+                        owner,
+                        req: req.0,
+                        key,
+                        result,
+                        created,
+                        delivered,
+                    },
+                    Actor::Compactor(compactor) => Event::CompactorReply {
+                        compactor,
+                        req: req.0,
+                        key,
+                        result,
+                        created,
+                        delivered,
+                    },
+                    Actor::Reader(_) => unreachable!("readers are not on the page"),
+                }
+            },
+            on_page,
+        );
+        if let Some(key) = created {
+            if let Some(m) = self.monitor.as_mut() {
+                let r = m.on_landed(&key, &self.storage, start, now);
+                self.observe(r);
+            }
+        }
+        if let Some((index, empty)) = corrupt {
+            self.settle_corrupt(index, damaged, empty);
+        }
+        resp
+    }
+
     fn process_outputs(&mut self, owner: usize, outputs: Vec<Output>) {
         for out in outputs {
             match out {
                 Output::Storage { req, request } => {
                     let mut issued = self.storage.issue(&mut self.rng, &request);
-                    let forced = self.force_request(owner, req, &request, &mut issued);
+                    let forced =
+                        self.force_request(Actor::Owner(owner), req, &request, &mut issued);
                     let at = Instant(self.now.0 + issued.latency_us);
                     self.machines[owner].inflight += 1;
                     self.emit(|| {
-                        let key = request_key(&request);
-                        let (class, number) = classify(key);
-                        let (op, bytes) = match &request {
-                            StorageRequest::PutIfAbsent { bytes, .. } => {
-                                (ReqOp::Put, u32::try_from(bytes.len()).unwrap_or(u32::MAX))
-                            }
-                            StorageRequest::Get { .. } => (ReqOp::Get, 0),
-                            StorageRequest::List { .. } => (ReqOp::List, 0),
-                        };
+                        let (op, class, number, key, bytes) = request_summary(&request);
                         Event::RequestSent {
                             owner,
                             req: req.0,
                             op,
                             class,
                             number,
-                            key: key.as_str().to_owned(),
+                            key,
                             bytes,
                             due_us: at.0,
                             planned_fault: FaultName::from(issued.fault),
@@ -1056,7 +1499,11 @@ impl<M: StateMachine> Sim<M> {
                 Output::Ack { tag, outcome } => {
                     self.machines[owner].open.remove(&tag);
                     if let Some(m) = self.monitor.as_mut() {
-                        let r = m.on_ack(&self.submissions[&tag], &outcome);
+                        let cutoff = self.machines[owner]
+                            .machine
+                            .as_ref()
+                            .map_or(0, StateMachine::frozen_cutoff_ms);
+                        let r = m.on_ack(&self.submissions[&tag], &outcome, cutoff);
                         self.observe(r);
                     }
                     let retry = matches!(outcome, Outcome::Unknown | Outcome::NotCommitted);
@@ -1067,6 +1514,7 @@ impl<M: StateMachine> Sim<M> {
                             Outcome::Conflict { .. } => (AckOutcome::Conflict, None),
                             Outcome::NotCommitted => (AckOutcome::NotCommitted, None),
                             Outcome::Unknown => (AckOutcome::Unknown, None),
+                            Outcome::Expired => (AckOutcome::Expired, None),
                         };
                         Event::Acked {
                             owner,
@@ -1086,35 +1534,50 @@ impl<M: StateMachine> Sim<M> {
                     self.machines[owner].closed = true;
                     self.emit(|| Event::Closed {
                         owner,
-                        reason: match &reason {
-                            CloseReason::Fenced => "fenced".to_owned(),
-                            CloseReason::Corrupt(why) => format!("corrupt: {why}"),
-                            CloseReason::StoragePermanent(why) => {
-                                format!("storage_permanent: {why}")
-                            }
-                        },
+                        reason: close_reason(&reason),
                     });
                     self.closed.push(reason);
+                    self.close_slots.push(owner);
                 }
                 Output::WakeAt(t) => self.schedule(owner, t.max(self.now), EventKind::Tick),
+                Output::Committed { segment, bytes } => {
+                    self.notify_compactors(owner, segment.0, &bytes);
+                }
                 Output::Notice(n) => {
-                    self.emit(|| match &n {
-                        Notice::CheckpointSkipped { segment, reason } => Event::CheckpointSkipped {
+                    // Only a compactor emits `CompactorReloaded`; see `process_compactor_outputs`.
+                    if let Notice::CheckpointSkipped {
+                        segment, reason, ..
+                    } = &n
+                    {
+                        self.emit(|| Event::CheckpointSkipped {
                             owner,
                             segment: segment.0,
                             reason: reason.clone(),
-                        },
-                    });
+                        });
+                    }
                     self.notices.push((owner, n));
+                    self.notice_times.push(self.now);
                 }
             }
         }
     }
 
     fn schedule(&mut self, owner: usize, time: Instant, kind: EventKind) {
+        let generation = self.machines[owner].generation;
+        self.push(owner, generation, time, kind);
+    }
+
+    /// Queues an event addressed to a compactor; its slot is in `kind`.
+    fn schedule_compactor(&mut self, time: Instant, kind: EventKind) {
+        self.push(0, 0, time, kind);
+    }
+
+    fn push(&mut self, owner: usize, generation: u32, time: Instant, kind: EventKind) {
         let seq = self.next_seq;
         self.next_seq += 1;
-        let generation = self.machines[owner].generation;
+        if !kind.is_compactor_tick() {
+            self.busy_events += 1;
+        }
         self.queue.push(Reverse(Queued {
             time,
             seq,
@@ -1125,10 +1588,41 @@ impl<M: StateMachine> Sim<M> {
     }
 }
 
+/// How a close reason reads in events: `fenced`, `corrupt: <why>`, `storage_permanent: <why>`,
+/// `history_trimmed` or `invalid_config: <why>`.
+fn close_reason(reason: &CloseReason) -> String {
+    match reason {
+        CloseReason::Fenced => "fenced".to_owned(),
+        CloseReason::Corrupt(why) => format!("corrupt: {why}"),
+        CloseReason::StoragePermanent(why) => format!("storage_permanent: {why}"),
+        CloseReason::HistoryTrimmed => "history_trimmed".to_owned(),
+        CloseReason::InvalidConfig(why) => format!("invalid_config: {why}"),
+    }
+}
+
+/// A request as `request_sent` describes it: op, key class and number, key, payload size.
+fn request_summary(request: &StorageRequest) -> (ReqOp, KeyClass, Option<u64>, String, u32) {
+    let key = request_key(request);
+    let (class, number) = classify(key);
+    let bytes = match request {
+        StorageRequest::PutIfAbsent { bytes, .. } => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        _ => 0,
+    };
+    (
+        request_op(request),
+        class,
+        number,
+        key.as_str().to_owned(),
+        bytes,
+    )
+}
+
 /// The key a request names: a list's prefix stands in for it.
 pub(crate) fn request_key(request: &StorageRequest) -> &Key {
     match request {
-        StorageRequest::PutIfAbsent { key, .. } | StorageRequest::Get { key, .. } => key,
+        StorageRequest::PutIfAbsent { key, .. }
+        | StorageRequest::Get { key, .. }
+        | StorageRequest::Delete { key } => key,
         StorageRequest::List { prefix } => prefix,
     }
 }
@@ -1139,6 +1633,7 @@ pub(crate) fn request_op(request: &StorageRequest) -> ReqOp {
         StorageRequest::PutIfAbsent { .. } => ReqOp::Put,
         StorageRequest::Get { .. } => ReqOp::Get,
         StorageRequest::List { .. } => ReqOp::List,
+        StorageRequest::Delete { .. } => ReqOp::Delete,
     }
 }
 
@@ -1150,6 +1645,10 @@ fn forced_outcome(
     class: KeyClass,
     base_latency_us: u64,
 ) -> Result<(Fault, u64), String> {
+    let ambiguous_ok = matches!(
+        request,
+        StorageRequest::PutIfAbsent { .. } | StorageRequest::Delete { .. }
+    );
     let is_put = matches!(request, StorageRequest::PutIfAbsent { .. });
     let fault = match *force {
         ForcedFault::None => Fault::None,
@@ -1157,11 +1656,11 @@ fn forced_outcome(
         ForcedFault::Stall { stall_us } => {
             return Ok((Fault::Stall, base_latency_us.saturating_add(stall_us)));
         }
-        ForcedFault::LandsButAmbiguous if is_put => Fault::PutLandsButAmbiguous,
-        ForcedFault::AmbiguousNotLanded if is_put => Fault::PutAmbiguousNotLanded,
+        ForcedFault::LandsButAmbiguous if ambiguous_ok => Fault::LandsButAmbiguous,
+        ForcedFault::AmbiguousNotLanded if ambiguous_ok => Fault::AmbiguousNotLanded,
         ForcedFault::LandsButAmbiguous | ForcedFault::AmbiguousNotLanded => {
             return Err(format!(
-                "an ambiguous put cannot be forced on a {}",
+                "an ambiguous outcome cannot be forced on a {}",
                 op_name(request)
             ));
         }
@@ -1184,6 +1683,7 @@ fn op_name(request: &StorageRequest) -> &'static str {
         ReqOp::Put => "put",
         ReqOp::Get => "get",
         ReqOp::List => "list",
+        ReqOp::Delete => "delete",
     }
 }
 
@@ -1213,8 +1713,9 @@ fn reply_result(resp: &StorageResponse, fault: Fault) -> ReplyResult {
     match resp {
         StorageResponse::Put(Ok(PutOutcome::Created)) => ReplyResult::Created,
         StorageResponse::Put(Ok(PutOutcome::AlreadyExists)) => ReplyResult::AlreadyExists,
-        StorageResponse::Put(Err(StorageError::Ambiguous)) => ReplyResult::Ambiguous {
-            landed: fault == Fault::PutLandsButAmbiguous,
+        StorageResponse::Put(Err(StorageError::Ambiguous))
+        | StorageResponse::Delete(Err(StorageError::Ambiguous)) => ReplyResult::Ambiguous {
+            landed: fault == Fault::LandsButAmbiguous,
         },
         StorageResponse::Get(Ok(Some(b))) => ReplyResult::Found {
             bytes: u32::try_from(b.len()).unwrap_or(u32::MAX),
@@ -1223,8 +1724,10 @@ fn reply_result(resp: &StorageResponse, fault: Fault) -> ReplyResult {
         StorageResponse::List(Ok(keys)) => ReplyResult::Listed {
             keys: keys.iter().map(|k| k.as_str().to_owned()).collect(),
         },
+        StorageResponse::Delete(Ok(())) => ReplyResult::Deleted,
         // The model injects no permanent errors.
-        StorageResponse::Put(Err(_))
+        StorageResponse::Delete(Err(_))
+        | StorageResponse::Put(Err(_))
         | StorageResponse::Get(Err(_))
         | StorageResponse::List(Err(_)) => ReplyResult::Transient,
     }

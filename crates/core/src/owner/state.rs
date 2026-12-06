@@ -1,9 +1,13 @@
 //! The owner's phases and the bookkeeping each one carries.
 //!
-//! Recovery walks `ClaimEpoch -> LoadCheckpoint -> ProbeTail -> WriteFence -> Serving`; any phase
-//! may end in `Closed`, which is terminal. Entering a phase forgets every outstanding request and
+//! Recovery walks `ClaimEpoch -> LoadCheckpoint -> ProbeTail -> WriteFence -> CheckFence ->
+//! Serving`, and `CheckFence` may restart it at `LoadCheckpoint` (T27), as may `CheckTrim`
+//! (entered from `ProbeTail` or `WriteFence` on a replay failure, T28, or from
+//! `LoadCheckpoint` when no checkpoint at or above the restart floor loads, T29); any phase may
+//! end in `Closed`, which is terminal. Entering a phase forgets every outstanding request and
 //! retry timer of the previous one, so a late response to an abandoned request is ignored.
 use crate::storage::StorageRequest;
+use crate::tail::TailReader;
 use crate::types::*;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +20,18 @@ pub(crate) enum Phase {
     /// ones and finally to an empty index.
     LoadCheckpoint(LoadState),
     /// S3: windowed parallel Gets of the log tail, replayed in slot order.
-    ProbeTail(ProbeState),
+    ProbeTail(TailReader),
     /// S4: put our empty fence segment at the next slot.
     WriteFence(FenceState),
+    /// The fence witness: our fence landed; list `trim/` before applying it. A history marker
+    /// whose floor is above the fence's slot means the slot was deleted history and the fence
+    /// sits in a hole (spec section 3.6.7): recovery restarts (T27).
+    CheckFence(FenceState),
+    /// The failure witness: recovery met a failure that would close it `Corrupt`; list `trim/`
+    /// first. A history marker whose floor is above the suspect slot means the failure is in
+    /// deliberately deleted history, so recovery restarts (T28, or T29 when no checkpoint at or
+    /// above the restart floor loaded); otherwise it is damage, and the owner closes.
+    CheckTrim(TrimCheck),
     /// S5-S8: group commit (see `commit`).
     Serving(Box<ServingState>),
     Closed,
@@ -31,17 +44,29 @@ impl Phase {
             Phase::LoadCheckpoint(_) => "load_checkpoint",
             Phase::ProbeTail(_) => "probe_tail",
             Phase::WriteFence(_) => "write_fence",
+            Phase::CheckFence(_) => "check_fence",
+            Phase::CheckTrim(_) => "check_trim",
             Phase::Serving(_) => "serving",
             Phase::Closed => "closed",
         }
     }
 }
 
-/// S2 bookkeeping: the listed checkpoints not yet tried.
+/// S2 bookkeeping: the listed checkpoints not yet tried, and what the attempt saw.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LoadState {
     /// Ascending, so `pop` yields the newest.
-    pub(crate) remaining: Vec<SegNo>,
+    pub(crate) remaining: Vec<(SegNo, Seq)>,
+    /// The checkpoints this attempt is loading from (after the restart floor's filter).
+    pub(crate) used: Vec<(SegNo, Seq)>,
+    /// One of them was listed but missing when fetched: before giving up on the set, `ckpt/`
+    /// is listed again (ruling R54).
+    pub(crate) missing: bool,
+    /// The union of every listing this attempt saw (after the restart floor's filter): a
+    /// re-list that adds no key to it is stable (ruling R78).
+    pub(crate) seen: BTreeSet<(SegNo, Seq)>,
+    /// `ckpt/` re-lists sent so far; every one after the first waits a backoff.
+    pub(crate) relists: u32,
 }
 
 /// What an outstanding storage request is for.
@@ -51,8 +76,11 @@ pub(crate) enum Purpose {
     PutEpoch(Epoch),
     /// Resolves an `Ambiguous` epoch claim.
     GetEpoch(Epoch),
+    /// Reads the newest listed epoch's record before claiming the next one, to check the
+    /// namespace's `log_retention`.
+    GetPredecessor(Epoch),
     ListCheckpoints,
-    GetCheckpoint(SegNo),
+    GetCheckpoint(SegNo, Seq),
     Probe(SegNo),
     /// A segment put at a slot: the fence during recovery, a batch while serving.
     PutSegment(SegNo),
@@ -60,9 +88,25 @@ pub(crate) enum Purpose {
     PutBlob([u8; 32]),
     /// The slot rule's Get after a non-`Created` segment put.
     GetSlot(SegNo),
-    /// The checkpointer's put of `ckpt/<s>`, and the Get that settles it.
-    PutCkpt(SegNo),
-    VerifyCkpt(SegNo),
+    /// The fence witness's List of `trim/`.
+    ListWitness,
+    /// The failure witness's List of `trim/`.
+    ListTrim,
+}
+
+/// A failure met in recovery, while the failure witness's `trim/` List runs.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TrimCheck {
+    /// The slot the failure suspects: for a `prev_hash` break between `t - 1` and `t`, `t - 1`;
+    /// for a segment that fails its own checks, its slot; after no checkpoint at or above the
+    /// restart floor loaded, that floor.
+    pub(crate) suspect: SegNo,
+    /// The close if no history marker's floor is above `suspect`, and how it is counted (T6
+    /// from the tail probe, T24 otherwise).
+    pub(crate) reason: String,
+    pub(crate) close_as: crate::coverage::Transition,
+    /// How a restart is counted: T28 for a replay failure, T29 for the floor check.
+    pub(crate) restart_as: crate::coverage::Transition,
 }
 
 /// A request to (re)issue once `due` has passed.
@@ -71,68 +115,6 @@ pub(crate) struct Timer {
     pub(crate) due: Instant,
     pub(crate) purpose: Purpose,
     pub(crate) request: StorageRequest,
-}
-
-/// Retry delay: starts at `backoff_initial_us`, doubles up to `backoff_max_us`, and resets on
-/// progress (a phase change, a replayed probe slot, a committed batch or an absorbed
-/// predecessor segment), never merely on a successful response. One value is shared: at most
-/// one segment put is being resolved at a time, and blob retries precede it.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Backoff {
-    next_us: Option<u64>,
-}
-
-impl Backoff {
-    pub(crate) fn new() -> Self {
-        Backoff { next_us: None }
-    }
-    pub(crate) fn next(&mut self, cfg: &OwnerConfig) -> u64 {
-        let d = self
-            .next_us
-            .unwrap_or(cfg.backoff_initial_us)
-            .min(cfg.backoff_max_us)
-            // A zero delay would double to zero forever: treat 0 as 1 us.
-            .max(1);
-        self.next_us = Some(d.saturating_mul(2).min(cfg.backoff_max_us));
-        d
-    }
-    pub(crate) fn reset(&mut self) {
-        self.next_us = None;
-    }
-}
-
-/// The tail probe. Slots are segment numbers; `next_replay` (owned by the index, as
-/// `last_segment + 1`) is the only slot that may be replayed next.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ProbeState {
-    /// Lowest slot never issued.
-    pub(crate) next_issue: u64,
-    /// Issued with no usable result yet, including slots waiting on a retry timer.
-    pub(crate) outstanding: BTreeSet<u64>,
-    /// Slots whose bytes arrived but were dropped to stay within `probe_bytes`.
-    pub(crate) refetch: BTreeSet<u64>,
-    /// Fetched, not yet replayed. Never contains `next_replay`.
-    pub(crate) buffer: BTreeMap<u64, Bytes>,
-    pub(crate) buffered_bytes: u64,
-    /// Largest segment seen so far: the per-Get reservation against `probe_bytes`. `None`
-    /// until the first segment arrives, so only `next_replay` is fetched until then.
-    pub(crate) largest_seen: Option<u64>,
-    /// Lowest slot that returned `None`. Nothing at or above it is issued or replayed.
-    pub(crate) first_none: Option<u64>,
-}
-
-impl ProbeState {
-    pub(crate) fn new(first_slot: u64) -> Self {
-        ProbeState {
-            next_issue: first_slot,
-            outstanding: BTreeSet::new(),
-            refetch: BTreeSet::new(),
-            buffer: BTreeMap::new(),
-            buffered_bytes: 0,
-            largest_seen: None,
-            first_none: None,
-        }
-    }
 }
 
 /// A frozen segment put: the bytes never change once first issued, and retries resend them.
@@ -188,6 +170,20 @@ pub(crate) struct BatchOp {
     pub(crate) verdict: Verdict,
 }
 
+/// What adaptive group commit remembers. Integers only, so the owner stays `Hash` and `Eq`.
+/// Each field is touched only when its knob is set, so with both off it never changes.
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Pacing {
+    /// When the last segment froze; kept only with `max_put_rate`.
+    pub(crate) last_freeze: Option<Instant>,
+    /// The previous `Submit`'s arrival; kept only with `target_ops_per_segment`.
+    pub(crate) last_arrival: Option<Instant>,
+    /// An exponentially weighted mean (new weight 1/16) of the gap between arrivals, in
+    /// nanoseconds; `None` until two arrivals have been seen. Averaging gaps, not rates, keeps
+    /// the estimate unbiased for irregular arrivals.
+    pub(crate) gap_ns: Option<u64>,
+}
+
 /// The batch accepting ops. Seqs are provisional here; they are assigned when it is frozen.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Batch {
@@ -230,21 +226,4 @@ pub(crate) struct FrozenPut {
     pub(crate) bytes: Bytes,
     pub(crate) hash: [u8; 32],
     pub(crate) filled: Segment,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zero_initial_backoff_still_grows() {
-        let cfg = OwnerConfig {
-            backoff_initial_us: 0,
-            backoff_max_us: 8,
-            ..OwnerConfig::default()
-        };
-        let mut b = Backoff::new();
-        let got: Vec<u64> = (0..6).map(|_| b.next(&cfg)).collect();
-        assert_eq!(got, vec![1, 2, 4, 8, 8, 8]);
-    }
 }

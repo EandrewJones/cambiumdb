@@ -49,16 +49,18 @@ fn sweep(n: u64, zombie: bool, faults: FaultProfile) -> Coverage {
     total.into_inner().unwrap()
 }
 
-/// The same gate as CI's three `run` sweeps, over the same seeds. 30000 seeds take minutes in a
+/// The same gate as CI's five `run` sweeps, over the same seeds. 50000 seeds take minutes in a
 /// debug build, so it is ignored there: `cargo test --release -p cambiumdb-sim --test
 /// coverage_test -- --ignored`.
 #[test]
-#[ignore = "30000 seeds; CI's sweeps apply the same gate"]
+#[ignore = "50000 seeds; CI's sweeps apply the same gate"]
 fn sweep_reaches_every_expected_item() {
     for (zombie, faults) in [
         (false, FaultProfile::Standard),
         (true, FaultProfile::Standard),
         (false, FaultProfile::CheckpointDamage),
+        (false, FaultProfile::Trim),
+        (true, FaultProfile::Trim),
     ] {
         let cov = sweep(GATE_MIN_SEEDS, zombie, faults);
         let missing = gate(&cov, zombie, faults);
@@ -77,7 +79,11 @@ fn sweep_reaches_every_expected_item() {
 #[test]
 fn unreachable_items_have_reasons() {
     for zombie in [false, true] {
-        for faults in [FaultProfile::Standard, FaultProfile::CheckpointDamage] {
+        for faults in [
+            FaultProfile::Standard,
+            FaultProfile::CheckpointDamage,
+            FaultProfile::Trim,
+        ] {
             let mut seen = BTreeSet::new();
             for (item, reason) in unreachable(zombie, faults) {
                 assert!(!reason.trim().is_empty(), "{item} has no reason");

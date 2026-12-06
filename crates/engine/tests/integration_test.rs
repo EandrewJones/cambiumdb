@@ -78,7 +78,7 @@ fn put(origin: &str, path: &str, content: &'static [u8]) -> OpBuilder {
 /// Commit a multi-path op, drop the engine, then recover with a new one over the same storage:
 /// content, versions and the committed outcome must all survive.
 async fn commit_and_recover(storage: Arc<dyn Storage>) {
-    let engine = Engine::new(storage.clone(), OwnerConfig::default());
+    let engine = Engine::new(storage.clone());
     let ns = engine.open("e2e").await.unwrap();
     let op =
         put("t", "a.txt", b"alpha").put("dir/b.txt", Bytes::from_static(b"beta"), Metadata::new());
@@ -90,7 +90,7 @@ async fn commit_and_recover(storage: Arc<dyn Storage>) {
     drop(ns);
     drop(engine);
 
-    let engine = Engine::new(storage, OwnerConfig::default());
+    let engine = Engine::new(storage);
     let ns = engine.open("e2e").await.unwrap();
     let value = ns.read("dir/b.txt").await.unwrap().unwrap();
     assert_eq!(value.content, "beta");
@@ -119,7 +119,7 @@ async fn localfs_end_to_end_commit_and_recover() {
 /// Sizes around the 16 KiB inline threshold (0 is valid) round-trip, before and after recovery.
 async fn threshold_round_trip(storage: Arc<dyn Storage>, label: &str) {
     let sizes = [0usize, 16384, 16385];
-    let engine = Engine::new(storage.clone(), OwnerConfig::default());
+    let engine = Engine::new(storage.clone());
     let ns = engine.open("thresh").await.unwrap();
     for n in sizes {
         let content = Bytes::from(vec![n as u8 ^ 0x5a; n]);
@@ -132,7 +132,7 @@ async fn threshold_round_trip(storage: Arc<dyn Storage>, label: &str) {
     }
     drop(ns);
     drop(engine);
-    let engine = Engine::new(storage, OwnerConfig::default());
+    let engine = Engine::new(storage);
     let ns = engine.open("thresh").await.unwrap();
     for n in sizes {
         let value = ns.read(&format!("f{n}")).await.unwrap().unwrap();
@@ -189,6 +189,10 @@ async fn demo_bench_runs_on_memory() {
             "1",
             "--window-ms",
             "5",
+            "--checkpoint-ratio",
+            "0.5",
+            "--checkpoint-max-segments",
+            "50",
         ],
         &mut out,
     )
@@ -243,11 +247,13 @@ async fn cold_start_reports_phase_split_and_median() {
         .map(str::trim)
         .skip(1)
         .collect();
-    assert_eq!(cells.len(), 6, "{median}");
-    for c in cells {
+    assert_eq!(cells.len(), 8, "{median}");
+    // check_trim (the 7th column) is empty: no open here meets a replay failure.
+    assert_eq!(cells[6], "-", "{median}");
+    for (i, c) in cells.into_iter().enumerate().filter(|(i, _)| *i != 6) {
         assert!(
             c.parse::<f64>().is_ok(),
-            "non-numeric cell {c:?} in {median}"
+            "non-numeric cell {i} {c:?} in {median}"
         );
     }
 }

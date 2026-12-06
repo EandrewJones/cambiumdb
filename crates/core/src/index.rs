@@ -16,6 +16,12 @@ pub struct Index {
     last_segment: SegNo,
     last_hash: [u8; 32],
     epoch_seen_max: Epoch,
+    /// Live inline entries per segment. Derived from `entries`, so never encoded.
+    inline_refs: BTreeMap<SegNo, u32>,
+    /// First segment of each epoch, ascending.
+    epoch_starts: Vec<SegNo>,
+    /// Unix ms; outcomes with an older op id are forgotten. Never decreases.
+    expiry_cutoff_ms: u64,
 }
 
 fn corrupt(reason: impl Into<String>) -> CorruptError {
@@ -33,17 +39,29 @@ impl Index {
             last_segment: SegNo(0),
             last_hash: [0; 32],
             epoch_seen_max: Epoch(0),
+            inline_refs: BTreeMap::new(),
+            epoch_starts: Vec::new(),
+            expiry_cutoff_ms: 0,
         }
     }
 
     pub fn from_checkpoint(c: &Checkpoint) -> Index {
+        let mut inline_refs = BTreeMap::new();
+        for e in c.entries.values() {
+            if let Location::Inline { segment, .. } = e.location {
+                *inline_refs.entry(segment).or_insert(0) += 1;
+            }
+        }
         Index {
+            inline_refs,
+            epoch_starts: c.epoch_starts.clone(),
             entries: c.entries.clone(),
             outcomes: c.outcomes.clone(),
             last_seq: c.last_seq,
             last_segment: c.segment,
             last_hash: c.last_hash,
             epoch_seen_max: c.epoch,
+            expiry_cutoff_ms: c.expiry_cutoff_ms,
         }
     }
 
@@ -56,7 +74,76 @@ impl Index {
             epoch: self.epoch_seen_max,
             entries: self.entries.clone(),
             outcomes: self.outcomes.clone(),
+            expiry_cutoff_ms: self.expiry_cutoff_ms,
+            epoch_starts: self.epoch_starts.clone(),
         }
+    }
+
+    /// The summary for a checkpoint of this index (spec section 2.3). `blobs_written` is
+    /// supplied by the caller; `pinned_blobs` lists the live blob entries.
+    pub fn summary(
+        &self,
+        checkpoint_sha256: [u8; 32],
+        covers_from: SegNo,
+        blobs_written: Vec<(SegNo, [u8; 32])>,
+    ) -> CheckpointSummary {
+        CheckpointSummary {
+            segment: self.last_segment,
+            last_seq: self.last_seq,
+            checkpoint_sha256,
+            pinned_segments: self.pinned_segments().collect(),
+            pinned_blobs: self.pinned_blobs(),
+            epoch_starts: self.epoch_starts.clone(),
+            blobs_written,
+            covers_from,
+        }
+    }
+
+    /// Segments holding at least one live inline entry, ascending.
+    pub fn pinned_segments(&self) -> impl Iterator<Item = SegNo> + '_ {
+        self.inline_refs.keys().copied()
+    }
+
+    /// Slot and hash of every live blob entry, ascending and deduplicated.
+    pub fn pinned_blobs(&self) -> Vec<(SegNo, [u8; 32])> {
+        let set: std::collections::BTreeSet<_> = self
+            .entries
+            .values()
+            .filter_map(|e| match e.location {
+                Location::Blob { segment, hash } => Some((segment, hash)),
+                _ => None,
+            })
+            .collect();
+        set.into_iter().collect()
+    }
+
+    /// The first segment of each epoch seen, ascending.
+    pub fn epoch_starts(&self) -> &[SegNo] {
+        &self.epoch_starts
+    }
+
+    fn unref(&mut self, e: &Entry) {
+        if let Location::Inline { segment, .. } = e.location {
+            let n = self.inline_refs.get_mut(&segment).expect("ref counted");
+            *n -= 1;
+            if *n == 0 {
+                self.inline_refs.remove(&segment);
+            }
+        }
+    }
+
+    /// The bytes of every live value (tombstones excluded), inline or blob.
+    pub fn live_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .filter(|e| !matches!(e.location, Location::Tombstone))
+            .map(|e| e.size)
+            .sum()
+    }
+
+    /// Paths with an entry, tombstones included.
+    pub fn path_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn get(&self, path: &Path) -> Option<&Entry> {
@@ -108,6 +195,9 @@ impl Index {
         let mut next = h.first_seq.0;
         let mut seen = std::collections::BTreeSet::new();
         for e in &seg.entries {
+            if e.op_id.unix_ms() < self.expiry_cutoff_ms {
+                return Err(corrupt("expired op_id in log"));
+            }
             if self.outcomes.contains_key(&e.op_id) || !seen.insert(e.op_id) {
                 return Err(corrupt("duplicate op_id in log"));
             }
@@ -132,8 +222,13 @@ impl Index {
             match &e.status {
                 LogStatus::Committed { seq } => {
                     for (path, u) in &e.updates {
-                        self.entries
-                            .insert(path.clone(), entry_for(h.segment, *seq, u));
+                        let new = entry_for(h.segment, *seq, u);
+                        if let Location::Inline { segment, .. } = new.location {
+                            *self.inline_refs.entry(segment).or_insert(0) += 1;
+                        }
+                        if let Some(old) = self.entries.insert(path.clone(), new) {
+                            self.unref(&old);
+                        }
                     }
                     self.outcomes
                         .insert(e.op_id, Outcome::Committed { seq: *seq });
@@ -148,9 +243,16 @@ impl Index {
                 }
             }
         }
+        if h.epoch > self.epoch_seen_max || h.segment.0 == 1 {
+            self.epoch_starts.push(h.segment);
+        }
         self.last_seq = h.last_seq;
         self.last_segment = h.segment;
         self.epoch_seen_max = self.epoch_seen_max.max(h.epoch);
+        self.expiry_cutoff_ms = self.expiry_cutoff_ms.max(h.expiry_cutoff_ms);
+        self.outcomes = self
+            .outcomes
+            .split_off(&OpId::min_at(self.expiry_cutoff_ms));
         Ok(())
     }
 
@@ -180,6 +282,9 @@ impl Index {
     }
     pub fn epoch_seen_max(&self) -> Epoch {
         self.epoch_seen_max
+    }
+    pub fn expiry_cutoff_ms(&self) -> u64 {
+        self.expiry_cutoff_ms
     }
     pub fn outcomes(&self) -> &BTreeMap<OpId, Outcome> {
         &self.outcomes
@@ -227,7 +332,10 @@ fn entry_for(segment: SegNo, seq: Seq, u: &LoggedUpdate) -> Entry {
             },
             Content::Blob { hash, size } => Entry {
                 version: seq,
-                location: Location::Blob { hash: *hash },
+                location: Location::Blob {
+                    segment,
+                    hash: *hash,
+                },
                 metadata: metadata.clone(),
                 size: *size,
             },
@@ -264,7 +372,7 @@ pub fn fetch_for(ns: &Namespace, entry: &Entry) -> Option<(Key, Option<Range<u64
             crate::keys::log(ns, *segment),
             Some(u64::from(range.start)..u64::from(range.end)),
         ),
-        Location::Blob { hash } => (crate::keys::blob(ns, hash), None),
+        Location::Blob { segment, hash } => (crate::keys::blob(ns, *segment, hash), None),
         Location::Tombstone => return None,
     };
     Some((key, range))

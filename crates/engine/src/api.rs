@@ -1,23 +1,29 @@
 //! The public Rust API (spec section 5.6): open a namespace, submit ops, read committed state,
 //! build read-tracking transactions, look up outcomes and load past snapshots.
 //!
-//! Each open namespace runs one `Owner` in its own driver task, shared by every handle the
-//! engine gives out for it. Reads take the entry from the owner's index and fetch its bytes from
-//! storage through the engine's shared content cache. Every object the cache holds is written
-//! once (put-if-absent), so cached bytes never go stale.
+//! Each open namespace runs one `Owner` in its own driver task, shared by every handle the engine
+//! gives out for it, and one compactor on the engine's compaction pool (`compaction`), which the
+//! owner's driver feeds every committed segment. Reads take the entry from the owner's index and
+//! fetch its bytes from storage through the engine's shared content cache. Every object the cache
+//! holds is written once (put-if-absent), so cached bytes never go stale.
+use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
-use cambiumdb_core::encoding::{decode_checkpoint, decode_segment, segment_hash};
-use cambiumdb_core::index::{fetch_for, Index};
-use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Owner};
+use cambiumdb_core::index::Index;
+use cambiumdb_core::owner::{CloseReason, Owner, Retention};
+use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader, ValueRead};
 use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use cambiumdb_storage::Storage;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use crate::compaction::CompactionStats;
+pub use cambiumdb_core::compactor::CompactorConfig;
+pub use cambiumdb_core::cost::{BucketKind, Preset};
+pub use cambiumdb_core::retention::LogRetention;
 
 pub use crate::driver::{Closed, ClosedBy, PhaseSpan, RecoveryTimings};
 
@@ -29,7 +35,8 @@ const CAPTURE_READS: bool = true;
 pub const DEFAULT_CACHE_BYTES: u64 = 256 << 20;
 
 /// Attempts per storage read (Get or List) on the API read path, retrying `Transient` (and
-/// `Ambiguous`, which is harmless for a read) with the owner config's backoff timings.
+/// `Ambiguous`, which is harmless for a read) with the owner config's backoff timings. (Not
+/// core's `reader::READ_ATTEMPTS`, the attempts of one `state_at`, though both are 3.)
 const READ_ATTEMPTS: u32 = 3;
 
 /// How often `open` re-checks the owner's phase while it recovers: starts here, doubles, caps.
@@ -74,6 +81,17 @@ pub enum OpenError {
     /// A permanent storage error during recovery.
     #[error("storage error: {0}")]
     Storage(String),
+    /// Log retention deleted history that recovery read, and after `max_recovery_restarts`
+    /// restarts no readable checkpoint covers it.
+    #[error("no readable checkpoint covers the trimmed history")]
+    HistoryTrimmed,
+    /// The engine's configuration is invalid (`EngineConfig::validate`, checked when the
+    /// engine was built), or disagrees with the namespace's: its compactor runs log retention
+    /// where the namespace was created without it, or the reverse. An engine with no
+    /// compactor deletes nothing and never disagrees. Whether a namespace runs log retention
+    /// is fixed at its first open (spec section 3.6.11); nothing was written.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     /// The driver stopped before recovery finished (a panic in the owner or the backend).
     #[error("driver stopped: {0}")]
     Driver(String),
@@ -91,6 +109,10 @@ pub enum SubmitError {
     Closed(Closed),
 }
 
+/// Why a read failed. A failed read is classified by the `trim/` markers that log retention
+/// writes before it deletes anything (spec section 3.6.6), never by this engine's own
+/// configuration: `Trimmed` means history was deliberately deleted, `Corrupt` that the store
+/// is damaged, `Busy` that a `state_at`'s checkpoints kept changing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     #[error(transparent)]
@@ -101,17 +123,40 @@ pub enum ReadError {
     /// for good (`Permanent`).
     #[error("storage error: {0:?}")]
     Storage(StorageError),
-    /// Stored bytes do not match what the index or log says they are.
+    /// The store is damaged: stored bytes are missing or do not match what the index or log
+    /// says they are, and no trim marker shows they were deleted on purpose. Never caused by
+    /// log retention, whichever engine runs it.
     #[error("corrupt data: {0}")]
     Corrupt(String),
     /// `state_at` was asked for a seq this owner has not committed.
     #[error("seq {requested:?} is beyond the last committed seq {last:?}")]
     BeyondLastSeq { requested: Seq, last: Seq },
+    /// Log retention deliberately deleted history this read needed. `oldest` is the
+    /// `last_seq` of the largest trim marker that proves it: reads at or above it do not meet
+    /// that trim. Exact for any reader, whatever its own `keep_checkpoints`: the marker is put
+    /// before anything below it is deleted, and the reader lists markers only after its read
+    /// failed. A snapshot the floor overtook, or a stale owner's live read, gets it too.
+    #[error("history before seq {oldest:?} was trimmed by log retention")]
+    Trimmed { oldest: Seq },
+    /// The checkpoints a `state_at` at `seq` depends on changed under every one of its
+    /// `attempts` (a compactor checkpointing or thinning faster than the read could fetch).
+    /// Never damage. Retry with backoff; if it persists, the namespace is checkpointing very
+    /// often (raise `CheckpointPolicy::min_segments`).
+    #[error("state at seq {} changed under {attempts} attempts; retry", seq.0)]
+    Busy { seq: Seq, attempts: u32 },
 }
 
-impl From<CorruptError> for ReadError {
-    fn from(e: CorruptError) -> Self {
-        ReadError::Corrupt(e.reason)
+impl From<ReadFailure> for ReadError {
+    fn from(f: ReadFailure) -> Self {
+        match f {
+            ReadFailure::Trimmed { oldest } => ReadError::Trimmed { oldest },
+            ReadFailure::Busy { seq, attempts } => ReadError::Busy { seq, attempts },
+            ReadFailure::Corrupt(m) => ReadError::Corrupt(m),
+            ReadFailure::Storage(e) => ReadError::Storage(e),
+            ReadFailure::BeyondLastSeq { requested, last } => {
+                ReadError::BeyondLastSeq { requested, last }
+            }
+        }
     }
 }
 
@@ -130,12 +175,25 @@ fn open_error(reason: ClosedBy) -> OpenError {
         ClosedBy::Owner(CloseReason::Fenced) => OpenError::Fenced,
         ClosedBy::Owner(CloseReason::Corrupt(m)) => OpenError::Corrupt(m),
         ClosedBy::Owner(CloseReason::StoragePermanent(m)) => OpenError::Storage(m),
+        ClosedBy::Owner(CloseReason::HistoryTrimmed) => OpenError::HistoryTrimmed,
+        ClosedBy::Owner(CloseReason::InvalidConfig(m)) => OpenError::InvalidConfig(m),
         ClosedBy::Driver(m) => OpenError::Driver(m),
     }
 }
 
-fn random_op_id() -> OpId {
-    OpId(rand::random())
+/// Unix milliseconds from the system clock. Far below the 48 bits an `OpId` holds.
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A new random op id stamped with the current time, for callers who supply their own id with
+/// [`OpBuilder::op_id`] (to resubmit across processes). Ids older than the namespace's
+/// `op_retention_ms` are answered `Outcome::Expired`; ids more than `max_future_ms` ahead of
+/// the clock are refused with `SubmitError::Invalid`.
+pub fn new_op_id() -> OpId {
+    OpId::new(now_unix_ms(), rand::random())
 }
 
 fn check_metadata(metadata: &Metadata) -> Result<(), NameError> {
@@ -203,7 +261,8 @@ impl ContentCache {
 
 // ---- storage reads shared by handles and snapshots --------------------------------------
 
-/// Reads one namespace's objects directly from storage, with the engine's content cache.
+/// Reads one namespace's objects directly from storage, with the engine's content cache, by
+/// driving core's readers (`cambiumdb_core::reader`), which classify every failure.
 #[derive(Clone)]
 struct Fetcher {
     ns: Namespace,
@@ -219,12 +278,6 @@ fn retryable(resp: &StorageResponse) -> bool {
         StorageResponse::Get(Err(StorageError::Transient | StorageError::Ambiguous))
             | StorageResponse::List(Err(StorageError::Transient | StorageError::Ambiguous))
     )
-}
-
-fn mismatched() -> ReadError {
-    ReadError::Storage(StorageError::Permanent(
-        "response kind does not match request".into(),
-    ))
 }
 
 impl Fetcher {
@@ -243,200 +296,58 @@ impl Fetcher {
         }
     }
 
-    async fn get(&self, key: Key, range: Option<Range<u64>>) -> Result<Option<Bytes>, ReadError> {
-        match self.execute(StorageRequest::Get { key, range }).await {
-            StorageResponse::Get(r) => r.map_err(ReadError::Storage),
-            _ => Err(mismatched()),
-        }
-    }
-
-    async fn get_present(&self, key: Key, range: Option<Range<u64>>) -> Result<Bytes, ReadError> {
-        let name = key.as_str().to_string();
-        self.get(key, range)
-            .await?
-            .ok_or_else(|| ReadError::Corrupt(format!("{name} is missing")))
-    }
-
-    async fn list(&self, prefix: Key) -> Result<Vec<Key>, ReadError> {
-        match self.execute(StorageRequest::List { prefix }).await {
-            StorageResponse::List(r) => r.map_err(ReadError::Storage),
-            _ => Err(mismatched()),
-        }
-    }
-
-    /// The entry's bytes, or `None` for a tombstone. Inline content is a ranged Get on its
-    /// segment; blob content is the whole blob, checked against its hash.
-    async fn content(&self, entry: &Entry) -> Result<Option<Bytes>, ReadError> {
-        let Some((key, range)) = fetch_for(&self.ns, entry) else {
-            return Ok(None);
-        };
-        let ck = (key, range);
-        if let Some(b) = self.cache.lock().unwrap().get(&ck) {
-            return Ok(Some(b));
-        }
-        let bytes = self.get_present(ck.0.clone(), ck.1.clone()).await?;
-        if bytes.len() as u64 != entry.size {
-            return Err(ReadError::Corrupt(format!(
-                "{} returned {} bytes, entry says {}",
-                ck.0.as_str(),
-                bytes.len(),
-                entry.size
-            )));
-        }
-        match &entry.location {
-            Location::Blob { hash } => {
-                if segment_hash(&bytes) != *hash {
-                    return Err(ReadError::Corrupt(format!(
-                        "{} does not match its hash",
-                        ck.0.as_str()
-                    )));
+    /// Runs `reader` to completion against storage.
+    async fn drive<R: Reader>(&self, reader: &mut R) -> Result<R::Output, ReadError> {
+        loop {
+            match reader.poll() {
+                ReaderStep::Request(req) => {
+                    let resp = self.execute(req).await;
+                    reader.answer(resp);
                 }
+                ReaderStep::Done(out) => return out.map_err(ReadError::from),
             }
-            Location::Inline {
-                segment,
-                range,
-                crc32c,
-            } => {
-                if crc32c::crc32c(&bytes) != *crc32c {
-                    return Err(ReadError::Corrupt(format!(
-                        "log segment {} inline range {range:?} fails its CRC32C",
-                        segment.0
-                    )));
-                }
-            }
-            Location::Tombstone => {}
         }
-        self.cache.lock().unwrap().insert(ck, bytes.clone());
-        Ok(Some(bytes))
     }
 
-    /// The `Value` for a live entry; `None` for none or a tombstone.
-    async fn value(&self, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
+    /// The committed state as of `seq`, given the owner's last committed seq `last`
+    /// (core's `StateReader`).
+    async fn index_at(&self, seq: Seq, last: Seq) -> Result<Index, ReadError> {
+        let mut reader = StateReader::new(&self.ns, seq, last);
+        let out = self.drive(&mut reader).await;
+        for reason in reader.skipped_checkpoints() {
+            tracing::warn!(%reason, "skipped a bad checkpoint");
+        }
+        out
+    }
+
+    /// `entry`'s value as of `seq`: a snapshot's own seq, or for a live read the owner's
+    /// index `last_seq`, which a failure is classified at (core's `ValueRead`). `None` for
+    /// none or a tombstone. Bytes are cached only once checked; cached bytes are served
+    /// without a request.
+    async fn value(&self, seq: Seq, entry: Option<Entry>) -> Result<Option<Value>, ReadError> {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        Ok(self.content(&entry).await?.map(|content| Value {
+        let mut reader = ValueRead::new(&self.ns, seq, &entry);
+        let Some(ck) = reader.fetch().cloned() else {
+            return Ok(None);
+        };
+        let cached = self.cache.lock().unwrap().get(&ck);
+        let content = match cached {
+            Some(b) => b,
+            None => match self.drive(&mut reader).await? {
+                Some(b) => {
+                    self.cache.lock().unwrap().insert(ck, b.clone());
+                    b
+                }
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(Value {
             version: entry.version,
             metadata: entry.metadata,
             content,
         }))
-    }
-
-    /// Log segment `s`, decoded, with its SHA-256.
-    async fn segment(&self, s: SegNo) -> Result<(Segment, [u8; 32]), ReadError> {
-        let bytes = self.get_present(keys::log(&self.ns, s), None).await?;
-        let seg = decode_segment(&bytes)?;
-        if seg.header.namespace != self.ns || seg.header.segment != s {
-            return Err(ReadError::Corrupt(format!(
-                "log segment {} names another namespace or segment",
-                s.0
-            )));
-        }
-        Ok((seg, segment_hash(&bytes)))
-    }
-
-    /// The newest checkpoint with `last_seq <= seq`, downloading only that one.
-    ///
-    /// `ckpt/n` is the state as of the end of `log/n`, so its `last_seq` is `log/n`'s header
-    /// `last_seq`, which never decreases with `n`. A binary search over the listed numbers
-    /// fetches whole segments (each bounded by the batch cap, so up to 8 MiB per step) instead of
-    /// checkpoints; it does not issue ranged Gets of the segment header.
-    async fn checkpoint_at(&self, seq: Seq) -> Result<Option<Checkpoint>, ReadError> {
-        let mut numbers: Vec<u64> = self
-            .list(keys::ckpt_prefix(&self.ns))
-            .await?
-            .iter()
-            .filter_map(keys::parse_number)
-            .collect();
-        numbers.sort_unstable();
-        numbers.dedup();
-        // Invariant: numbers[..lo] qualify, numbers[hi..] do not.
-        let (mut lo, mut hi) = (0, numbers.len());
-        let mut chosen_last = None;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let last = self.segment(SegNo(numbers[mid])).await?.0.header.last_seq;
-            if last <= seq {
-                lo = mid + 1;
-                chosen_last = Some((numbers[mid], last));
-            } else {
-                hi = mid;
-            }
-        }
-        // Walk down from the search's pick to the newest checkpoint that is intact.
-        for i in (0..lo).rev() {
-            let n = numbers[i];
-            let expected = match chosen_last {
-                Some((m, last)) if m == n => last,
-                _ => self.segment(SegNo(n)).await?.0.header.last_seq,
-            };
-            let key = keys::ckpt(&self.ns, SegNo(n));
-            let skip = |detail: &str| {
-                tracing::warn!(
-                    segment = n,
-                    reason = %format!("{}: {detail}", key.as_str()),
-                    "skipped a bad checkpoint"
-                )
-            };
-            let Some(bytes) = self.get(key.clone(), None).await? else {
-                skip("listed but missing");
-                continue;
-            };
-            let ck = match decode_checkpoint(&bytes) {
-                Ok(ck) => ck,
-                Err(e) => {
-                    skip(&e.reason);
-                    continue;
-                }
-            };
-            if ck.namespace != self.ns || ck.segment != SegNo(n) {
-                skip("names another namespace or segment");
-                continue;
-            }
-            if ck.last_seq != expected {
-                return Err(ReadError::Corrupt(format!(
-                    "checkpoint {n} does not match log segment {n}"
-                )));
-            }
-            return Ok(Some(ck));
-        }
-        Ok(None)
-    }
-
-    /// The committed state as of `seq`: the newest checkpoint with `last_seq <= seq`, then the
-    /// log replayed up to the segment containing `seq`, whose later entries are dropped.
-    async fn index_at(&self, seq: Seq) -> Result<Index, ReadError> {
-        let mut index = self
-            .checkpoint_at(seq)
-            .await?
-            .as_ref()
-            .map_or_else(Index::empty, Index::from_checkpoint);
-        while index.last_seq() < seq {
-            let s = SegNo(index.last_segment().0 + 1);
-            let (seg, hash) = self.segment(s).await?;
-            if seg.header.last_seq <= seq {
-                index.apply_chained(&seg, hash)?;
-                continue;
-            }
-            // `seq` is inside this segment: apply only the entries up to it. Committed seqs
-            // ascend in entry order, so everything from the first one beyond `seq` is cut.
-            if seg.header.prev_hash != index.last_hash() {
-                return Err(ReadError::Corrupt(format!(
-                    "prev_hash mismatch at segment {}",
-                    s.0
-                )));
-            }
-            let mut cut = seg;
-            let end = cut
-                .entries
-                .iter()
-                .position(|e| matches!(e.status, LogStatus::Committed { seq: c } if c > seq))
-                .unwrap_or(cut.entries.len());
-            cut.entries.truncate(end);
-            cut.header.last_seq = seq;
-            index.apply_segment(&cut)?;
-        }
-        Ok(index)
     }
 }
 
@@ -451,38 +362,287 @@ type Slot = Arc<tokio::sync::Mutex<Weak<Inner>>>;
 /// Within one engine a namespace has at most one live owner: `open` shares it. A new owner (an
 /// open from another engine or process, or after this one's handles are dropped or closed)
 /// fences the previous one.
+///
+/// Each open namespace also runs a compactor (unless `EngineConfig::compactor` is `None`),
+/// which writes its checkpoints on the engine's compaction workers, off the owner's runtime.
 pub struct Engine {
-    storage: Arc<dyn Storage>,
-    config: OwnerConfig,
-    cache: Arc<Mutex<ContentCache>>,
+    opener: Arc<Opener>,
     registry: Mutex<HashMap<Namespace, Slot>>,
 }
 
+/// Everything an [`Engine`] is configured with. Safety depends on none of it: every field
+/// changes only how much is batched, what is kept, or how much memory is used.
+///
+/// Start from a preset ([`EngineConfig::preset`]) or the default (Balanced), and change fields
+/// as needed. `docs/operations.md` has the full knob table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// The per-namespace owner knobs: batching, outcomes, probing. Documented on
+    /// [`OwnerConfig`].
+    pub owner: OwnerConfig,
+    /// The per-namespace compactor knobs: the checkpoint trigger and thinning, the fallback
+    /// poll. Documented on [`CompactorConfig`]. `None` runs no compactor, so nothing writes
+    /// checkpoints and every open replays the whole log; it counts as log retention off, which
+    /// must match the namespace's (fixed at its creation, spec section 3.6.11).
+    ///
+    /// Default: `Some(CompactorConfig::default())`.
+    pub compactor: Option<CompactorConfig>,
+    /// Compaction worker threads, each running a current-thread tokio runtime; at most this
+    /// many checkpoint builds run at once.
+    ///
+    /// 0 is for tests and embedding only: the compactors then run as tasks on the runtime that
+    /// opens the namespace, one build at a time, so a build's CPU work runs beside the owners
+    /// (tests use it with tokio's paused clock).
+    ///
+    /// Unit: threads. Default: 1. Safe range: 1 to cores/2.
+    ///
+    /// Trades: checkpoint lag against CPU and peak memory (each build holds up to twice its
+    /// index plus the checkpoint).
+    pub compactor_workers: usize,
+    /// The budget for compactors' resident indexes, kept between builds (least recently built
+    /// evicted first). 0 makes every build transient: it reads the newest checkpoint and the
+    /// tail again.
+    ///
+    /// Unit: bytes. Default: 0. Safe range: 0 to RAM/4.
+    ///
+    /// Trades: memory against checkpoint CPU and build reads.
+    pub compactor_memory_bytes: u64,
+    /// Closes a namespace's owner and compactor after no calls on it for this long; the next
+    /// call (or `Engine::open`) reopens it, which costs one open (an epoch claim, a fence
+    /// segment and the recovery reads). `None` keeps namespaces open until their handles drop.
+    ///
+    /// Unit: duration. Default: none. Safe range: at least 10 times the open time.
+    ///
+    /// Trades: the memory of idle namespaces against open cost.
+    pub idle_close_after: Option<Duration>,
+    /// The shared content cache's bound.
+    ///
+    /// Unit: bytes. Default: 256 MiB. Safe range: workload-dependent.
+    ///
+    /// Trades: memory against read GETs (each miss is one GET).
+    pub cache_bytes: u64,
+}
+
+impl Default for EngineConfig {
+    /// The Balanced preset.
+    fn default() -> Self {
+        EngineConfig {
+            owner: OwnerConfig::default(),
+            compactor: Some(CompactorConfig::default()),
+            compactor_workers: 1,
+            compactor_memory_bytes: 0,
+            idle_close_after: None,
+            cache_bytes: DEFAULT_CACHE_BYTES,
+        }
+    }
+}
+
+/// Assumed host memory when it cannot be read (`/proc/meminfo` is Linux-only).
+const FALLBACK_HOST_MEMORY_BYTES: u64 = 8 << 30;
+
+/// The memory this process may use: the host's total from `/proc/meminfo`, capped by the
+/// cgroup v2 limit (`/sys/fs/cgroup/memory.max`) when that is a number (a container);
+/// [`FALLBACK_HOST_MEMORY_BYTES`] where neither can be read.
+fn host_memory_bytes() -> u64 {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| mem_total_bytes(&s));
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| cgroup_limit_bytes(&s));
+    match (total, limit) {
+        (Some(t), Some(l)) => t.min(l),
+        (Some(m), None) | (None, Some(m)) => m,
+        (None, None) => FALLBACK_HOST_MEMORY_BYTES,
+    }
+}
+
+/// `MemTotal` of a `/proc/meminfo` text, in bytes.
+fn mem_total_bytes(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// A cgroup v2 `memory.max`: a byte count, or `max` (no limit, `None`).
+fn cgroup_limit_bytes(memory_max: &str) -> Option<u64> {
+    memory_max.trim().parse().ok()
+}
+
+impl EngineConfig {
+    /// Rejects settings with no sensible meaning (see `CompactorConfig::validate`).
+    /// `Engine::with_config` checks this once; an engine built from an invalid configuration
+    /// fails every `open` with `OpenError::InvalidConfig`.
+    pub fn validate(&self) -> Result<(), String> {
+        match &self.compactor {
+            Some(c) => c.validate().map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// The configuration of `preset` on `bucket` (cost model section 10). The values come from
+    /// [`Preset`]: `owner_config`, `compactor_config` and `compactor_memory_bytes` (of this
+    /// host's memory, read from `/proc/meminfo`, else taken as 8 GiB); this wraps them.
+    pub fn preset(preset: Preset, bucket: BucketKind) -> EngineConfig {
+        EngineConfig {
+            owner: preset.owner_config(bucket),
+            compactor: Some(preset.compactor_config()),
+            compactor_memory_bytes: preset.compactor_memory_bytes(host_memory_bytes()),
+            ..EngineConfig::default()
+        }
+    }
+}
+
+/// What starting an owner needs; shared by the engine and its handles (which reopen after an
+/// idle close).
+#[derive(Clone)]
+struct Opener {
+    storage: Arc<dyn Storage>,
+    owner: OwnerConfig,
+    compactor: Option<CompactorConfig>,
+    /// `Some` exactly when `compactor` is and the config is valid.
+    pool: Option<CompactionPool>,
+    idle_close_after: Option<Duration>,
+    cache: Arc<Mutex<ContentCache>>,
+    /// Why the configuration is invalid ([`EngineConfig::validate`], checked once when the
+    /// engine is built); every open then fails `OpenError::InvalidConfig`.
+    invalid: Option<String>,
+}
+
+impl Opener {
+    /// The `log_retention` this engine runs on every namespace: its compactor's. A namespace
+    /// records whether it is on at its first open; an open (and so a compactor) that differs
+    /// fails `OpenError::InvalidConfig` (spec section 3.6.11). `keep_checkpoints` may differ
+    /// between engines. An engine without a compactor deletes nothing: it opens either kind
+    /// of namespace, and a namespace it creates runs retention off.
+    fn retention(&self) -> Retention {
+        match self.compactor {
+            Some(c) => Retention::Compactor(c.log_retention),
+            None => Retention::NoCompactor,
+        }
+    }
+
+    fn fetcher(&self, ns: Namespace) -> Fetcher {
+        Fetcher {
+            ns,
+            storage: self.storage.clone(),
+            cache: self.cache.clone(),
+            backoff_initial_us: self.owner.backoff_initial_us,
+            backoff_max_us: self.owner.backoff_max_us,
+        }
+    }
+
+    /// Starts an owner and waits for recovery to finish, then starts its compactor seeded
+    /// from what recovery found, so the open costs no second recovery.
+    async fn start(&self, ns: &Namespace) -> Result<Live, OpenError> {
+        let clock = Arc::new(SystemClock::new());
+        let instance = InstanceId(rand::random());
+        let (owner, initial) = Owner::new(
+            self.owner.clone(),
+            ns.clone(),
+            instance,
+            self.retention(),
+            clock.now(),
+        );
+        let storage = self.storage.clone();
+        // The driver owns the compactor's handle: when the owner stops, so does its compactor.
+        // Segments committed before the compactor starts (the fence) wait in the handle.
+        let (driver, inbox) = match (&self.pool, self.compactor) {
+            (Some(_), Some(_)) => {
+                let (handle, inbox) = CompactorHandle::new();
+                let driver = Driver::spawn_with_sink(
+                    owner,
+                    initial,
+                    storage,
+                    clock,
+                    Owner::phase_name,
+                    Box::new(handle),
+                );
+                (driver, Some(inbox))
+            }
+            _ => (
+                Driver::spawn_with_phases(owner, initial, storage, clock, Owner::phase_name),
+                None,
+            ),
+        };
+        let mut delay = OPEN_POLL_START;
+        let seed = loop {
+            let probe = driver.query(|o| (o.phase_name(), o.compactor_seed())).await;
+            match probe {
+                Ok(("serving", seed)) => break seed,
+                // Recovering, or closed with the driver not yet stopped: look again.
+                Ok(_) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(OPEN_POLL_MAX);
+                }
+                Err(e) => return Err(open_error(query_closed(e).reason)),
+            }
+        };
+        if let (Some(pool), Some(config), Some(inbox)) = (&self.pool, self.compactor, inbox) {
+            pool.start(ns.clone(), config, seed, inbox);
+        }
+        Ok(Live { driver })
+    }
+}
+
 impl Engine {
-    pub fn new(storage: Arc<dyn Storage>, config: OwnerConfig) -> Engine {
+    /// An engine with the Balanced configuration.
+    pub fn new(storage: Arc<dyn Storage>) -> Engine {
+        Engine::with_config(storage, EngineConfig::default())
+    }
+
+    /// An engine with `config`. Starts the compaction worker threads, if any. An invalid
+    /// `config` ([`EngineConfig::validate`]) builds an engine whose every `open` fails
+    /// `OpenError::InvalidConfig`, and starts no threads.
+    pub fn with_config(storage: Arc<dyn Storage>, config: EngineConfig) -> Engine {
+        let invalid = config.validate().err();
+        let pool = config.compactor.filter(|_| invalid.is_none()).map(|_| {
+            CompactionPool::new(
+                config.compactor_workers,
+                config.compactor_memory_bytes,
+                storage.clone(),
+            )
+        });
         Engine {
-            storage,
-            config,
-            cache: Arc::new(Mutex::new(ContentCache::new(DEFAULT_CACHE_BYTES))),
+            opener: Arc::new(Opener {
+                storage,
+                owner: config.owner,
+                compactor: config.compactor,
+                pool,
+                idle_close_after: config.idle_close_after,
+                cache: Arc::new(Mutex::new(ContentCache::new(config.cache_bytes))),
+                invalid,
+            }),
             registry: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Replaces the content cache with an empty one bounded to `bytes`.
+    /// Replaces the content cache with an empty one bounded to `bytes`. Namespaces opened
+    /// before keep the old cache.
     pub fn with_cache_bytes(mut self, bytes: u64) -> Engine {
-        self.cache = Arc::new(Mutex::new(ContentCache::new(bytes)));
+        let mut opener = (*self.opener).clone();
+        opener.cache = Arc::new(Mutex::new(ContentCache::new(bytes)));
+        self.opener = Arc::new(opener);
         self
     }
 
+    /// The compaction pool's counters; `None` when the engine runs no compactors.
+    pub fn compaction_stats(&self) -> Option<CompactionStats> {
+        self.opener.pool.as_ref().map(CompactionPool::stats)
+    }
+
     /// A handle to `name`. Returns a clone of this engine's live handle if it has one that is
-    /// not closed; otherwise starts an owner (with a fresh random `InstanceId`) and waits for
-    /// its recovery to finish.
+    /// not closed (reopening it first if it was closed for being idle); otherwise starts an
+    /// owner (with a fresh random `InstanceId`) and waits for its recovery to finish.
     ///
     /// Recovery retries transient storage errors indefinitely, so this can wait as long as
     /// storage stays unavailable. Callers that need a bound should wrap it in
     /// `tokio::time::timeout`; dropping the future stops the new owner.
     pub async fn open(&self, name: &str) -> Result<NamespaceHandle, OpenError> {
         let ns = Namespace::new(name).map_err(OpenError::InvalidName)?;
+        if let Some(why) = &self.opener.invalid {
+            return Err(OpenError::InvalidConfig(why.clone()));
+        }
         let slot = self
             .registry
             .lock()
@@ -492,48 +652,23 @@ impl Engine {
             .clone();
         let mut live = slot.lock().await;
         if let Some(inner) = live.upgrade() {
-            if inner.driver.closed().is_none() {
+            if inner.closed().is_none() {
+                inner.live().await.map_err(|c| open_error(c.reason))?;
                 return Ok(NamespaceHandle { inner });
             }
         }
-        let inner = Arc::new(self.start(ns).await?);
+        let started = self.opener.start(&ns).await?;
+        let inner = Arc::new(Inner {
+            fetch: self.opener.fetcher(ns),
+            max_future_ms: self.opener.owner.max_future_ms,
+            opener: self.opener.clone(),
+            state: Mutex::new(LiveState::Idle),
+            last_call: Mutex::new(tokio::time::Instant::now()),
+            reopen: tokio::sync::Mutex::new(()),
+        });
+        inner.install(Arc::new(started));
         *live = Arc::downgrade(&inner);
         Ok(NamespaceHandle { inner })
-    }
-
-    async fn start(&self, ns: Namespace) -> Result<Inner, OpenError> {
-        let clock = Arc::new(SystemClock::new());
-        let instance = InstanceId(rand::random());
-        let (owner, initial) = Owner::new(self.config.clone(), ns.clone(), instance, clock.now());
-        let driver = Driver::spawn_with_phases(
-            owner,
-            initial,
-            self.storage.clone(),
-            clock,
-            Owner::phase_name,
-        );
-        let mut delay = OPEN_POLL_START;
-        loop {
-            match driver.query(|o| o.phase_name()).await {
-                Ok("serving") => break,
-                // Recovering, or closed with the driver not yet stopped: look again.
-                Ok(_) => {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(OPEN_POLL_MAX);
-                }
-                Err(e) => return Err(open_error(query_closed(e).reason)),
-            }
-        }
-        Ok(Inner {
-            driver,
-            fetch: Fetcher {
-                ns,
-                storage: self.storage.clone(),
-                cache: self.cache.clone(),
-                backoff_initial_us: self.config.backoff_initial_us,
-                backoff_max_us: self.config.backoff_max_us,
-            },
-        })
     }
 }
 
@@ -542,7 +677,8 @@ impl Engine {
 /// Builds an op from string paths; they are validated at `submit`. A path given twice keeps
 /// the last value.
 ///
-/// The op id is fixed when the builder is created (random unless `.op_id(..)` replaces it), so
+/// The op id is fixed when the builder is created (stamped with the current time and random
+/// unless `.op_id(..)` replaces it), so
 /// a clone resubmits the same op: after `Outcome::Unknown`, `submit(op.clone())` (to this or a
 /// new owner) returns the original outcome and never commits twice.
 ///
@@ -558,6 +694,11 @@ impl Engine {
 ///   its stale `actual` versions, and never re-evaluates the requirements. Retry with
 ///   [`with_new_id`](OpBuilder::with_new_id) after updating the requirements.
 ///
+/// - `Expired`: the id is older than the namespace remembers (`op_retention_ms`, or beyond
+///   `max_outcomes`), so its outcome was forgotten. The op may have committed, and resubmitting
+///   it cannot tell: inspect state (`read`) instead of resubmitting, and build a new op with
+///   [`with_new_id`](OpBuilder::with_new_id) only if the state shows it did not land.
+///
 /// `Clone` copies the id; it does not make a new op.
 #[derive(Debug, Clone)]
 pub struct OpBuilder {
@@ -572,7 +713,7 @@ impl OpBuilder {
     pub fn new(origin: &str) -> OpBuilder {
         OpBuilder {
             origin: origin.to_string(),
-            op_id: random_op_id(),
+            op_id: new_op_id(),
             requirements: Vec::new(),
             updates: Vec::new(),
             reads: Vec::new(),
@@ -588,11 +729,12 @@ impl OpBuilder {
     /// (which consumes the old id). Do not use it to retry after `Unknown`: that would commit
     /// twice if the first attempt landed.
     pub fn with_new_id(mut self) -> OpBuilder {
-        self.op_id = random_op_id();
+        self.op_id = new_op_id();
         self
     }
 
-    /// Use this id instead of the random one, to resubmit safely across processes.
+    /// Use this id instead of the fresh time-stamped one (`OpId::new`), to resubmit safely
+    /// across processes.
     pub fn op_id(mut self, id: OpId) -> OpBuilder {
         self.op_id = id;
         self
@@ -655,14 +797,155 @@ impl OpBuilder {
 
 // ---- namespace handle ----------------------------------------------------------------------
 
-struct Inner {
+/// A running owner (and, through its driver, its compactor). Calls hold an `Arc` of it while
+/// they run, so an idle close never stops an owner with a call in flight.
+struct Live {
     driver: DriverHandle<Owner>,
+}
+
+enum LiveState {
+    Live(Arc<Live>),
+    /// Closed for being idle (`idle_close_after`); the next call reopens.
+    Idle,
+    /// A reopen failed; like any other close, this stays closed.
+    Failed(Closed),
+}
+
+struct Inner {
     fetch: Fetcher,
+    max_future_ms: u64,
+    opener: Arc<Opener>,
+    state: Mutex<LiveState>,
+    /// When the latest call started, for `idle_close_after`.
+    last_call: Mutex<tokio::time::Instant>,
+    /// Serializes reopens.
+    reopen: tokio::sync::Mutex<()>,
+}
+
+impl Inner {
+    /// Refuses an op id stamped further ahead of the clock than `max_future_ms`: the owner
+    /// would answer it `NotCommitted` forever, and an id far ahead would outlive its window.
+    fn check_id_time(&self, id: &OpId) -> Result<(), NameError> {
+        if id.unix_ms() > now_unix_ms().saturating_add(self.max_future_ms) {
+            return Err(NameError(format!(
+                "op id is stamped more than {} ms in the future",
+                self.max_future_ms
+            )));
+        }
+        Ok(())
+    }
+
+    fn closed(&self) -> Option<ClosedBy> {
+        match &*self.state.lock().unwrap() {
+            LiveState::Live(l) => l.driver.closed(),
+            LiveState::Idle => None,
+            LiveState::Failed(c) => Some(c.reason.clone()),
+        }
+    }
+
+    /// The running owner, if there is one; counts as a call.
+    fn current(&self) -> Option<Result<Arc<Live>, Closed>> {
+        let got = match &*self.state.lock().unwrap() {
+            LiveState::Live(l) => Ok(l.clone()),
+            LiveState::Idle => return None,
+            LiveState::Failed(c) => Err(c.clone()),
+        };
+        *self.last_call.lock().unwrap() = tokio::time::Instant::now();
+        Some(got)
+    }
+
+    /// The running owner, reopening one if the namespace was closed for being idle. Every
+    /// call goes through here.
+    async fn live(self: &Arc<Self>) -> Result<Arc<Live>, Closed> {
+        if let Some(r) = self.current() {
+            return r;
+        }
+        let _reopening = self.reopen.lock().await;
+        if let Some(r) = self.current() {
+            return r;
+        }
+        match self.opener.start(&self.fetch.ns).await {
+            Ok(live) => {
+                let live = Arc::new(live);
+                self.install(live.clone());
+                Ok(live)
+            }
+            Err(e) => {
+                let closed = Closed {
+                    reason: closed_by(e),
+                };
+                *self.state.lock().unwrap() = LiveState::Failed(closed.clone());
+                Err(closed)
+            }
+        }
+    }
+
+    /// Makes `live` the running owner and, with `idle_close_after`, watches it for idleness.
+    fn install(self: &Arc<Self>, live: Arc<Live>) {
+        *self.last_call.lock().unwrap() = tokio::time::Instant::now();
+        if let Some(idle) = self.opener.idle_close_after {
+            tokio::spawn(close_when_idle(
+                Arc::downgrade(self),
+                Arc::downgrade(&live),
+                idle,
+            ));
+        }
+        *self.state.lock().unwrap() = LiveState::Live(live);
+    }
+}
+
+/// The reason a failed reopen leaves the handle closed with.
+fn closed_by(e: OpenError) -> ClosedBy {
+    match e {
+        OpenError::Fenced => ClosedBy::Owner(CloseReason::Fenced),
+        OpenError::Corrupt(m) => ClosedBy::Owner(CloseReason::Corrupt(m)),
+        OpenError::Storage(m) => ClosedBy::Owner(CloseReason::StoragePermanent(m)),
+        OpenError::HistoryTrimmed => ClosedBy::Owner(CloseReason::HistoryTrimmed),
+        OpenError::Driver(m) => ClosedBy::Driver(m),
+        OpenError::InvalidName(e) => ClosedBy::Driver(e.to_string()),
+        OpenError::InvalidConfig(m) => ClosedBy::Driver(m),
+    }
+}
+
+/// Closes `live` once no call has started for `idle` and none is running. An owner that closed
+/// on its own (fenced, corrupt, storage failure) stays closed instead of becoming reopenable.
+async fn close_when_idle(inner: Weak<Inner>, live: Weak<Live>, idle: Duration) {
+    loop {
+        let Some(due) = inner.upgrade().map(|i| *i.last_call.lock().unwrap() + idle) else {
+            return;
+        };
+        tokio::time::sleep_until(due).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let mut state = inner.state.lock().unwrap();
+        let LiveState::Live(current) = &*state else {
+            return;
+        };
+        if !std::ptr::eq(Arc::as_ptr(current), live.as_ptr()) {
+            return;
+        }
+        if tokio::time::Instant::now() < *inner.last_call.lock().unwrap() + idle {
+            continue;
+        }
+        // A call holds the owner (state and this watcher's clone aside): wait another period.
+        if Arc::strong_count(current) > 1 {
+            *inner.last_call.lock().unwrap() = tokio::time::Instant::now();
+            continue;
+        }
+        *state = match current.driver.closed() {
+            Some(reason) => LiveState::Failed(Closed { reason }),
+            // Dropping the last `Live` shuts the driver down, and the compactor with it.
+            None => LiveState::Idle,
+        };
+        return;
+    }
 }
 
 /// An open namespace. Clones (and repeated `Engine::open`s) share one owner; dropping the last
 /// handle shuts it down. Once closed (fenced, corrupt, storage failure) it stays closed:
-/// `Engine::open` then starts a new owner.
+/// `Engine::open` then starts a new owner. Closing for being idle (`idle_close_after`) is not a
+/// close: the next call reopens the namespace.
 #[derive(Clone)]
 pub struct NamespaceHandle {
     inner: Arc<Inner>,
@@ -675,48 +958,64 @@ impl NamespaceHandle {
 
     /// Why the handle closed, once it has.
     pub fn closed(&self) -> Option<ClosedBy> {
-        self.inner.driver.closed()
+        self.inner.closed()
     }
 
-    /// Per-phase timings of this handle's recovery; `Some` once `Engine::open` has returned.
+    /// Per-phase timings of the running owner's recovery; `Some` once `Engine::open` has
+    /// returned, `None` while the namespace is closed for being idle.
     pub fn recovery_timings(&self) -> Option<RecoveryTimings> {
-        self.inner.driver.recovery_timings()
+        match &*self.inner.state.lock().unwrap() {
+            LiveState::Live(l) => l.driver.recovery_timings(),
+            LiveState::Idle | LiveState::Failed(_) => None,
+        }
     }
 
     /// Validates and submits `op` under its op id (`OpBuilder::id`).
     pub async fn submit(&self, op: OpBuilder) -> Result<Outcome, SubmitError> {
         let op = op.build().map_err(SubmitError::Invalid)?;
         self.inner
-            .driver
-            .submit(op)
-            .await
-            .map_err(SubmitError::Closed)
+            .check_id_time(&op.op_id)
+            .map_err(SubmitError::Invalid)?;
+        self.submit_op(op).await
     }
 
-    /// The durable outcome of `op_id`; `None` while it is pending or unknown. After the owner
-    /// closes, an op that may have landed is resolved by resubmitting it to a new owner.
+    async fn submit_op(&self, op: Op) -> Result<Outcome, SubmitError> {
+        let live = self.inner.live().await.map_err(SubmitError::Closed)?;
+        live.driver.submit(op).await.map_err(SubmitError::Closed)
+    }
+
+    /// Runs `f` against the owner.
+    async fn query<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Owner) -> R + Send + 'static,
+    ) -> Result<R, Closed> {
+        let live = self.inner.live().await?;
+        live.driver.query(f).await.map_err(query_closed)
+    }
+
+    /// The durable outcome of `op_id`, if this owner still remembers it. `None` means the op is
+    /// pending, unknown, or its outcome was pruned (older than `op_retention_ms`, or beyond
+    /// `max_outcomes`); a pruned op stays `None` for good. After the owner closes, an op that
+    /// may have landed is resolved by resubmitting it to a new owner: it gets its stored
+    /// outcome, or `Outcome::Expired` if the new owner has pruned it.
     pub async fn outcome(&self, op_id: OpId) -> Result<Option<Outcome>, Closed> {
-        self.inner
-            .driver
-            .query(move |o| o.outcome(&op_id))
-            .await
-            .map_err(query_closed)
+        self.query(move |o| o.outcome(&op_id)).await
     }
 
-    /// The live value at `path`; `None` if never written or deleted.
+    /// The live value at `path`; `None` if never written or deleted. A failure is classified
+    /// at the owner's last committed seq, so a stale owner whose view log retention has
+    /// overtaken reads `ReadError::Trimmed`, not `Corrupt`.
     pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        let entry = self.entry(path).await?;
-        self.inner.fetch.value(entry).await
+        let (entry, last) = self.entry(path).await?;
+        self.inner.fetch.value(last, entry).await
     }
 
-    /// The index entry at `path`, tombstones included.
-    async fn entry(&self, path: Path) -> Result<Option<Entry>, ReadError> {
-        self.inner
-            .driver
-            .query(move |o| o.index().get(&path).cloned())
+    /// The index entry at `path`, tombstones included, and the index's `last_seq`.
+    async fn entry(&self, path: Path) -> Result<(Option<Entry>, Seq), ReadError> {
+        self.query(move |o| (o.index().get(&path).cloned(), o.index().last_seq()))
             .await
-            .map_err(|e| ReadError::Closed(query_closed(e)))
+            .map_err(ReadError::Closed)
     }
 
     /// A transaction that records what it reads into the op's `reads`.
@@ -724,7 +1023,7 @@ impl NamespaceHandle {
         Txn {
             ns: self,
             op: Op {
-                op_id: random_op_id(),
+                op_id: new_op_id(),
                 origin: String::new(),
                 requirements: BTreeMap::new(),
                 updates: BTreeMap::new(),
@@ -733,22 +1032,21 @@ impl NamespaceHandle {
         }
     }
 
-    /// The committed state as of `seq`, rebuilt from storage. `seq` must not be beyond this
-    /// owner's last committed seq.
+    /// The committed state as of `seq`, rebuilt from storage: the newest checkpoint at or
+    /// below `seq` that reads intact, then the log up to `seq`. `seq` must not be beyond this
+    /// owner's last committed seq (`ReadError::BeyondLastSeq`).
+    ///
+    /// A failed read re-lists the checkpoints and retries while they changed (at most 3
+    /// attempts), then lists the trim markers once and classifies (spec section 3.6.6):
+    /// `ReadError::Trimmed` when log retention, run by any engine, deliberately deleted the
+    /// history `seq` needs; `ReadError::Busy` when the checkpoints changed under every attempt
+    /// (retry); otherwise `ReadError::Corrupt`.
     pub async fn state_at(&self, seq: Seq) -> Result<Snapshot, ReadError> {
         let last = self
-            .inner
-            .driver
             .query(|o| o.index().last_seq())
             .await
-            .map_err(|e| ReadError::Closed(query_closed(e)))?;
-        if seq > last {
-            return Err(ReadError::BeyondLastSeq {
-                requested: seq,
-                last,
-            });
-        }
-        let index = self.inner.fetch.index_at(seq).await?;
+            .map_err(ReadError::Closed)?;
+        let index = self.inner.fetch.index_at(seq, last).await?;
         Ok(Snapshot {
             seq,
             index,
@@ -794,9 +1092,9 @@ impl Txn<'_> {
     /// version.
     pub async fn read(&mut self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        let entry = self.ns.entry(path.clone()).await?;
+        let (entry, last) = self.ns.entry(path.clone()).await?;
         let version = entry.as_ref().map_or(Seq(0), |e| e.version);
-        let got = self.ns.inner.fetch.value(entry).await?;
+        let got = self.ns.inner.fetch.value(last, entry).await?;
         if CAPTURE_READS {
             self.op.reads.entry(path).or_insert(version);
         }
@@ -828,15 +1126,11 @@ impl Txn<'_> {
     }
 
     /// Submits the op, like `NamespaceHandle::submit`: an op with no updates is
-    /// `SubmitError::Invalid` and nothing is sent.
+    /// `SubmitError::Invalid` and nothing is sent. Its id is always a fresh `new_op_id`, never
+    /// caller-supplied, so it skips `NamespaceHandle::submit`'s future-stamp check.
     pub async fn commit(self) -> Result<Outcome, SubmitError> {
         self.op.validate().map_err(SubmitError::Invalid)?;
-        self.ns
-            .inner
-            .driver
-            .submit(self.op)
-            .await
-            .map_err(SubmitError::Closed)
+        self.ns.submit_op(self.op).await
     }
 }
 
@@ -860,10 +1154,13 @@ impl Snapshot {
         self.index.get(&Path::new(path).ok()?).map(value_info)
     }
 
-    /// The live value at `path` as of `seq`.
+    /// The live value at `path` as of `seq`. `ReadError::Trimmed` if log retention has since
+    /// deleted it (the floor passed `seq`).
     pub async fn read(&self, path: &str) -> Result<Option<Value>, ReadError> {
         let path = Path::new(path).map_err(ReadError::InvalidPath)?;
-        self.fetch.value(self.index.get(&path).cloned()).await
+        self.fetch
+            .value(self.seq, self.index.get(&path).cloned())
+            .await
     }
 }
 
@@ -873,6 +1170,15 @@ mod tests {
 
     fn key(n: u8) -> CacheKey {
         (Key::new(format!("k{n}")).unwrap(), None)
+    }
+
+    #[test]
+    fn memory_from_meminfo_and_cgroup() {
+        let meminfo = "MemTotal:       16384000 kB\nMemFree:         1000 kB\n";
+        assert_eq!(mem_total_bytes(meminfo), Some(16_384_000 * 1024));
+        assert_eq!(mem_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(cgroup_limit_bytes("4294967296\n"), Some(4 << 30));
+        assert_eq!(cgroup_limit_bytes("max\n"), None);
     }
 
     #[test]

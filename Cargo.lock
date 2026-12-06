@@ -1114,6 +1114,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "cambiumdb-core",
+ "sha2 0.11.0",
  "stateright",
 ]
 
@@ -1124,6 +1125,7 @@ dependencies = [
  "bytes",
  "cambiumdb-core",
  "crc32c",
+ "libm",
  "postcard",
  "proptest",
  "serde",

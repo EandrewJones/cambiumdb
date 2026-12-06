@@ -1,10 +1,11 @@
 //! A `Run` stepped to the end is `simulate()`: same fingerprint, stages in order.
+use cambiumdb_core::encoding::decode_segment;
 use cambiumdb_core::mutation::{self, Mutation};
 use cambiumdb_sim::real::{self, simulate, FaultProfile};
 use cambiumdb_sim::scenario::Scenario;
 use cambiumdb_sim::stepping::{
-    CheckPoint, EndCheck, Event, OverrideState, OverrideStatus, OwnerStatus, QuiesceReason, Run,
-    Stage, StartCause, Step,
+    CheckPoint, EndCheck, Event, OverrideState, OverrideStatus, OwnerStatus, QuiesceReason, ReqOp,
+    Run, Stage, StartCause, Step,
 };
 use cambiumdb_sim::storage_model::LatencyProfile;
 
@@ -206,14 +207,18 @@ fn restart_after_crash_is_a_restart() {
     assert!(restarted, "no seed in 0..10 crashed an owner");
 }
 
-/// The numbers of the keys under `/{dir}/`, ascending.
+/// The numbers of the keys under `/{dir}/`, ascending; of a `ckpt/<segment>-<last_seq>` key,
+/// its segment.
 fn numbers(run: &real::RealRun, dir: &str) -> Vec<u64> {
     run.sim
         .storage()
         .objects()
         .keys()
         .filter(|k| k.as_str().contains(&format!("/{dir}/")))
-        .map(|k| k.as_str().rsplit('/').next().unwrap().parse().unwrap())
+        .map(|k| {
+            let last = k.as_str().rsplit('/').next().unwrap();
+            last.split('-').next().unwrap().parse().unwrap()
+        })
         .collect()
 }
 
@@ -244,6 +249,22 @@ fn snapshot_agrees_with_storage() {
     let segments: Vec<u64> = snap.log.iter().map(|l| l.segment).collect();
     assert_eq!(segments, numbers(&done, "log"));
     assert!(!segments.is_empty());
+    // Each slot's cutoff is the one its segment's header records.
+    for l in &snap.log {
+        let (_, bytes) = done
+            .sim
+            .storage()
+            .objects()
+            .iter()
+            .find(|(k, _)| k.as_str().ends_with(&format!("/log/{:020}", l.segment)))
+            .unwrap();
+        let header = decode_segment(bytes).unwrap().header;
+        assert_eq!(
+            l.expiry_cutoff_ms, header.expiry_cutoff_ms,
+            "segment {}",
+            l.segment
+        );
+    }
     let ckpts: Vec<u64> = snap.checkpoints.iter().map(|c| c.segment).collect();
     assert_eq!(ckpts, numbers(&done, "ckpt"));
     for c in &snap.checkpoints {
@@ -258,7 +279,7 @@ fn snapshot_agrees_with_storage() {
     assert_eq!(snap.epochs, numbers(&done, "epoch"));
     let a = &snap.acks;
     assert_eq!(
-        (a.committed + a.conflict + a.not_committed + a.unknown) as usize,
+        (a.committed + a.conflict + a.not_committed + a.unknown + a.expired) as usize,
         done.report.acks.len()
     );
     assert!(a.recent.len() <= 20);
@@ -268,6 +289,29 @@ fn snapshot_agrees_with_storage() {
     assert_eq!(snap.invariants.end, EndCheck::Ok);
     assert!(snap.owners.iter().any(|o| o.is_final));
     assert!(snap.inflight.is_empty());
+}
+
+/// Thinning deletes checkpoints; the snapshot lists only those still stored.
+#[test]
+fn snapshot_drops_thinned_checkpoints() {
+    let mut thinned = 0;
+    for seed in 0..6 {
+        let mut run = Run::new(scenario(seed, false));
+        steps(&mut run);
+        let snap = run.snapshot();
+        let done = run.finish();
+        let listed: Vec<u64> = snap.checkpoints.iter().map(|c| c.segment).collect();
+        assert_eq!(listed, numbers(&done, "ckpt"), "seed {seed}");
+        let landed = done
+            .sim
+            .storage()
+            .history()
+            .keys()
+            .filter(|k| k.as_str().contains("/ckpt/"))
+            .count();
+        thinned += landed - listed.len();
+    }
+    assert!(thinned > 0, "no seed in 0..6 thinned a checkpoint");
 }
 
 #[test]
@@ -354,4 +398,86 @@ fn snapshot_json_shape() {
     assert_eq!(v["invariants"]["end"]["state"], "pending");
     assert!(v["invariants"]["per_step"].is_null());
     assert!(v["overrides"].as_array().unwrap().is_empty());
+    // 30 steps in, no cutoff has been raised yet; each owner's clock is within the skew bound.
+    assert_eq!(v["owners"][0]["expiry_cutoff_ms"], 0);
+    assert_eq!(v["acks"]["expired"], 0);
+    let skew = v["owners"][0]["clock_skew_ms"].as_i64().unwrap();
+    assert!(skew.unsigned_abs() <= real::CLOCK_SKEW_MS, "{skew}");
+}
+
+#[test]
+fn a_standard_run_reaches_a_cutoff_and_expired_acks() {
+    // With the sim clock, op ids carry time and the owners' clocks run, so a real run raises a
+    // cutoff and acks `expired`; the snapshot shows both, and the cutoff of a log slot.
+    let snap = (0..50)
+        .find_map(|seed| {
+            let mut run = Run::new(scenario(seed, false));
+            steps(&mut run);
+            let snap = run.snapshot();
+            (snap.acks.expired > 0).then_some(snap)
+        })
+        .expect("no seed in 0..50 acks anything expired");
+    assert!(
+        snap.owners.iter().any(|o| o.expiry_cutoff_ms > 0),
+        "no owner raised its cutoff"
+    );
+    assert!(
+        snap.log.iter().any(|l| l.expiry_cutoff_ms > 0),
+        "no segment recorded a cutoff"
+    );
+    assert!(snap.owners.iter().any(|o| o.clock_skew_ms != 0));
+}
+
+#[test]
+fn compactor_events_and_views() {
+    // The compactor's work shows up as its own event kinds, and as `compactors` in the
+    // snapshot; the owner events keep their meaning (no owner puts or deletes a checkpoint
+    // or summary; owners still list and read checkpoints in recovery).
+    let mut run = Run::new(scenario(42, false));
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut owner_ckpt_puts = 0;
+    let mut saw_granted_view = false;
+    while let Some(step) = run.step() {
+        for e in &step.events {
+            kinds.insert(e.kind());
+            if let Event::RequestSent { key, op, .. } = e {
+                let writes = matches!(op, ReqOp::Put | ReqOp::Delete);
+                if writes && (key.contains("/ckpt/") || key.contains("/sum/")) {
+                    owner_ckpt_puts += 1;
+                }
+            }
+        }
+        saw_granted_view |= run.snapshot().compactors.iter().any(|c| c.granted);
+    }
+    for k in [
+        "compactor_started",
+        "compactor_request_sent",
+        "compactor_reply",
+        "notice_sent",
+        "granted",
+        "released",
+        "compactor_phase_changed",
+    ] {
+        assert!(kinds.contains(k), "no {k} event");
+    }
+    assert_eq!(owner_ckpt_puts, 0, "an owner wrote a checkpoint or summary");
+    assert!(
+        saw_granted_view,
+        "no snapshot showed a compactor holding the grant"
+    );
+    let snap = run.snapshot();
+    assert!(
+        snap.compactors
+            .iter()
+            .enumerate()
+            .all(|(i, c)| c.compactor == i),
+        "compactor views are by slot"
+    );
+    assert!(
+        !snap.checkpoints.is_empty(),
+        "compactor checkpoints reach the snapshot"
+    );
+    let json: serde_json::Value = serde_json::from_str(&snap.to_json()).unwrap();
+    assert_eq!(json["compactors"][0]["compactor"], 0);
+    assert_eq!(json["compactors"][0]["status"]["state"], "live");
 }

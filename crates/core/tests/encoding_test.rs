@@ -22,6 +22,7 @@ fn header(first: u64, last: u64) -> SegmentHeader {
         first_seq: Seq(first),
         last_seq: Seq(last),
         prev_hash: [5; 32],
+        expiry_cutoff_ms: 0,
     }
 }
 fn entry(id: u8, path: &str, payload: &[u8]) -> LogEntry {
@@ -49,7 +50,7 @@ fn entry(id: u8, path: &str, payload: &[u8]) -> LogEntry {
         },
     );
     LogEntry {
-        op_id: OpId([id; 16]),
+        op_id: OpId::new(0, [id; 10]),
         origin: "o".into(),
         status: LogStatus::Committed {
             seq: Seq(id as u64),
@@ -132,7 +133,7 @@ fn wrong_magic_or_version_is_corrupt() {
     m[0] = b'X';
     assert!(decode_segment(&m).is_err());
     let mut v = enc.clone();
-    v[4] = 3;
+    v[4] = 4;
     assert!(decode_segment(&v).is_err());
     assert!(decode_segment(&enc[..3]).is_err());
     assert!(decode_segment(&[]).is_err());
@@ -164,10 +165,10 @@ fn checkpoint_round_trips_including_outcomes() {
         },
     );
     let mut outcomes = BTreeMap::new();
-    outcomes.insert(OpId([1; 16]), Outcome::Committed { seq: Seq(3) });
-    outcomes.insert(OpId([2; 16]), Outcome::NotCommitted);
+    outcomes.insert(OpId::new(0, [1; 10]), Outcome::Committed { seq: Seq(3) });
+    outcomes.insert(OpId::new(0, [2; 10]), Outcome::NotCommitted);
     outcomes.insert(
-        OpId([3; 16]),
+        OpId::new(0, [3; 10]),
         Outcome::Conflict {
             record: ConflictRecord {
                 failed: vec![FailedRequirement {
@@ -187,6 +188,8 @@ fn checkpoint_round_trips_including_outcomes() {
         epoch: Epoch(1),
         entries,
         outcomes,
+        expiry_cutoff_ms: 0,
+        epoch_starts: vec![SegNo(1), SegNo(7)],
     };
     let enc = encode_checkpoint(&ck);
     assert_eq!(decode_checkpoint(&enc).unwrap(), ck);
@@ -206,13 +209,16 @@ fn keys_are_zero_padded_to_20_digits() {
         "ns/ns1/epoch/00000000000000000001"
     );
     assert_eq!(
-        keys::ckpt(&ns(), SegNo(u64::MAX)).as_str(),
-        "ns/ns1/ckpt/18446744073709551615"
+        keys::ckpt(&ns(), SegNo(u64::MAX), Seq(3)).as_str(),
+        "ns/ns1/ckpt/18446744073709551615-00000000000000000003"
     );
     assert!(k.as_str().starts_with(keys::log_prefix(&ns()).as_str()));
     assert_eq!(keys::epoch_prefix(&ns()).as_str(), "ns/ns1/epoch/");
     assert_eq!(keys::ckpt_prefix(&ns()).as_str(), "ns/ns1/ckpt/");
-    assert_eq!(keys::parse_number(&keys::blob(&ns(), &[0; 32])), None);
+    assert_eq!(
+        keys::parse_number(&keys::blob(&ns(), SegNo(1), &[0; 32])),
+        None
+    );
 }
 
 #[test]
@@ -220,8 +226,12 @@ fn blob_key_is_lowercase_hex() {
     let mut h = [0u8; 32];
     h[0] = 0xAB;
     h[31] = 0x0F;
-    let k = keys::blob(&ns(), &h);
-    assert_eq!(k.as_str(), format!("ns/ns1/blob/ab{}0f", "00".repeat(30)));
+    let k = keys::blob(&ns(), SegNo(7), &h);
+    assert_eq!(
+        k.as_str(),
+        format!("ns/ns1/blob/00000000000000000007/ab{}0f", "00".repeat(30))
+    );
+    assert_eq!(keys::parse_blob(&k), Some((SegNo(7), h)));
 }
 
 #[test]
@@ -281,14 +291,14 @@ fn golden_inline_segment() -> Segment {
         },
     );
     let committed = LogEntry {
-        op_id: OpId([1; 16]),
+        op_id: OpId::new(0, [1; 10]),
         origin: "o".into(),
         status: LogStatus::Committed { seq: Seq(1) },
         updates,
         reads: BTreeMap::new(),
     };
     let rejected = LogEntry {
-        op_id: OpId([2; 16]),
+        op_id: OpId::new(0, [2; 10]),
         origin: "o".into(),
         status: LogStatus::Rejected {
             record: ConflictRecord {
@@ -329,15 +339,17 @@ fn golden_checkpoint() -> Checkpoint {
                 size: 2,
             },
         )]),
-        outcomes: BTreeMap::from([(OpId([1; 16]), Outcome::Committed { seq: Seq(3) })]),
+        outcomes: BTreeMap::from([(OpId::new(0, [1; 10]), Outcome::Committed { seq: Seq(3) })]),
+        expiry_cutoff_ms: 0,
+        epoch_starts: vec![],
     }
 }
 
 // Pinned on-disk bytes. If these fail, the stored format changed (field/variant order of a
 // serde type, postcard, or the framing): that breaks every existing segment and checkpoint.
-const GOLDEN_FENCE: &str = "4344424c028c7b01223a000000036e73310703090909090909090909090909090909092a0504050505050505050505050505050505050505050505050505050505050505050500";
-const GOLDEN_INLINE: &str = "4344424c02fe12064183000000036e73310703090909090909090909090909090909092a010105050505050505050505050505050505050505050505050505050505050505050201010101010101010101010101010101016f00010101610000000002c2b3f7ac0f01016b01760002020202020202020202020202020202016f010101610005010101016201010161016869";
-const GOLDEN_CKPT: &str = "43444243023d4e9c9d036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0cc2b3f7ac0f000201010101010101010101010101010101010003";
+const GOLDEN_FENCE: &str = "4344424c03c7040c193b000000036e73310703090909090909090909090909090909092a050405050505050505050505050505050505050505050505050505050505050505050000";
+const GOLDEN_INLINE: &str = "4344424c03743bca0784000000036e73310703090909090909090909090909090909092a01010505050505050505050505050505050505050505050505050505050505050505000200000000000001010101010101010101016f00010101610000000002c2b3f7ac0f01016b01760000000000000002020202020202020202016f010101610005010101016201010161016869";
+const GOLDEN_CKPT: &str = "434442430394f567d7036e733102030404040404040404040404040404040404040404040404040404040404040404010101610300020a0cc2b3f7ac0f0002010000000000000101010101010101010100030000";
 
 #[test]
 fn golden_fence_segment_bytes() {
@@ -449,7 +461,7 @@ fn version_1_is_rejected() {
 fn short_bodies_are_rejected_past_the_header() {
     let framed = |magic: &[u8; 4], body: &[u8]| {
         let mut buf = magic.to_vec();
-        buf.push(2);
+        buf.push(3);
         buf.extend_from_slice(&crc32c::crc32c(body).to_le_bytes());
         buf.extend_from_slice(body);
         buf
@@ -480,4 +492,37 @@ fn short_bodies_are_rejected_past_the_header() {
         decode_checkpoint(&framed(b"CDBC", &[])).unwrap_err().reason,
         "undecodable checkpoint"
     );
+}
+
+#[test]
+fn summary_key_and_frame() {
+    let k = keys::sum(&ns(), SegNo(7), Seq(9));
+    assert_eq!(
+        k.as_str(),
+        "ns/ns1/sum/00000000000000000007-00000000000000000009"
+    );
+    assert_eq!(keys::parse_sum(&k), Some((SegNo(7), Seq(9))));
+    assert_eq!(keys::parse_sum(&keys::ckpt(&ns(), SegNo(7), Seq(9))), None);
+    assert_eq!(keys::parse_sum(&keys::epoch(&ns(), Epoch(7))), None);
+    assert_eq!(
+        keys::parse_ckpt(&keys::ckpt(&ns(), SegNo(7), Seq(9))),
+        Some((SegNo(7), Seq(9)))
+    );
+    assert_eq!(keys::parse_ckpt(&k), None);
+    let s = CheckpointSummary {
+        segment: SegNo(7),
+        last_seq: Seq(9),
+        checkpoint_sha256: [1; 32],
+        pinned_segments: vec![SegNo(2)],
+        pinned_blobs: vec![],
+        epoch_starts: vec![SegNo(1)],
+        blobs_written: vec![],
+        covers_from: SegNo(3),
+    };
+    let enc = encode_summary(&s);
+    assert_eq!(&enc[..4], b"CDBS");
+    assert_eq!(decode_summary(&enc).unwrap(), s);
+    // A checkpoint's bytes are not a summary and vice versa.
+    assert!(decode_checkpoint(&enc).is_err());
+    assert!(decode_summary(&encode_checkpoint(&golden_checkpoint())).is_err());
 }
