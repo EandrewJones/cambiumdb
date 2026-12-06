@@ -107,7 +107,7 @@ Whether a namespace runs log retention is fixed when it is created, by its first
 - Two first opens with different settings race: one creates the namespace, the other gets `InvalidConfig`.
 - `keep_checkpoints` may differ between engines on one namespace. The smallest decides how much history is kept.
 - Switching a namespace on or off needs a migration, which is not built.
-- A damaged or missing `epoch/` record makes the next open fail `Corrupt`: `epoch/` objects are never deleted.
+- A damaged or missing newest `epoch/` record (the one each open reads) makes the next open fail `Corrupt`: `epoch/` objects are never deleted. Older records are not read.
 - An open of an existing namespace reads the newest `epoch/` record first: one GET round trip slower (about 20 to 30 ms on Standard) and about $0.0000004 more (cost model §8). The first open reads none.
 
 ### What it deletes

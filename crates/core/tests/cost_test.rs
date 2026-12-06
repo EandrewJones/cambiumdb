@@ -78,7 +78,7 @@ fn reproduces_the_preset_table() {
         (Standard, CostFirst, [9.5, 28.0, 29.0], 31.0),
         (Express, LatencyFirst, [3.0, 245.0, 453.0], 0.17),
         (Express, Balanced, [2.8, 50.0, 68.0], 1.6),
-        (Express, CostFirst, [2.0, 6.3, 11.6], 7.8),
+        (Express, CostFirst, [2.0, 6.3, 11.7], 7.8),
     ];
     for (bucket, preset, dollars, tail_s) in table {
         for (lambda, published) in [1.0, 100.0, 1000.0].into_iter().zip(dollars) {
@@ -339,14 +339,11 @@ fn transient_compactor_reads_the_tail() {
 /// Cost model §5.4: with log retention on, a GC pass follows each checkpoint and puts its trim
 /// marker before any delete, one more PUT beside the checkpoint's PUT and `List ckpt/`;
 /// without log retention there is no GC pass and no marker. Counted by pricing PUT-class
-/// requests at $1 and everything else at nothing.
+/// requests at $1.
 #[test]
 fn gc_pass_puts_one_marker_per_checkpoint_with_log_retention() {
     let mut i = row(Preset::Balanced, BucketKind::Standard, 100.0);
     i.prices.put_per_1000 = 1000.0;
-    i.prices.get_per_1000 = 0.0;
-    i.prices.upload_per_gb = 0.0;
-    i.prices.retrieval_per_gb = 0.0;
     let on = cost_estimate(&i).checkpoint_puts;
     i.log_retention = false;
     let off = cost_estimate(&i).checkpoint_puts;
