@@ -10,7 +10,7 @@ use crate::compaction::{CompactionPool, CompactorHandle};
 use crate::driver::{Clock, Driver, DriverHandle, QueryError, SystemClock};
 use bytes::Bytes;
 use cambiumdb_core::index::Index;
-use cambiumdb_core::owner::{CloseReason, Owner};
+use cambiumdb_core::owner::{CloseReason, Owner, Retention};
 use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader, ValueRead};
 use cambiumdb_core::storage::{Key, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
@@ -87,9 +87,9 @@ pub enum OpenError {
     HistoryTrimmed,
     /// The engine's configuration is invalid (`EngineConfig::validate`, checked when the
     /// engine was built), or disagrees with the namespace's: its compactor runs log retention
-    /// where the namespace was created without it, or the reverse (an engine with no
-    /// compactor counts as off). Whether a namespace runs log retention is fixed at its first
-    /// open (spec section 3.6.11); nothing was written.
+    /// where the namespace was created without it, or the reverse. An engine with no
+    /// compactor deletes nothing and never disagrees. Whether a namespace runs log retention
+    /// is fixed at its first open (spec section 3.6.11); nothing was written.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     /// The driver stopped before recovery finished (a panic in the owner or the backend).
@@ -510,12 +510,16 @@ struct Opener {
 }
 
 impl Opener {
-    /// The `log_retention` this engine runs on every namespace: its compactor's, `None`
-    /// without a compactor. A namespace records whether it is on at its first open; an open
-    /// (and so a compactor) that differs fails `OpenError::InvalidConfig` (spec section
-    /// 3.6.11). `keep_checkpoints` may differ between engines.
-    fn log_retention(&self) -> Option<LogRetention> {
-        self.compactor.and_then(|c| c.log_retention)
+    /// The `log_retention` this engine runs on every namespace: its compactor's. A namespace
+    /// records whether it is on at its first open; an open (and so a compactor) that differs
+    /// fails `OpenError::InvalidConfig` (spec section 3.6.11). `keep_checkpoints` may differ
+    /// between engines. An engine without a compactor deletes nothing: it opens either kind
+    /// of namespace, and a namespace it creates runs retention off.
+    fn retention(&self) -> Retention {
+        match self.compactor {
+            Some(c) => Retention::Compactor(c.log_retention),
+            None => Retention::NoCompactor,
+        }
     }
 
     fn fetcher(&self, ns: Namespace) -> Fetcher {
@@ -537,7 +541,7 @@ impl Opener {
             self.owner.clone(),
             ns.clone(),
             instance,
-            self.log_retention(),
+            self.retention(),
             clock.now(),
         );
         let storage = self.storage.clone();

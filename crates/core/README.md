@@ -21,7 +21,7 @@ assert!(index.check(&path, &Requirement::Absent).is_ok());
 assert!(index.check(&path, &Requirement::Exists).is_err());
 ```
 
-To drive an `Owner` yourself, call `Owner::new(config, namespace, instance, now)`, feed `Input::Submit`, `Input::Tick` and `Input::Storage` to `handle`, and drain `Output` values with `poll`. `crates/core/tests/owner_commit_test.rs` shows complete examples.
+To drive an `Owner` yourself, call `Owner::new(config, namespace, instance, retention, now)` (`Retention::NoCompactor` when nothing beside it deletes), feed `Input::Submit`, `Input::Tick` and `Input::Storage` to `handle`, and drain `Output` values with `poll`. `crates/core/tests/owner_commit_test.rs` shows complete examples.
 
 ## Features
 

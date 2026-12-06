@@ -1272,9 +1272,11 @@ async fn history_floor(storage: &TestStorage, name: &str) -> Seq {
 }
 
 /// Whether a namespace runs log retention is fixed at its first open (spec section 3.6.11):
-/// an engine with it off (or with no compactor) fails `InvalidConfig` on a retention-on
-/// namespace and writes nothing; one with it on opens, whatever its `keep_checkpoints`, and
-/// classifies the trim by its marker.
+/// an engine whose compactor runs it off fails `InvalidConfig` on a retention-on namespace and
+/// writes nothing; one with it on opens, whatever its `keep_checkpoints`, and classifies the
+/// trim by its marker. An engine with no compactor deletes nothing, so it opens too and
+/// carries the namespace's setting forward (ruling R77); the off compactor is still refused
+/// after it.
 #[tokio::test]
 async fn open_with_another_log_retention_is_invalid_config() {
     let storage = Arc::new(TestStorage::default());
@@ -1287,16 +1289,29 @@ async fn open_with_another_log_retention_is_invalid_config() {
         )
         .await
     };
-    let before = epochs().await;
-    for (keep, compactor) in [(None, true), (None, false)] {
-        let other = engine_on(&storage, keep, compactor);
-        match other.open("fixed").await {
+    let refused = || async {
+        let before = epochs().await;
+        match engine_on(&storage, None, true).open("fixed").await {
             Err(OpenError::InvalidConfig(m)) => assert!(m.contains("fixed at creation"), "{m}"),
-            Err(e) => panic!("keep {keep:?}, compactor {compactor}: {e:?}"),
-            Ok(_) => panic!("keep {keep:?}, compactor {compactor}: opened"),
+            Err(e) => panic!("retention off: {e:?}"),
+            Ok(_) => panic!("retention off: opened"),
         }
-    }
-    assert_eq!(epochs().await, before, "the refused opens claimed no epoch");
+        assert_eq!(epochs().await, before, "the refused open claimed no epoch");
+    };
+    refused().await;
+    let plain = engine_on(&storage, None, false);
+    let ns = engine_open(&plain, "fixed").await;
+    assert!(matches!(
+        ns.state_at(seqs[0]).await,
+        Err(ReadError::Trimmed { .. })
+    ));
+    drop(ns);
+    drop(plain);
+    let newest = epochs().await.into_iter().max().expect("an epoch");
+    let record =
+        cambiumdb_core::encoding::decode_epoch_record(&get(&storage.inner, &newest).await).unwrap();
+    assert!(record.log_retention, "the compactor-less claim keeps on");
+    refused().await;
     for keep in [1, 5] {
         let same = engine_on(&storage, Some(keep), true);
         let ns = engine_open(&same, "fixed").await;

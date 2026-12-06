@@ -14,7 +14,7 @@ pub mod arb;
 use bytes::Bytes;
 use cambiumdb_core::encoding::{encode_segment_filled, segment_hash};
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, Retention, StateMachine};
 use cambiumdb_core::storage::{Key, PutOutcome, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,7 +137,7 @@ impl ScriptedStorage {
         self.start_retained(config, ns, instance, None)
     }
 
-    /// `start`, with the owner's `log_retention`.
+    /// `start`, beside a compactor running `log_retention`.
     pub fn start_retained(
         &mut self,
         config: OwnerConfig,
@@ -145,8 +145,18 @@ impl ScriptedStorage {
         instance: InstanceId,
         log_retention: Option<cambiumdb_core::retention::LogRetention>,
     ) -> Owner {
-        let (mut owner, initial) =
-            Owner::new(config, ns.clone(), instance, log_retention, self.now);
+        self.start_as(config, ns, instance, Retention::Compactor(log_retention))
+    }
+
+    /// `start`, with the owner's `retention`.
+    pub fn start_as(
+        &mut self,
+        config: OwnerConfig,
+        ns: &Namespace,
+        instance: InstanceId,
+        retention: Retention,
+    ) -> Owner {
+        let (mut owner, initial) = Owner::new(config, ns.clone(), instance, retention, self.now);
         for out in initial {
             self.accept(out);
         }

@@ -8,7 +8,7 @@ use cambiumdb_core::encoding::{
 };
 use cambiumdb_core::index::replay;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner, SkipKind};
+use cambiumdb_core::owner::{CloseReason, Notice, Output, Owner, Retention, SkipKind};
 use cambiumdb_core::retention::LogRetention;
 use cambiumdb_core::storage::{PutOutcome, StorageError, StorageRequest, StorageResponse};
 use cambiumdb_core::types::*;
@@ -39,7 +39,7 @@ fn assert_serving(owner: &Owner, s: &ScriptedStorage) {
 #[test]
 fn fresh_namespace_claims_epoch_1_and_writes_fence_at_slot_1() {
     let mut s = ScriptedStorage::new();
-    let (owner, initial) = Owner::new(cfg(), ns(), US, None, Instant(0));
+    let (owner, initial) = Owner::new(cfg(), ns(), US, Retention::Compactor(None), Instant(0));
     assert_eq!(owner.phase_name(), "claim_epoch");
     assert!(
         matches!(
@@ -268,6 +268,81 @@ fn ambiguous_first_claim_against_a_rival_of_the_other_setting_is_invalid_config(
     );
     assert!(epoch_setting(&s, 1), "the rival's record stands");
     assert!(!s.objects.contains_key(&keys::epoch(&ns(), Epoch(2))));
+}
+
+/// An engine with no compactor deletes nothing, so its owner is exact on either kind of
+/// namespace (ruling R77): it does not compare, it carries the newest record's setting
+/// forward. A compactor engine with the other setting is still refused afterwards.
+#[test]
+fn an_owner_without_a_compactor_adopts_the_namespace_setting() {
+    for recorded in [true, false] {
+        let mut s = ScriptedStorage::new();
+        s.insert(keys::epoch(&ns(), Epoch(1)), epoch_record(1, recorded));
+        let owner = s.start_as(cfg(), &ns(), US, Retention::NoCompactor);
+        assert_serving(&owner, &s);
+        assert_eq!(
+            epoch_setting(&s, 2),
+            recorded,
+            "the claim carries the setting"
+        );
+        assert_eq!(epoch_gets(&s), vec![&keys::epoch(&ns(), Epoch(1))]);
+        assert_eq!(owner.compactor_seed().log_retention, recorded);
+
+        let other = if recorded { None } else { keep(2) };
+        s.closed = None;
+        s.start_retained(cfg(), &ns(), InstanceId([5; 16]), other);
+        assert!(
+            matches!(&s.closed, Some(CloseReason::InvalidConfig(_))),
+            "recorded {recorded}: {:?}",
+            s.closed
+        );
+        assert!(!s.objects.contains_key(&keys::epoch(&ns(), Epoch(3))));
+    }
+}
+
+/// A first open without a compactor (nothing listed) records retention off.
+#[test]
+fn a_first_open_without_a_compactor_records_off() {
+    let mut s = ScriptedStorage::new();
+    let owner = s.start_as(cfg(), &ns(), US, Retention::NoCompactor);
+    assert_serving(&owner, &s);
+    assert!(!epoch_setting(&s, 1));
+    assert!(epoch_gets(&s).is_empty());
+}
+
+/// Without a compactor, the claim's `Ambiguous` Get compares against the adopted record, so a
+/// put that landed is recognised as ours; and a lost first-open race adopts the winner's.
+#[test]
+fn an_owner_without_a_compactor_resolves_its_own_adopted_claim() {
+    let mut s = ScriptedStorage::new();
+    s.insert(keys::epoch(&ns(), Epoch(1)), epoch_record(1, true));
+    let e2 = keys::epoch(&ns(), Epoch(2));
+    let e2c = e2.clone();
+    s.on(
+        move |r| is_put_to(r, &e2c),
+        Action::ApplyThen(StorageResponse::Put(Err(StorageError::Ambiguous))),
+    );
+    let owner = s.start_as(cfg(), &ns(), US, Retention::NoCompactor);
+    assert_serving(&owner, &s);
+    assert!(epoch_setting(&s, 2));
+    assert!(
+        epoch_gets(&s).contains(&&e2),
+        "the Ambiguous put was resolved by a Get"
+    );
+
+    let mut s = ScriptedStorage::new();
+    let e1 = keys::epoch(&ns(), Epoch(1));
+    let e1c = e1.clone();
+    s.on(
+        move |r| is_put_to(r, &e1c),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(e1, epoch_record(9, true));
+        })),
+    );
+    let owner = s.start_as(cfg(), &ns(), US, Retention::NoCompactor);
+    assert_serving(&owner, &s);
+    assert!(epoch_setting(&s, 1), "the winner's record stands");
+    assert!(epoch_setting(&s, 2), "the loser adopts it");
 }
 
 /// A listed `epoch/0` (never written by an owner) is checked like any predecessor.
@@ -1355,7 +1430,7 @@ fn awaits_only_requests_still_pending() {
             })
             .collect()
     };
-    let (mut owner, initial) = Owner::new(cfg(), ns(), US, None, Instant(0));
+    let (mut owner, initial) = Owner::new(cfg(), ns(), US, Retention::Compactor(None), Instant(0));
     let list = storage_reqs(initial);
     assert_eq!(list.len(), 1);
     assert!(owner.awaits(list[0]));

@@ -16,7 +16,7 @@ use crate::invariants::LogChecker;
 use crate::real::{check_parts, namespace, RealRun};
 use crate::scenario::{Action, Override, Scenario, Trigger};
 use crate::scheduler::{Sim, SimReport};
-use cambiumdb_core::owner::Owner;
+use cambiumdb_core::owner::{Owner, Retention};
 use cambiumdb_core::types::{InstanceId, Instant};
 use rand_chacha::rand_core::RngCore;
 use serde::{Deserialize, Serialize};
@@ -179,21 +179,20 @@ impl Run {
         }
         let instances = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::clone(&instances);
-        // Every owner opens with the run's compactors' setting, which the namespace records.
-        let log_retention = cfg.compactors.config.log_retention;
+        // Every owner opens with the run's compactors' setting, which the namespace records; a
+        // run without compactors stands for engines that run none (ruling R77).
+        let retention = if cfg.compactors.count == 0 {
+            Retention::NoCompactor
+        } else {
+            Retention::Compactor(cfg.compactors.config.log_retention)
+        };
         let sim = Sim::build(
             cfg,
             move |now, rng| {
                 let mut id = [0u8; 16];
                 rng.fill_bytes(&mut id);
                 ids.borrow_mut().push(InstanceId(id));
-                Owner::new(
-                    owner.clone(),
-                    namespace(),
-                    InstanceId(id),
-                    log_retention,
-                    now,
-                )
+                Owner::new(owner.clone(), namespace(), InstanceId(id), retention, now)
             },
             Some(Box::new(LogChecker::new(namespace()))),
             recording,

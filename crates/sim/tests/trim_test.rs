@@ -103,7 +103,7 @@ fn scripted_restart_reaches_t29() {
     use bytes::Bytes;
     use cambiumdb_core::coverage::Transition;
     use cambiumdb_core::keys;
-    use cambiumdb_core::owner::{Notice, Owner};
+    use cambiumdb_core::owner::{Notice, Owner, Retention};
     use cambiumdb_core::types::{InstanceId, SegNo, Seq};
     use cambiumdb_sim::invariants::marker_landed;
     use cambiumdb_sim::scheduler::CompactorSetup;
@@ -149,7 +149,7 @@ fn scripted_restart_reaches_t29() {
             FaultProfile::Trim.owner_config(),
             real::namespace(),
             InstanceId([7; 16]),
-            real::compactor_config(FaultProfile::Trim).log_retention,
+            Retention::Compactor(real::compactor_config(FaultProfile::Trim).log_retention),
             now,
         )
     });

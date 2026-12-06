@@ -3,10 +3,11 @@
 //! puts, stalls. Racing first opens with different settings leave exactly one owner serving
 //! and the other closed `InvalidConfig`, in either order; a later open with another setting
 //! closes `InvalidConfig` and writes nothing, one with the same setting serves (another
-//! `keep_checkpoints` included).
+//! `keep_checkpoints` included). An owner without a compactor deletes nothing: it serves on
+//! either kind of namespace and carries the setting forward (ruling R77).
 use cambiumdb_core::encoding::decode_epoch_record;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Owner};
+use cambiumdb_core::owner::{CloseReason, Owner, Retention};
 use cambiumdb_core::retention::LogRetention;
 use cambiumdb_core::types::{InstanceId, Instant};
 use cambiumdb_sim::real::{self, FaultProfile};
@@ -15,12 +16,14 @@ use cambiumdb_sim::{LatencyProfile, Sim, SimConfig};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const KEEP_1: Option<LogRetention> = Some(LogRetention {
+const KEEP_1: Retention = Retention::Compactor(Some(LogRetention {
     keep_checkpoints: 1,
-});
-const KEEP_3: Option<LogRetention> = Some(LogRetention {
+}));
+const KEEP_3: Retention = Retention::Compactor(Some(LogRetention {
     keep_checkpoints: 3,
-});
+}));
+const OFF: Retention = Retention::Compactor(None);
+const NO_COMPACTOR: Retention = Retention::NoCompactor;
 
 /// The standard profile's faults and latency, no workload, no compactors, no crashes or
 /// pauses: only the opens race.
@@ -42,7 +45,7 @@ fn opens_only(seed: u64) -> SimConfig {
 }
 
 /// A simulation whose owners open with the settings `next` yields, in start order.
-fn sim_with(seed: u64, next: Rc<RefCell<Vec<Option<LogRetention>>>>) -> Sim<Owner> {
+fn sim_with(seed: u64, next: Rc<RefCell<Vec<Retention>>>) -> Sim<Owner> {
     let mut started = 0u8;
     Sim::new(opens_only(seed), move |now, _| {
         started += 1;
@@ -73,7 +76,7 @@ fn recorded(sim: &Sim<Owner>) -> Vec<(u64, bool)> {
 fn racing_first_opens_with_different_settings_leave_one_owner() {
     let mut winners = [0usize; 2];
     for seed in 0..200 {
-        let settings = [KEEP_1, None];
+        let settings = [KEEP_1, OFF];
         let next = Rc::new(RefCell::new(settings.to_vec()));
         let mut sim = sim_with(seed, next);
         sim.start_owner(Instant(0));
@@ -82,7 +85,7 @@ fn racing_first_opens_with_different_settings_leave_one_owner() {
         let [(1, on)] = epochs.as_slice() else {
             panic!("seed {seed}: one epoch claimed, got {epochs:?}");
         };
-        let winner = settings.iter().position(|s| s.is_some() == *on).unwrap();
+        let winner = usize::from(!*on);
         winners[winner] += 1;
         let report = sim.report();
         assert!(
@@ -114,7 +117,7 @@ fn racing_first_opens_with_different_settings_leave_one_owner() {
 #[test]
 fn later_opens_check_the_recorded_setting() {
     for seed in 0..50 {
-        let next = Rc::new(RefCell::new(vec![KEEP_1, None, KEEP_3]));
+        let next = Rc::new(RefCell::new(vec![KEEP_1, OFF, KEEP_3]));
         let mut sim = sim_with(seed, next);
         while sim.advance() {}
         let other = sim.start_owner(sim.now());
@@ -138,6 +141,83 @@ fn later_opens_check_the_recorded_setting() {
         );
         assert_eq!(recorded(&sim), [(1, true), (2, true)], "seed {seed}");
     }
+}
+
+/// An owner without a compactor serves on a retention-on namespace and its claim records on;
+/// a retention-off owner after it is still refused, and writes nothing. Racing a first open
+/// against a retention-on owner, it never closes `InvalidConfig`: it adopts the winner's.
+#[test]
+fn an_owner_without_a_compactor_adopts_the_setting() {
+    for seed in 0..50 {
+        let next = Rc::new(RefCell::new(vec![KEEP_1, NO_COMPACTOR, OFF]));
+        let mut sim = sim_with(seed, next);
+        while sim.advance() {}
+        let plain = sim.start_owner(sim.now());
+        while sim.advance() {}
+        assert_eq!(
+            sim.machine(plain).map(Owner::phase_name),
+            Some("serving"),
+            "seed {seed}"
+        );
+        assert_eq!(recorded(&sim), [(1, true), (2, true)], "seed {seed}");
+        let other = sim.start_owner(sim.now());
+        while sim.advance() {}
+        let refused: Vec<_> = sim
+            .report()
+            .closed
+            .iter()
+            .zip(sim.close_slots())
+            .filter(|(c, _)| !matches!(c, CloseReason::Fenced))
+            .map(|(c, &slot)| (matches!(c, CloseReason::InvalidConfig(_)), slot))
+            .collect();
+        assert_eq!(
+            refused,
+            [(true, other)],
+            "seed {seed}: {:?}",
+            sim.report().closed
+        );
+        assert_eq!(
+            recorded(&sim),
+            [(1, true), (2, true)],
+            "seed {seed}: nothing written"
+        );
+    }
+    let mut created = [0usize; 2];
+    for seed in 0..200 {
+        let next = Rc::new(RefCell::new(vec![NO_COMPACTOR, KEEP_1]));
+        let mut sim = sim_with(seed, next);
+        sim.start_owner(Instant(0));
+        while sim.advance() {}
+        let epochs = recorded(&sim);
+        let Some(&(1, on)) = epochs.first() else {
+            panic!("seed {seed}: no epoch/1: {epochs:?}");
+        };
+        created[usize::from(on)] += 1;
+        assert!(
+            epochs.iter().all(|&(_, e)| e == on),
+            "seed {seed}: every record holds epoch/1's: {epochs:?}"
+        );
+        // The compactor-less owner (slot 0) never closes InvalidConfig; the retention-on one
+        // does exactly when the compactor-less owner created the namespace (off).
+        for (c, &slot) in sim.report().closed.iter().zip(sim.close_slots()) {
+            match c {
+                CloseReason::Fenced => {}
+                CloseReason::InvalidConfig(_) if slot == 1 && !on => {}
+                other => panic!("seed {seed}: slot {slot} closed {other:?}, epochs {epochs:?}"),
+            }
+        }
+        if !on {
+            assert!(
+                sim.close_slots().contains(&1),
+                "seed {seed}: the retention-on owner opened an off namespace"
+            );
+        }
+    }
+    eprintln!("epoch/1 created off: {}, on: {}", created[0], created[1]);
+    assert!(
+        created.iter().all(|&n| n > 0),
+        "both orderings occur: {created:?}"
+    );
 }
 
 /// The simulator builds its compactors through the namespace check too: a trim run (log

@@ -103,7 +103,8 @@ Off by default: with `log_retention: None` the engine deletes old checkpoints (t
 ### One setting per namespace
 
 Whether a namespace runs log retention is fixed when it is created, by its first open, and recorded in every `epoch/<e>` object.
-- An engine whose compactor has it the other way, or that runs no compactor, on a retention-on namespace, fails `open` with `OpenError::InvalidConfig` and writes nothing. So does a retention-on engine on a namespace created without it.
+- An engine whose compactor runs it off, on a retention-on namespace, fails `open` with `OpenError::InvalidConfig` and writes nothing. So does a retention-on engine on a namespace created without it.
+- An engine that runs no compactor deletes nothing, so it opens either kind of namespace and keeps the namespace's setting. A namespace it creates (its first open) runs retention off.
 - Two first opens with different settings race: one creates the namespace, the other gets `InvalidConfig`.
 - `keep_checkpoints` may differ between engines on one namespace. The smallest decides how much history is kept.
 - Switching a namespace on or off needs a migration, which is not built.

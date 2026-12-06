@@ -21,7 +21,7 @@ use cambiumdb_core::coverage::Transition;
 use cambiumdb_core::encoding::{decode_checkpoint, decode_summary};
 use cambiumdb_core::index::Index;
 use cambiumdb_core::keys;
-use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, StateMachine};
+use cambiumdb_core::owner::{CloseReason, Input, Notice, Output, Owner, Retention, StateMachine};
 use cambiumdb_core::reader::{ReadFailure, Reader, ReaderStep, StateReader};
 use cambiumdb_core::retention::{
     choose_floor, eligible_newest_first, largest_marker, plan_range, plan_sweep,
@@ -1023,7 +1023,7 @@ impl OwnerModel {
             owner_config(),
             namespace(),
             InstanceId(id),
-            state.log_retention,
+            Retention::Compactor(state.log_retention),
             state.now,
         );
         let s = &mut state.slots[slot];

@@ -9,7 +9,9 @@
 //! opens resolve on `epoch/1`'s create-only put: the loser re-lists, reads the winner's record
 //! and, with another setting, closes `CloseReason::InvalidConfig` having written nothing. A
 //! record that is gone or does not decode is damage (`Corrupt`): `epoch/` objects are never
-//! deleted.
+//! deleted. "Ours" is the setting of the compactor beside the owner; an owner with no
+//! compactor ([`Retention::NoCompactor`]) deletes nothing, so it never compares: it carries
+//! the newest record's setting forward, and on a first open records off (ruling R77).
 //!
 //! **Trim markers** (retention spec section 3.6.7). Log retention deletes history below a
 //! floor, so recovery can read into a hole where history was. Before any delete, the deleting
@@ -47,7 +49,7 @@
 //! at most one restart (the first attempt is unfiltered and may fall below the floor), then
 //! `Corrupt`, never `HistoryTrimmed`.
 use super::state::{FenceState, LoadState, Phase, Purpose, ServingState, TrimCheck};
-use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, SkipKind};
+use super::{corrupt, mismatched, CloseReason, Notice, Output, Owner, Retention, SkipKind};
 use crate::coverage::Transition;
 use crate::encoding::{
     classify_checkpoint, decode_epoch_record, decode_segment_at, encode_epoch_record,
@@ -211,7 +213,8 @@ impl Owner {
     }
 
     /// Claims the epoch after the newest listed one. A fresh namespace (none listed) is
-    /// claimed at once, and `epoch/1` records our `log_retention` as the namespace's; otherwise
+    /// claimed at once, and `epoch/1` records our setting (off without a compactor) as the
+    /// namespace's; otherwise
     /// the newest record is read first and must hold the same setting (`on_predecessor`).
     fn claim_after(&mut self, listed: &[crate::storage::Key]) {
         match listed.iter().filter_map(keys::parse_number).max() {
@@ -228,7 +231,8 @@ impl Owner {
 
     /// The newest listed epoch's record. Its setting (log retention on or off) is the
     /// namespace's: every claim copies its predecessor's after this check, and `epoch/1` is
-    /// created only once. A different setting closes `InvalidConfig` with nothing written; a
+    /// created only once. Beside a compactor with a different setting, the owner closes
+    /// `InvalidConfig` with nothing written; without a compactor it adopts the record's. A
     /// record that is gone or does not decode is damage (`epoch/` objects are never deleted).
     fn on_predecessor(&mut self, e: Epoch, got: Option<Bytes>) {
         let key = keys::epoch(&self.ns, e);
@@ -239,7 +243,11 @@ impl Owner {
             }
             Some(Ok(record)) => record,
         };
-        let ours = self.log_retention.is_some();
+        let ours = match self.retention {
+            // Nothing beside us deletes: carry the namespace's setting forward.
+            Retention::NoCompactor => record.log_retention,
+            Retention::Compactor(r) => r.is_some(),
+        };
         if record.log_retention != ours {
             return self.close(CloseReason::InvalidConfig(format!(
                 "namespace {:?} was created with log retention {}; this engine runs it {} \
@@ -252,6 +260,7 @@ impl Owner {
         let Some(next) = e.0.checked_add(1) else {
             return self.close(corrupt("epoch counter exhausted"));
         };
+        self.recorded = ours;
         self.put_epoch(Epoch(next));
     }
 
@@ -265,12 +274,13 @@ impl Owner {
         );
     }
 
-    /// The bytes of the `epoch/<e>` object we claim: our instance, and whether we run log
-    /// retention.
+    /// The bytes of the `epoch/<e>` object we claim: our instance, and the namespace's
+    /// setting as we record it (`recorded`; fixed before each put, so a `GetEpoch` compares
+    /// against the bytes we sent).
     fn epoch_record(&self) -> Bytes {
         encode_epoch_record(&EpochRecord {
             instance: self.instance,
-            log_retention: self.log_retention.is_some(),
+            log_retention: self.recorded,
         })
     }
 

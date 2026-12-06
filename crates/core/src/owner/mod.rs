@@ -161,15 +161,31 @@ pub trait StateMachine {
     }
 }
 
+/// Whether a compactor runs beside an owner, and with what `log_retention` (retention spec
+/// section 3.6.11). Only a compactor deletes history, so only an owner beside one is held to
+/// the namespace's setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Retention {
+    /// No compactor runs beside this owner: nothing of its engine deletes, and its reads and
+    /// recovery go by trim markers, so it is exact on either kind of namespace. It carries the
+    /// newest epoch record's setting forward; a first open (no epoch listed) records off.
+    NoCompactor,
+    /// A compactor runs beside this owner with this `log_retention`. Whether it is on must be
+    /// the namespace's recorded setting, or the owner closes `CloseReason::InvalidConfig`.
+    Compactor(Option<LogRetention>),
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Owner {
     config: OwnerConfig,
     ns: Namespace,
     instance: InstanceId,
-    /// The `log_retention` of the compactor beside this owner. Whether it is on is the
-    /// namespace's setting: the first open records it in `epoch/1`, and every claim checks its
-    /// predecessor's record against it.
-    log_retention: Option<LogRetention>,
+    /// Whether a compactor runs beside this owner, and with what `log_retention`.
+    retention: Retention,
+    /// The setting our `epoch/<e>` record holds, which is the namespace's: ours with a
+    /// compactor (checked against the predecessor's record), the predecessor's without one,
+    /// and off on a first open without one.
+    recorded: bool,
     /// Our claimed epoch; `Epoch(0)` until the claim succeeds.
     epoch: Epoch,
     index: Index,
@@ -242,16 +258,16 @@ impl std::hash::Hash for Recovered {
 impl Owner {
     /// Creates an owner and starts recovery; the returned outputs are its first requests.
     ///
-    /// `log_retention` is the setting of the compactor that will run beside this owner (`None`
-    /// for none, or one without log retention). Whether a namespace runs log retention is
-    /// fixed at its first open: an owner that differs (on where the namespace is off, or the
-    /// reverse; `keep_checkpoints` may differ) closes `CloseReason::InvalidConfig` before it
-    /// claims an epoch.
+    /// `retention` says whether a compactor will run beside this owner, and with what
+    /// `log_retention`. Whether a namespace runs log retention is fixed at its first open: an
+    /// owner beside a compactor that differs (on where the namespace is off, or the reverse;
+    /// `keep_checkpoints` may differ) closes `CloseReason::InvalidConfig` before it claims an
+    /// epoch. An owner without a compactor deletes nothing and adopts the namespace's setting.
     pub fn new(
         config: OwnerConfig,
         namespace: Namespace,
         instance: InstanceId,
-        log_retention: Option<LogRetention>,
+        retention: Retention,
         now: Instant,
     ) -> (Owner, Vec<Output>) {
         let mut owner = Owner::blank(
@@ -262,7 +278,8 @@ impl Owner {
             Phase::ClaimEpoch,
             now,
         );
-        owner.log_retention = log_retention;
+        owner.retention = retention;
+        owner.recorded = matches!(retention, Retention::Compactor(Some(_)));
         owner.start_recovery();
         owner.arm();
         let initial = owner.outbox.drain(..).collect();
@@ -304,7 +321,8 @@ impl Owner {
             config,
             ns,
             instance,
-            log_retention: None,
+            retention: Retention::NoCompactor,
+            recorded: false,
             epoch: Epoch(0),
             index,
             phase,
@@ -340,7 +358,7 @@ impl Owner {
             newest_listed: SegNo(r.newest_listed),
             head: self.index.last_segment(),
             tail_bytes: r.tail_bytes,
-            log_retention: self.log_retention.is_some(),
+            log_retention: self.recorded,
         }
     }
 
