@@ -195,11 +195,6 @@ fn idle_namespace_costs_its_fallback_poll() {
     }
 }
 
-/// Cost model §8: one open with a 100-segment tail costs about $0.000079 on Standard (3 LIST, the
-/// fence witness's included, 2 PUT, and 134 GETs, plus since retention spec section 3.6.11 one
-/// GET of the newest `epoch/` record: $0.0000004 more, inside the 5%). The estimate takes the
-/// mean tail, half the segments between checkpoints, so a 200-segment trigger gives a
-/// 100-segment tail. Opens are additive, and each namespace pays its own.
 /// One open's requests, counted by pricing one kind at $1 each and the other at nothing: 5
 /// PUT-class (LIST `epoch/`, PUT `epoch/`, LIST `ckpt/`, PUT fence, LIST `trim/`) and 135
 /// GETs: the newest `epoch/` record (retention spec section 3.6.11), the checkpoint, the
@@ -226,6 +221,10 @@ fn one_open_counts_the_epoch_record_get() {
     );
 }
 
+/// Cost model §8: one open with a 100-segment tail costs about $0.000079 on Standard (3 LIST,
+/// the fence witness's included, 2 PUT, and 135 GETs, the newest `epoch/` record's included).
+/// The estimate takes the mean tail, half the segments between checkpoints, so a 200-segment
+/// trigger gives a 100-segment tail. Opens are additive, and each namespace pays its own.
 #[test]
 fn opens_cost_their_requests() {
     let mut i = row(Preset::Balanced, BucketKind::Standard, 0.0);
@@ -335,4 +334,23 @@ fn transient_compactor_reads_the_tail() {
         "{extra} against {tail}"
     );
     assert!((tail / transient.commit_puts - 0.08).abs() < 1e-9);
+}
+
+/// Cost model §5.4: with log retention on, a GC pass follows each checkpoint and puts its trim
+/// marker before any delete, one more PUT beside the checkpoint's PUT and `List ckpt/`;
+/// without log retention there is no GC pass and no marker. Counted by pricing PUT-class
+/// requests at $1 and everything else at nothing.
+#[test]
+fn gc_pass_puts_one_marker_per_checkpoint_with_log_retention() {
+    let mut i = row(Preset::Balanced, BucketKind::Standard, 100.0);
+    i.prices.put_per_1000 = 1000.0;
+    i.prices.get_per_1000 = 0.0;
+    i.prices.upload_per_gb = 0.0;
+    i.prices.retrieval_per_gb = 0.0;
+    let on = cost_estimate(&i).checkpoint_puts;
+    i.log_retention = false;
+    let off = cost_estimate(&i).checkpoint_puts;
+    // Off: the checkpoint's PUT and its `List ckpt/`, two per checkpoint; on: and the marker.
+    assert!(off > 0.0);
+    assert!((on / off - 1.5).abs() < 1e-12, "{on} against {off}");
 }

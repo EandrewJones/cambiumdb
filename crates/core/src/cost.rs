@@ -31,6 +31,10 @@ const OPEN_PUT_CLASS_REQUESTS: f64 = 5.0;
 /// read to check the namespace's log retention setting (retention spec section 3.6.11; none on
 /// a namespace's first open, counted anyway).
 const OPEN_EPOCH_RECORD_GETS: f64 = 1.0;
+/// PUTs per GC pass, one pass per checkpoint with log retention on: the trim marker
+/// `trim/<F>-<q>`, put before any delete (§5.4; retention spec section 3.6.3). Its deletes
+/// are free.
+const GC_MARKER_PUTS: f64 = 1.0;
 /// Euler–Mascheroni constant, for H_k.
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
@@ -227,7 +231,8 @@ pub struct CostBreakdown {
     pub blob_puts: f64,
     /// Upload bytes of segments, blobs and checkpoints (Express only).
     pub upload_bytes: f64,
-    /// A LIST of `ckpt/` and a PUT per checkpoint.
+    /// A LIST of `ckpt/` and a PUT per checkpoint, and with log retention the GC pass's trim
+    /// marker PUT.
     pub checkpoint_puts: f64,
     /// The kept checkpoints; with thinning off, a month's checkpoint bytes, added each month.
     pub checkpoint_storage: f64,
@@ -297,7 +302,14 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
     };
     let upload_per_s = s * segment + if blob { lambda * value } else { 0.0 } + f * c;
     let upload_bytes = per_busy * upload_per_s / GB * p.upload_per_gb;
-    let checkpoint_puts = per_busy * f * 2.0 * p.put();
+    // Per checkpoint: its `List ckpt/` and PUT, and with log retention the GC pass's trim
+    // marker PUT (§5.4; retention spec section 3.6.3).
+    let checkpoint_requests = if i.log_retention {
+        2.0 + GC_MARKER_PUTS
+    } else {
+        2.0
+    };
+    let checkpoint_puts = per_busy * f * checkpoint_requests * p.put();
 
     // §5.1 and §5.2, as the spec builds them. Every checkpoint is read back after its put
     // (spec, "Calls made without asking" 6). A resident compactor follows the log from the

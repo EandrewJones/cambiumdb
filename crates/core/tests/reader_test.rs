@@ -139,6 +139,26 @@ fn reads_state_through_checkpoint_and_log() {
     assert_eq!(got.get(&path("b")).map(|e| e.version), Some(q(&log, 2)));
 }
 
+/// A response that arrives after the read finished (a driver answering late or twice) is
+/// ignored: the result stays the one the read reached.
+#[test]
+fn answer_after_done_is_ignored() {
+    let log = log6();
+    let requested = Seq(last(&log).0 + 1);
+    let mut r = StateReader::new(&ns(), requested, last(&log));
+    r.answer(StorageResponse::List(Ok(vec![])));
+    match r.poll() {
+        ReaderStep::Done(out) => assert_eq!(
+            out.unwrap_err(),
+            ReadFailure::BeyondLastSeq {
+                requested,
+                last: last(&log)
+            }
+        ),
+        ReaderStep::Request(req) => panic!("finished read issued {req:?}"),
+    }
+}
+
 #[test]
 fn beyond_last_seq_issues_nothing() {
     let log = log6();
@@ -203,6 +223,40 @@ fn thinned_checkpoint_walks_down_not_corrupt() {
     );
     assert_eq!(out.unwrap(), index_through(&log, 6));
     assert_eq!(issued.iter().filter(|r| is_ckpt_list(r)).count(), 1);
+}
+
+/// A checkpoint the read skipped is reported with its reason (the engine logs each one), and
+/// a read that skipped none reports none.
+#[test]
+fn skipped_checkpoint_is_reported() {
+    let log = log6();
+    let mut store = store_with(&log, &[2, 4]);
+    let thinned = ckpt_key(&log, 4);
+    let mut r = StateReader::new(&ns(), last(&log), last(&log));
+    let out = loop {
+        match r.poll() {
+            ReaderStep::Request(req) => {
+                if matches!(&req, StorageRequest::Get { key, .. } if *key == thinned) {
+                    store.remove(&thinned);
+                }
+                let resp = exec(&mut store, &req);
+                r.answer(resp);
+            }
+            ReaderStep::Done(out) => break out,
+        }
+    };
+    assert_eq!(out.unwrap(), index_through(&log, 6));
+    let skipped = r.skipped_checkpoints();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains(thinned.as_str()), "{skipped:?}");
+
+    let mut store = store_with(&log, &[2, 4]);
+    let mut r = StateReader::new(&ns(), last(&log), last(&log));
+    while let ReaderStep::Request(req) = r.poll() {
+        let resp = exec(&mut store, &req);
+        r.answer(resp);
+    }
+    assert!(r.skipped_checkpoints().is_empty());
 }
 
 #[test]
@@ -359,6 +413,87 @@ fn value_below_marker_trimmed_above_corrupt() {
     }
 }
 
+/// `fetch` names the object and range the read Gets (the engine looks it up in its cache
+/// first), and a tombstone fetches nothing.
+#[test]
+fn value_read_names_its_fetch() {
+    let log = log6();
+    let entry = index_through(&log, 2).get(&path("b")).cloned().unwrap();
+    let r = ValueRead::new(&ns(), q(&log, 2), &entry);
+    assert_eq!(
+        r.fetch().cloned(),
+        cambiumdb_core::index::fetch_for(&ns(), &entry)
+    );
+    assert!(r.fetch().is_some());
+}
+
+/// A blob is checked against its hash: bytes of the right size but other content are damage,
+/// and the right bytes read back.
+#[test]
+fn blob_with_other_content_is_corrupt() {
+    use cambiumdb_core::encoding::segment_hash;
+    let good = b"blob-content".to_vec();
+    let hash = segment_hash(&good);
+    let entry = Entry {
+        version: Seq(1),
+        location: Location::Blob {
+            segment: SegNo(1),
+            hash,
+        },
+        metadata: Metadata::new(),
+        size: good.len() as u64,
+    };
+    let key = keys::blob(&ns(), SegNo(1), &hash);
+    let read = |store: &mut Store| drive(ValueRead::new(&ns(), Seq(1), &entry), store, no_hook).0;
+    let mut store = Store::new();
+    store.insert(key.clone(), Bytes::from(good.clone()));
+    assert_eq!(read(&mut store).unwrap(), Some(Bytes::from(good.clone())));
+    let mut bad = good;
+    bad[0] ^= 1;
+    store.insert(key, Bytes::from(bad));
+    match read(&mut store) {
+        Err(ReadFailure::Corrupt(m)) => assert!(m.contains("hash"), "{m}"),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+}
+
+/// A value read's storage error ends it with that error, and a response after it finished is
+/// ignored.
+#[test]
+fn value_read_storage_error_and_late_answer() {
+    use cambiumdb_core::storage::StorageError;
+    let log = log6();
+    let entry = index_through(&log, 2).get(&path("b")).cloned().unwrap();
+    let mut r = ValueRead::new(&ns(), q(&log, 2), &entry);
+    assert!(matches!(r.poll(), ReaderStep::Request(_)));
+    r.answer(StorageResponse::Get(Err(StorageError::Transient)));
+    // Answered late, after the read finished: ignored.
+    r.answer(StorageResponse::Get(Ok(None)));
+    assert!(matches!(
+        r.poll(),
+        ReaderStep::Done(Err(ReadFailure::Storage(StorageError::Transient)))
+    ));
+}
+
+/// A value read counts how it classified a failure.
+#[cfg(feature = "coverage")]
+#[test]
+fn value_read_items_are_counted() {
+    use cambiumdb_core::coverage::{Item, ReaderItem};
+    let log = log6();
+    let mut store = store_with(&log, &[4]);
+    history(&mut store, &log, 4);
+    drop_log(&mut store, [2]);
+    let entry = index_through(&log, 2).get(&path("b")).cloned().unwrap();
+    let mut r = ValueRead::new(&ns(), q(&log, 3), &entry);
+    while let ReaderStep::Request(req) = r.poll() {
+        let resp = exec(&mut store, &req);
+        r.answer(resp);
+    }
+    assert_eq!(r.coverage().count(Item::Reader(ReaderItem::Trimmed)), 1);
+    assert_eq!(r.coverage().count(Item::Reader(ReaderItem::Corrupt)), 0);
+}
+
 #[test]
 fn value_with_flipped_byte_is_corrupt() {
     let log = log6();
@@ -455,9 +590,12 @@ fn storage_errors_end_the_read() {
     r.answer(StorageResponse::List(Err(
         cambiumdb_core::storage::StorageError::Transient,
     )));
+    // The storage error itself, not a mismatch: the driver decides whether to retry it.
     assert!(matches!(
         r.poll(),
-        ReaderStep::Done(Err(ReadFailure::Storage(_)))
+        ReaderStep::Done(Err(ReadFailure::Storage(
+            cambiumdb_core::storage::StorageError::Transient
+        )))
     ));
     // A response of the wrong kind.
     let mut r = StateReader::new(&ns(), last(&log), last(&log));

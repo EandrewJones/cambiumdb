@@ -178,6 +178,19 @@ fn reopen_with_another_setting_closes_invalid_config() {
             "recorded {recorded}, ours {ours:?}: {:?}",
             s.closed
         );
+        // The message names both settings, so an operator can tell which engine is wrong.
+        let Some(CloseReason::InvalidConfig(m)) = &s.closed else {
+            unreachable!()
+        };
+        let (was, is) = if recorded {
+            ("on", "off")
+        } else {
+            ("off", "on")
+        };
+        assert!(
+            m.contains(&format!("log retention {was};")) && m.contains(&format!("runs it {is} ")),
+            "{m}"
+        );
         assert_eq!(owner.phase_name(), "closed");
         assert_eq!(
             s.count_issued(|r| matches!(r, StorageRequest::PutIfAbsent { .. })),

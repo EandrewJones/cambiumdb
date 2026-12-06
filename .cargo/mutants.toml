@@ -54,15 +54,16 @@ exclude_re = [
   # Anchored to the function, not the line: re-check it if the function gains another matching
   # operator.
   '^crates/core/src/owner/mod\.rs:\d+:\d+: replace \+= with -= in Owner::send$',
-  # `Owner::on_probe` handling a `None` at `slot`: `slot < n` (is this a lower end than the one
-  # known?) and `retain(|&r| r < slot)` (keep only refetches below the end) differ from `<=`
-  # only when `slot` equals the known end or a pending refetch. Neither can happen: a slot is
-  # answered once per issue, nothing at or above the known end is issued again, and a slot
-  # leaves `refetch` when it is re-issued, so the slot answering `None` is in neither.
-  # Equivalent.
+  # `TailReader::arrived` handling a `None` at `slot` (the owner's and the compactor's tail
+  # probe; it was `Owner::on_probe` before the tail reader was shared): `slot < n` (is this a
+  # lower end than the one known?) and `retain(|&r| r < slot)` (keep only refetches below the
+  # end) differ from `<=` only when `slot` equals the known end or a pending refetch. Neither
+  # can happen: only an outstanding slot's answer is taken, a slot is answered once per issue,
+  # nothing at or above the known end is issued again, and a slot leaves `refetch` when it is
+  # re-issued, so the slot answering `None` is in neither. Equivalent.
   # Anchored to the function, not the line: re-check it if the function gains another matching
   # operator.
-  '^crates/core/src/owner/recovery\.rs:\d+:\d+: replace < with <= in Owner::on_probe$',
+  '^crates/core/src/tail\.rs:\d+:\d+: replace < with <= in TailReader::arrived$',
   # `Compactor::offer` holds bytes ahead of the resident index with `else if slot > next`,
   # the branch after `if slot == next`: there `slot != next`, so `>=` is the same test.
   # Equivalent.
