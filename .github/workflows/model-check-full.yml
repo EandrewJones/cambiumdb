@@ -11,13 +11,27 @@ jobs:
   # The exhaustive Stateright searches at the combined bounds, too slow for every PR: a crash,
   # a fault and a compactor checkpoint together, and the trim model with a crash and two
   # checkpoints. The per-PR `model-check` and `model-check-trim` jobs in ci.yml run the same
-  # properties at the split bounds. State counts: crates/check/README.md.
+  # properties at the split bounds. State counts and times: crates/check/README.md.
+  #
+  # One job per search, so they run side by side and each gets its own limit. `full()` took
+  # 38 minutes on the first run (2026-12-06); `trim_full()` had not finished after 82, so it
+  # gets 330 of the 360 minutes a hosted job may run, until its first run records its time.
   model-check-full:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
-      - name: Model checking at the full and trim full bounds (sweep profile, 4 checker threads)
-        run: cargo test -p cambiumdb-check --profile sweep -j 4 --test check_test -- --ignored --test-threads=1 --nocapture exhaustive_at_full_bounds trim_model_holds_full
+      - name: Model checking at the full bounds (sweep profile, 4 checker threads)
+        run: cargo test -p cambiumdb-check --profile sweep -j 4 --test check_test -- --ignored --exact --nocapture exhaustive_at_full_bounds
+
+  model-check-trim-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Trim model checking at the full bounds (sweep profile, 4 checker threads)
+        run: cargo test -p cambiumdb-check --profile sweep -j 4 --test check_test -- --ignored --exact --nocapture trim_model_holds_full
