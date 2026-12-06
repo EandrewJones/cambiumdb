@@ -463,7 +463,11 @@ impl Task {
                     match res {
                         Ok(resp) => CompactorInput::Storage { req, resp },
                         Err(msg) => {
-                            tracing::error!(ns = self.ns.as_str(), %msg, "compactor storage call panicked");
+                            tracing::error!(
+                                ns = self.ns.as_str(),
+                                %msg,
+                                "compactor storage call panicked"
+                            );
                             break;
                         }
                     }

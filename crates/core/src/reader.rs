@@ -509,7 +509,14 @@ impl Reader for ValueRead {
                 }
             }
             (ValuePhase::Trim { failure }, StorageResponse::List(Ok(listed))) => {
+                // A value read makes one attempt and never re-lists, so the rule is two-way
+                // here: `changed_every_attempt` is false and `Busy` cannot come back. Contention
+                // never becomes damage; the `Busy` arm exists only to make the match total.
                 let c = classify(self.seq, largest_marker(&listed), false);
+                debug_assert!(
+                    !matches!(c, Classification::Busy),
+                    "a value read classified Busy"
+                );
                 record(&mut self.coverage, c);
                 self.finish(Err(match c {
                     Classification::Trimmed { oldest, .. } => ReadFailure::Trimmed { oldest },
