@@ -43,23 +43,37 @@ jobs:
       - name: Simulator genome-bound corners (ignored tests, sweep profile)
         timeout-minutes: 10
         run: cargo test -p cambiumdb-sim --profile sweep -j 4 --test genome_test -- --ignored --test-threads=4
-      # Simulator sweeps (invariants and coverage gate), one step each: about 50 to 80 s each
-      # on an unloaded 4-core machine, so 10 minutes leaves room for a slow runner.
-      - name: Simulator sweep (plain)
+
+  # Simulator sweeps (invariants and coverage gate), one job per profile so they run side by
+  # side: the wall time is the slowest profile, not the sum. About 50 to 130 s each on a
+  # 4-core machine, so 10 minutes leaves room for a slow runner.
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain
+            flags: ""
+          - name: zombie
+            flags: "--zombie"
+          - name: checkpoint damage
+            flags: "--faults checkpoint-damage"
+          - name: trim
+            flags: "--faults trim"
+          - name: trim, zombie
+            flags: "--faults trim --zombie"
+    name: sweep (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sweep
+      - name: Simulator sweep (${{ matrix.name }})
         timeout-minutes: 10
-        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4
-      - name: Simulator sweep (zombie)
-        timeout-minutes: 10
-        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --zombie
-      - name: Simulator sweep (checkpoint damage)
-        timeout-minutes: 10
-        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults checkpoint-damage
-      - name: Simulator sweep (trim)
-        timeout-minutes: 10
-        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults trim
-      - name: Simulator sweep (trim, zombie)
-        timeout-minutes: 10
-        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 --faults trim --zombie
+        run: cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..10000 --jobs 4 ${{ matrix.flags }}
 
   # Exhaustive Stateright search of the real owner (crates/check/README.md), in its own job so
   # it runs beside the tests. Each test uses 4 checker threads, so the tests run one at a time.
@@ -92,9 +106,16 @@ jobs:
   # Mutation testing on the PR's diff only (config: .cargo/mutants.toml). 2 jobs x 2 test
   # threads = 4 cores. A surviving mutant fails the job (cargo-mutants exits 2); exit 3
   # (timeouts only) is accepted.
+  #
+  # Each mutant runs core's and the simulator's tests, about 35 s of wall time per mutant at
+  # -j 2, so a PR whose diff yields more than MAX_MUTANTS (about 30 minutes) skips this job
+  # with a note instead of running for hours; the weekly full run (mutants.yml) covers it.
   mutants-diff:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAX_MUTANTS: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,7 +128,20 @@ jobs:
       - run: make protoc
       - name: Diff against the base branch
         run: git diff origin/${{ github.base_ref }}... > pr.diff
+      - name: Count the diff's mutants
+        id: count
+        run: |
+          n=$(cargo mutants -p cambiumdb-core --in-diff pr.diff --list | wc -l)
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          if [ "$n" -gt "$MAX_MUTANTS" ]; then
+            msg="Diff has $n mutants, over MAX_MUTANTS=$MAX_MUTANTS (about 30 minutes): skipped here; the weekly full run (mutants.yml) covers it."
+            echo "::notice::$msg"
+            echo "### Mutation testing skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: cargo mutants --in-diff
+        if: fromJSON(steps.count.outputs.n) <= fromJSON(env.MAX_MUTANTS)
+        timeout-minutes: 40
         env:
           RUST_TEST_THREADS: 2
         # Exit 3 means timeouts only: a mutant that hangs the tests is detected, so it passes.
