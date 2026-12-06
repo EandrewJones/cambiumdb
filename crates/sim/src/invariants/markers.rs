@@ -237,9 +237,10 @@ pub fn damage_candidates(storage: &StorageModel, ns: &Namespace, t: Instant) -> 
         .collect()
 }
 
-/// 17's restart half: every `RecoveryRestarted` and `RestartCapReached` notice names a history
-/// marker that had landed when it was emitted and lies above its suspect; and the damage
-/// phase's final owner never reaches the cap.
+/// 17's restart half: every `RecoveryRestarted` and `RestartCapReached` notice follows a
+/// `trim/` List of its owner's, names a history marker that was stored while that List was in
+/// flight, and lies above its suspect; and the damage phase's final owner never reaches the
+/// cap.
 pub(super) fn check_restarts_proven(
     storage: &StorageModel,
     ctx: &RunContext,
@@ -254,10 +255,11 @@ pub(super) fn check_restarts_proven(
             } => (suspect, marker, true),
             _ => continue,
         };
-        // The restart is decided on the answer to the owner's last `trim/` List: its end. A
-        // paused owner may emit the notice later; the List's answer is the time that counts.
+        // The restart is decided on the answer to the owner's last `trim/` List before the
+        // notice. A paused owner may emit the notice later; the List is what counts. A notice
+        // with no such List is exactly the unproven restart this invariant exists to catch.
         let trim = keys::trim_prefix(ctx.ns);
-        let at = storage
+        let Some((start, end)) = storage
             .trace()
             .iter()
             .zip(ctx.trace_actors)
@@ -266,23 +268,33 @@ pub(super) fn check_restarts_proven(
                     && e.end <= *emitted
                     && matches!(&e.req, StorageRequest::List { prefix } if *prefix == trim)
             })
-            .map(|(e, _)| e.end)
-            .max()
-            .unwrap_or(*emitted);
-        let at = &at;
-        let key = keys::trim(ctx.ns, marker.0, marker.1);
-        let landed = storage
-            .landed_at()
-            .get(&key)
-            .and_then(|v| v.first())
-            .is_some_and(|t| t <= at);
-        if !landed || marker.0 <= *suspect {
+            .map(|(e, _)| (e.start, e.end))
+            .max_by_key(|&(_, end)| end)
+        else {
             return fail(
                 17,
                 format!(
-                    "owner slot {slot}'s restart at {}us names marker {:?} (landed by then: \
-                     {landed}) for suspect slot {}",
-                    at.0, marker, suspect.0
+                    "owner slot {slot}'s restart notice at {}us ({n:?}) follows no trim/ List \
+                     of its own",
+                    emitted.0
+                ),
+            );
+        };
+        // The marker was stored at some instant the List was in flight: stored when it
+        // started, or landed while it ran.
+        let key = keys::trim(ctx.ns, marker.0, marker.1);
+        let listed = storage.stored_at(&key, start)
+            || storage
+                .landed_at()
+                .get(&key)
+                .is_some_and(|v| v.iter().any(|t| start <= *t && *t <= end));
+        if !listed || marker.0 <= *suspect {
+            return fail(
+                17,
+                format!(
+                    "owner slot {slot}'s restart on the trim/ List of {}us..{}us names marker \
+                     {:?} (stored during it: {listed}) for suspect slot {}",
+                    start.0, end.0, marker, suspect.0
                 ),
             );
         }
@@ -478,14 +490,14 @@ mod tests {
         reads: &[ReadRecord],
         f: impl FnOnce(&RunContext) -> T,
     ) -> T {
-        with_damage_ctx(n, keep, notices, times, reads, None, &[], f)
+        with_damage_ctx(&vec![C; n], keep, notices, times, reads, None, &[], f)
     }
 
-    /// [`with_ctx`] with the damage phase's record and each owner close's slot; the final
-    /// owner is slot 9.
+    /// [`with_ctx`] with each trace event's actor, the damage phase's record and each owner
+    /// close's slot; the final owner is slot 9.
     #[allow(clippy::too_many_arguments)]
     fn with_damage_ctx<T>(
-        n: usize,
+        actors: &[Actor],
         keep: u32,
         notices: &[(usize, Notice)],
         times: &[Instant],
@@ -495,7 +507,6 @@ mod tests {
         f: impl FnOnce(&RunContext) -> T,
     ) -> T {
         let ns = namespace();
-        let actors = vec![C; n];
         let slot_outcome = |_: usize, _: &OpId| None::<Option<Outcome>>;
         let ctx = RunContext {
             ns: &ns,
@@ -507,7 +518,7 @@ mod tests {
             compactor_indexes: Vec::new(),
             compactor_notices: &[],
             compactor_closed: &[],
-            trace_actors: &actors,
+            trace_actors: actors,
             gc_floors_cut_short: Vec::new(),
             compactor_keep: vec![keep],
             slot_outcome: &slot_outcome,
@@ -600,27 +611,60 @@ mod tests {
         assert_eq!(v.id, 17, "{}", v.detail);
     }
 
+    /// A restart must follow a `trim/` List of its own owner's that saw its marker (stored when
+    /// the List started, or landed while it ran), above its suspect.
     #[test]
-    fn a_restart_without_a_landed_marker_above_its_suspect_is_17() {
-        let storage = run(vec![put(marker(5))]);
-        let restart = |suspect: u64| {
-            vec![(
+    fn a_restart_without_a_listed_marker_above_its_suspect_is_17() {
+        let list = || StorageRequest::List {
+            prefix: keys::trim_prefix(&namespace()),
+        };
+        // (request, start, end, actor), completed in this order.
+        let check = |calls: &[(StorageRequest, u64, u64, Actor)], suspect: u64, at: u64| {
+            let mut storage = StorageModel::new(LatencyProfile::s3_standard(), FaultRates::none());
+            for (req, start, end, _) in calls {
+                storage.complete(req.clone(), Fault::None, Instant(*start), Instant(*end));
+            }
+            let actors: Vec<Actor> = calls.iter().map(|c| c.3).collect();
+            let notices = [(
                 0,
                 Notice::RecoveryRestarted {
                     cause: Transition::T27,
                     suspect: SegNo(suspect),
                     marker: (SegNo(5), Seq(5)),
                 },
-            )]
+            )];
+            with_damage_ctx(
+                &actors,
+                1,
+                &notices,
+                &[Instant(at)],
+                &[],
+                None,
+                &[],
+                |ctx| check_restarts_proven(&storage, ctx),
+            )
         };
-        let check = |notices: &[(usize, Notice)], at: u64| {
-            with_ctx(1, 1, notices, &[Instant(at)], &[], |ctx| {
-                check_restarts_proven(&storage, ctx)
-            })
-        };
-        check(&restart(3), 5).expect("proven");
-        for (notices, at) in [(restart(3), 0), (restart(5), 5)] {
-            let v = check(&notices, at).expect_err("unproven");
+        let owner = Actor::Owner(0);
+        let landed_then_listed = [(put(marker(5)), 0, 1, C), (list(), 10, 11, owner)];
+        check(&landed_then_listed, 3, 11).expect("proven");
+        // Landed while the List was in flight.
+        check(&[(put(marker(5)), 5, 6, C), (list(), 0, 20, owner)], 3, 20)
+            .expect("listed mid-flight");
+        for (calls, suspect, at) in [
+            // No trim/ List before the notice (the List ends after it).
+            (landed_then_listed.to_vec(), 3, 5),
+            // Only another actor listed trim/.
+            (vec![(put(marker(5)), 0, 1, C), (list(), 10, 11, C)], 3, 20),
+            // The marker landed after the List.
+            (
+                vec![(list(), 0, 1, owner), (put(marker(5)), 10, 11, C)],
+                3,
+                20,
+            ),
+            // The marker does not lie above the suspect.
+            (landed_then_listed.to_vec(), 5, 11),
+        ] {
+            let v = check(&calls, suspect, at).expect_err("unproven");
             assert_eq!(v.id, 17, "{}", v.detail);
         }
     }
@@ -644,7 +688,7 @@ mod tests {
 
     fn check_probe(r: ReadRecord, d: &Damage) -> Result<(), InvariantViolation> {
         let storage = run(vec![put(marker(5))]);
-        with_damage_ctx(1, 1, &[], &[], &[r], Some(d), &[], |ctx| {
+        with_damage_ctx(&[C], 1, &[], &[], &[r], Some(d), &[], |ctx| {
             check_reads(&storage, ctx, &Model::empty())
         })
     }
@@ -674,7 +718,7 @@ mod tests {
         use cambiumdb_core::owner::CloseReason;
         let closes = [CloseReason::Fenced, CloseReason::Corrupt("damage".into())];
         let check = |slots: &[usize], d: Option<&Damage>| {
-            with_damage_ctx(0, 1, &[], &[], &[], d, slots, |ctx| {
+            with_damage_ctx(&[], 1, &[], &[], &[], d, slots, |ctx| {
                 crate::invariants::check_closes(&closes, ctx)
             })
         };
