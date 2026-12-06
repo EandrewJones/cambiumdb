@@ -2207,6 +2207,32 @@ fn first_load_relists_after_a_missing_checkpoint() {
     assert!(restarts(&s).is_empty());
 }
 
+#[test]
+fn a_relist_adding_two_checkpoints_tries_them() {
+    // As above, but the re-list adds two new checkpoints (ckpt/4 and ckpt/5). Each new key
+    // counts toward "grew": recovery loads ckpt/5 and never replays from log/1.
+    let CkptFixture {
+        log, ck3, mut s, ..
+    } = ckpt_fixture();
+    s.insert(ckpt_key(3), encode_checkpoint(&ck3));
+    let b4 = encode_checkpoint(&replay_all(&log[..4]).to_checkpoint(&ns()));
+    let b5 = encode_checkpoint(&replay_all(&log).to_checkpoint(&ns()));
+    let k3 = ckpt_key(3);
+    s.on(
+        move |r| is_get_of(r, &k3),
+        Action::Before(Box::new(move |objs| {
+            objs.insert(ckpt_key(4), b4);
+            objs.insert(ckpt_key(5), b5);
+            objs.remove(&ckpt_key(3));
+        })),
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(owner.compactor_seed().checkpoint, SegNo(5));
+    assert_eq!(log_gets(&s, 1), 0, "no replay from log/1");
+    assert_eq!(ckpt_lists(&s), 2);
+}
+
 /// A listing that flaps ({3}, {3,5}, {3}, ...), every listed checkpoint missing: stability is
 /// judged against the union of every listing this attempt saw (ruling R78), so the third
 /// List, which adds no key, is stable and recovery replays from `log/1` instead of re-listing
