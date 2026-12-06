@@ -5,6 +5,7 @@ use super::{Damage, Sim};
 use crate::invariants::{damage_boundary, damage_candidates};
 use crate::storage_model::DamageKind;
 use cambiumdb_core::owner::{Input, Output, StateMachine};
+use cambiumdb_core::storage::Key;
 use cambiumdb_core::types::{Instant, Seq};
 use rand_chacha::rand_core::RngCore;
 
@@ -66,6 +67,24 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
                 self.start_reader(Some(Seq(seq)));
             }
         }
+    }
+
+    /// A damage phase of the caller's choosing, for scripted tests: stops the compactors and
+    /// damages each of `keys` (each must be stored with a body) by `kind`, recorded as the
+    /// damage phase's (its target is the first key; its boundary as the damage phase draws
+    /// it), so the invariants excuse it as injected damage. Starts no probes.
+    pub fn damage_these(&mut self, keys: &[Key], kind: DamageKind) {
+        self.stop_compactors();
+        let boundary = damage_boundary(&self.storage, self.now);
+        for key in keys {
+            let applied = self.storage.damage(key, kind);
+            assert!(applied, "{} is not stored with a body", key.as_str());
+        }
+        self.damage = Some(Damage {
+            at: self.now,
+            target: keys.first().map(|k| (k.clone(), kind)),
+            boundary,
+        });
     }
 
     /// Draws the damage target from `candidates`, weighted toward what the readers after it

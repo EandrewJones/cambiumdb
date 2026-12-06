@@ -622,6 +622,16 @@ impl<M: StateMachine<Input = Input, Output = Output>> Sim<M> {
         &mut self.storage
     }
 
+    /// Completes `request` at once, fault-free, as if `actor` had sent it: it lands in the
+    /// trace, attributed to `actor`, and the invariants judge it like any request. For
+    /// scripted tests that need an object written mid-run by an actor they do not drive.
+    pub fn complete_as(&mut self, actor: Actor, request: StorageRequest) -> StorageResponse {
+        let now = self.now;
+        let resp = self.storage.complete(request, Fault::None, now, now);
+        self.trace_actors.push(actor);
+        resp
+    }
+
     /// The owner's machine, or None once it has crashed.
     pub fn machine(&self, owner: usize) -> Option<&M> {
         self.machines[owner].machine.as_ref()
