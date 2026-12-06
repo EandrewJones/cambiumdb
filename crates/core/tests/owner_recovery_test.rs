@@ -2207,6 +2207,56 @@ fn first_load_relists_after_a_missing_checkpoint() {
     assert!(restarts(&s).is_empty());
 }
 
+/// A listing that flaps ({3}, {3,5}, {3}, ...), every listed checkpoint missing: stability is
+/// judged against the union of every listing this attempt saw (ruling R78), so the third
+/// List, which adds no key, is stable and recovery replays from `log/1` instead of re-listing
+/// forever. Re-lists after the first wait a backoff on the timer path.
+#[test]
+fn a_flapping_checkpoint_listing_terminates() {
+    let CkptFixture { log, mut s, .. } = ckpt_fixture();
+    let lists = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = lists.clone();
+    let ckpt_list = |r: &StorageRequest| is_list_of(r, &keys::ckpt_prefix(&ns()));
+    // Counts `ckpt/` Lists and never matches (an `on` matcher that does not match is asked
+    // once per request); the overrides after it answer by the count.
+    s.on(
+        move |r| {
+            if ckpt_list(r) {
+                counter.set(counter.get() + 1);
+            }
+            false
+        },
+        Action::Hold,
+    );
+    let odd = lists.clone();
+    s.on_times(
+        move |r| ckpt_list(r) && odd.get() % 2 == 1,
+        StorageResponse::List(Ok(vec![ckpt_key(3)])),
+        1000,
+    );
+    s.on_times(
+        move |r| ckpt_list(r),
+        StorageResponse::List(Ok(vec![ckpt_key(3), ckpt_key(5)])),
+        1000,
+    );
+    let owner = s.start(cfg(), &ns(), US);
+    assert_recovered(&owner, &s, &log);
+    assert_eq!(
+        ckpt_lists(&s),
+        3,
+        "{{3}}, {{3,5}} (adds 5), {{3}} (adds nothing): stable"
+    );
+    assert_eq!(lists.get(), 3);
+    assert_eq!(log_gets(&s, 1), 1, "replayed from log/1");
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(3))), 2);
+    assert_eq!(s.count_issued(|r| is_get_of(r, &ckpt_key(5))), 1);
+    assert!(
+        s.now.0 >= cfg().backoff_initial_us,
+        "the second re-list waited a backoff: now {:?}",
+        s.now
+    );
+}
+
 /// [`hole_under_marker`] with GC's marker at `floor`; just before the fence put at the hole
 /// (slot 2), bytes that do not decode appear there, so the slot rule reads them.
 fn garbage_at_fence_slot(floor: u64) -> (Vec<Built>, ScriptedStorage) {

@@ -62,6 +62,11 @@ pub(crate) struct LoadState {
     /// One of them was listed but missing when fetched: before giving up on the set, `ckpt/`
     /// is listed again (ruling R54).
     pub(crate) missing: bool,
+    /// The union of every listing this attempt saw (after the restart floor's filter): a
+    /// re-list that adds no key to it is stable (ruling R78).
+    pub(crate) seen: BTreeSet<(SegNo, Seq)>,
+    /// `ckpt/` re-lists sent so far; every one after the first waits a backoff.
+    pub(crate) relists: u32,
 }
 
 /// What an outstanding storage request is for.

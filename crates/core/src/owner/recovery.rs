@@ -339,11 +339,14 @@ impl Owner {
     /// Starts loading from `found` (ascending), dropping those below the restart floor.
     ///
     /// A re-list (ruling R54, mirroring the reader's rule P8): when the attempt saw a listed
-    /// checkpoint missing, and this listing names the same set, the set is stable and the
-    /// attempt gives up on it; a changed set is tried afresh. A thinner may delete checkpoints
+    /// checkpoint missing, it lists `ckpt/` again; a listing that names a checkpoint not in
+    /// the union of every listing this attempt saw is tried afresh, and one that adds none is
+    /// stable, so the attempt gives up on it (ruling R78). A thinner may delete checkpoints
     /// between a List and their Gets, but never the newest, so a re-list finds the newer ones.
-    /// No cap: every retry needs the listing to have changed, and it costs one List and a Get
-    /// on a failure path only.
+    /// No cap is needed: the union only grows, and only by keys that were created, so a
+    /// listing that flaps ({3}, {3,5}, {3}, ...) stops at its third List. Re-lists after the
+    /// first wait a backoff, so even a store outside its contract is not polled in a tight
+    /// loop; time decides only when, never how the set is judged.
     fn load_from(&mut self, mut found: Vec<(SegNo, Seq)>) {
         if let Some((floor, _)) = self.restart_marker {
             found.retain(|&(s, _)| s >= floor);
@@ -353,7 +356,8 @@ impl Owner {
             debug_assert!(false, "checkpoint listing outside LoadCheckpoint");
             return;
         };
-        if l.missing && found == l.used {
+        let grew = found.iter().fold(false, |grew, &c| l.seen.insert(c) | grew);
+        if l.missing && !grew {
             return self.no_checkpoint_loads();
         }
         if found.is_empty() && first && l.used.is_empty() {
@@ -373,12 +377,21 @@ impl Owner {
             return;
         };
         match l.remaining.pop() {
-            None if l.missing => self.send(
-                Purpose::ListCheckpoints,
-                StorageRequest::List {
-                    prefix: keys::ckpt_prefix(&self.ns),
-                },
-            ),
+            None if l.missing => {
+                l.relists += 1;
+                let delay = if l.relists > 1 {
+                    self.config.backoff_initial_us
+                } else {
+                    0
+                };
+                self.send_after(
+                    delay,
+                    Purpose::ListCheckpoints,
+                    StorageRequest::List {
+                        prefix: keys::ckpt_prefix(&self.ns),
+                    },
+                )
+            }
             None => self.no_checkpoint_loads(),
             Some((s, seq)) => self.send(
                 Purpose::GetCheckpoint(s, seq),
