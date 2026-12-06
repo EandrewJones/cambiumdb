@@ -24,15 +24,29 @@ jobs:
             echo "tag $GITHUB_REF_NAME is for $tag_version but crates/wasm/Cargo.toml has $crate_version" >&2
             exit 1
           fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Size over speed for the browser bundle only (crates/wasm/README.md, "Size").
       - name: Build the package
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
         run: wasm-pack build crates/wasm --target web --release
+      # The golden event streams, replayed through the bytes this release ships.
+      - name: Golden replay
+        run: node crates/wasm/tests/golden.mjs crates/wasm/pkg
       - name: Pack the tarball
         run: wasm-pack pack crates/wasm/pkg
+      - name: Checksums
+        run: |
+          cd crates/wasm/pkg
+          sha256sum *.tgz cambiumdb_wasm_bg.wasm > SHA256SUMS
+          cat SHA256SUMS
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           schema=$(sed -n 's/^pub const SCHEMA_VERSION: u32 = \([0-9]*\);$/\1/p' crates/sim/src/stepping/event.rs)
-          gh release create "$GITHUB_REF_NAME" crates/wasm/pkg/*.tgz \
+          gh release create "$GITHUB_REF_NAME" crates/wasm/pkg/*.tgz crates/wasm/pkg/SHA256SUMS \
             --title "$GITHUB_REF_NAME" \
             --notes "Browser build of the CambiumDB simulator (schema $schema)"

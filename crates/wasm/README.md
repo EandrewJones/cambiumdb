@@ -79,4 +79,28 @@ It is not published to GitHub Packages because that npm registry needs authentic
 install, even for public packages, so a plain `npm install` (and the site's CI) would need a
 token. A release asset is a public URL.
 
-`wasm-opt` is turned off in `Cargo.toml` so the build does not download binaryen.
+Each release asset is immutable: a fix ships as a new version, never as a re-uploaded asset,
+so a page that pins `wasm-vX.Y.Z` keeps getting the same bytes. The release also carries
+`SHA256SUMS` for the tarball and the `.wasm` inside it.
+
+### Size
+
+Releases are built with `opt-level = "z"` (set by the release workflow only; server and CLI
+builds keep the workspace's `opt-level = 3`). Measured for 0.2.0:
+
+| Build | `.wasm` gzipped | 50 full seeds in Node |
+|---|---|---|
+| `opt-level = 3` | 454 KB | 570 ms |
+| `opt-level = "s"` | 347 KB | 740 ms |
+| `opt-level = "z"` (released) | 312 KB | 1,000 ms |
+| `"z"` then `wasm-opt -Oz` | 355 KB | 905 ms |
+
+About 20 ms per full seed is not noticeable when stepping in a page. `wasm-opt` is turned off
+in `Cargo.toml`: it saved under 1% at `opt-level = 3` and made the gzipped `"z"` build larger,
+and leaving it off means the build downloads no binaryen.
+
+### Golden replay
+
+`node crates/wasm/tests/golden.mjs <pkg dir>` replays the simulator's golden event streams
+(`crates/sim/tests/golden/`) through a built package and exits 1 on any difference. CI runs it
+on every PR, and the release runs it on the exact bytes it ships.

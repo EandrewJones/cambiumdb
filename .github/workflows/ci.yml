@@ -175,8 +175,20 @@ jobs:
         run: cargo build -p cambiumdb-core --target wasm32-unknown-unknown
       - name: Build cambiumdb-sim library for wasm32
         run: cargo build -p cambiumdb-sim --lib --target wasm32-unknown-unknown
-      - name: Build cambiumdb-wasm for wasm32
-        run: cargo build -p cambiumdb-wasm --target wasm32-unknown-unknown --release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.13.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The same build as wasm-release.yml, then its golden replay, so a mismatch shows up
+      # here rather than when a release is cut.
+      - name: Build the cambiumdb-wasm package (release settings)
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+        run: wasm-pack build crates/wasm --target web --release
+      - name: Golden replay through the package
+        run: node crates/wasm/tests/golden.mjs crates/wasm/pkg
 
   # The golden fingerprints and the seed-42 event stream must come out byte-identical under wasm,
   # so the browser page replays a seed exactly like the CLI. wasip1 runs the test harness (the
