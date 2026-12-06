@@ -45,7 +45,8 @@ pub const DELETES_COVERED: &str =
 /// witnesses read markers, not summaries, so an unsummarised floor no longer lets a junk fence
 /// stand in the model (whose floor pins come from the checkpoint's bytes); this is the
 /// simulator's invariant 15, judged as each pass is planned.
-pub const FLOOR_SUMMARISED: &str = "every GC pass's floor checkpoint has its summary stored";
+pub const FLOOR_SUMMARISED: &str =
+    "every GC pass's floor checkpoint has a summary stored that names its sha";
 /// Spec section 3.6: `Corrupt` means the store is damaged.
 pub const NO_CORRUPT_WITHOUT_DAMAGE: &str =
     "no owner closes Corrupt and no read returns Corrupt unless Damage ran";
@@ -179,10 +180,12 @@ pub fn properties<M: Model<State = State> + HasBounds>(bounds: &Bounds) -> Vec<P
                 |_, s: &State| s.reached.fence_witness,
             ),
         ]);
-        // Rule 1 across a hole needs a fourth slot: revision 3 removed the benign T27 that made
-        // an owner's second fence deletable at three slots, and a 300 s search of the weekly
-        // three-slot bound found none (README). `trim_reaches_stale_put_at_kept_fence` shows
-        // it per PR. The junk replay needs a crash (a third owner).
+        // Rule 1 across a hole needs a fourth slot, by a structural argument (README, ruling
+        // R67): revision 3 removed the benign T27 that made an owner's second fence deletable
+        // at three slots, every epoch start is kept and the one value write is pinned. A 300 s
+        // search of the weekly three-slot bound that found none timed out, so it only supports
+        // that. `trim_reaches_stale_put_at_kept_fence` shows it per PR. The junk replay needs
+        // a crash (a third owner).
         if bounds.slots > 3 {
             properties.push(Property::sometimes(
                 STALE_PUT_AT_KEPT_FENCE,
