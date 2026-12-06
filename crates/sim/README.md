@@ -28,80 +28,80 @@ Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standar
 
 The pause rate (0.03 per step, in `real::sim_config`) is set high enough that pauses during recovery and just before a fence reach T6, T21, T22 and T24 without `--zombie`; at 0.005 none of them occurred in 2000 seeds.
 
-Counts for seeds 0..10000, `s3-standard` (2026-12-05, with trim markers, readers and the damage phase; 30 s, 48 s, 34 s, 44 s, 76 s wall on 2 jobs, release speed). Reader and damage items count only under `--faults trim`.
+Counts for seeds 0..10000, `s3-standard` (2026-12-05, after log retention became fixed per namespace, ruling R68, and with the trim+zombie pause rate 0.02; 106 s, 164 s, 104 s, 137 s, 161 s wall on 2 jobs, `sweep` profile, on a loaded machine). Reader and damage items count only under `--faults trim`.
 
 | Item | standard | --zombie | --faults checkpoint-damage | --faults trim | --faults trim --zombie |
 |---|---:|---:|---:|---:|---:|
-| T1 | 511 | 3254 | 591 | 461 | 3485 |
-| T2 | 37701 | 78276 | 38616 | 37385 | 78263 |
-| T3 | 37285 | 77403 | 37308 | 36831 | 77321 |
-| T4 | 71033 | 198708 | 86188 | 26029 | 137586 |
-| T5 | 36296 | 75176 | 37190 | 36208 | 75639 |
-| T6 | 30 | 154 | 40 | 57 | 151 |
-| T7 | 35353 | 71695 | 36246 | 35170 | 71823 |
-| T8 | 2640 | 65810 | 2858 | 2620 | 63417 |
-| T9 | 38230 | 110059 | 40154 | 38248 | 111310 |
-| T10 | 885765 | 1335355 | 900971 | 897517 | 1344364 |
-| T11 | 14410 | 16850 | 14431 | 14360 | 16854 |
-| T12 | 128678 | 218963 | 130339 | 127963 | 220208 |
-| T13 | 1034 | 1227 | 1053 | 1127 | 1237 |
-| T14 | 14102 | 16508 | 14089 | 14032 | 16545 |
-| T15 | 102889 | 123614 | 102679 | 102177 | 123604 |
-| T16 | 1094871 | 925465 | 1086410 | 1086368 | 912098 |
-| T17 | 19709 | 55694 | 20447 | 19751 | 56036 |
-| T18 | 6701 | 10359 | 6660 | 6831 | 10381 |
-| T19 | 451 | 2445 | 476 | 488 | 2375 |
-| T20 | 2619 | 3863 | 2679 | 2558 | 3878 |
-| T21 | 355 | 59614 | 445 | 298 | 57451 |
-| T22 | 355 | 59614 | 445 | 298 | 57451 |
-| T23 | 11803 | 45523 | 12593 | 11776 | 45627 |
-| T24 | 14 | 105 | 25 | 221 | 568 |
-| T25 | 23166 | 61219 | 24155 | 23119 | 62107 |
-| T26 | 13 | 80 | 17995 | 279 | 431 |
-| T27 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 203 | 566 |
+| T1 | 673 | 4946 | 592 | 546 | 2902 |
+| T2 | 39175 | 89459 | 38089 | 36530 | 52864 |
+| T3 | 38776 | 88562 | 36906 | 35526 | 51499 |
+| T4 | 77790 | 245491 | 75322 | 29688 | 80692 |
+| T5 | 37796 | 86004 | 36800 | 35196 | 50772 |
+| T6 | 39 | 211 | 39 | 302 | 336 |
+| T7 | 36882 | 82818 | 35979 | 33254 | 46792 |
+| T8 | 2695 | 64583 | 2626 | 2375 | 57139 |
+| T9 | 41432 | 133402 | 39515 | 37029 | 62457 |
+| T10 | 907094 | 1415773 | 909282 | 910130 | 1261009 |
+| T11 | 14366 | 17537 | 14398 | 14297 | 15179 |
+| T12 | 131188 | 248161 | 128520 | 125104 | 159424 |
+| T13 | 1056 | 1225 | 1049 | 1133 | 1190 |
+| T14 | 14055 | 17238 | 14083 | 13962 | 14886 |
+| T15 | 102191 | 130068 | 101492 | 100590 | 110096 |
+| T16 | 1081256 | 863448 | 1074964 | 1070819 | 812007 |
+| T17 | 21313 | 67333 | 20160 | 18941 | 30500 |
+| T18 | 6823 | 11696 | 6601 | 6535 | 8010 |
+| T19 | 475 | 2741 | 457 | 439 | 1694 |
+| T20 | 2699 | 4286 | 2630 | 2495 | 3058 |
+| T21 | 289 | 57958 | 245 | 167 | 53312 |
+| T22 | 289 | 57958 | 245 | 167 | 53312 |
+| T23 | 13251 | 55612 | 12382 | 11247 | 21819 |
+| T24 | 24 | 105 | 22 | 1251 | 1952 |
+| T25 | 24788 | 73839 | 23765 | 22442 | 37562 |
+| T26 | 22 | 122 | 18103 | 1756 | 2106 |
+| T27 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1132 | 1947 |
 | T28 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | T29 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:Ours | 3348 | 5397 | 3471 | 3324 | 5407 |
-| slot:Empty | 6701 | 10359 | 6660 | 6831 | 10381 |
-| slot:Newer | 11803 | 45523 | 12593 | 11776 | 45627 |
-| slot:OlderWhileFencing | 355 | 59614 | 445 | 298 | 57451 |
+| slot:Ours | 3507 | 6082 | 3422 | 3229 | 4035 |
+| slot:Empty | 6823 | 11696 | 6601 | 6535 | 8010 |
+| slot:Newer | 13251 | 55612 | 12382 | 11247 | 21819 |
+| slot:OlderWhileFencing | 289 | 57958 | 245 | 167 | 53312 |
 | slot:OlderAfterFence | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | slot:SameEpochOtherNonce | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:GetFailed | 451 | 2445 | 476 | 488 | 2375 |
-| outcome:Committed | 625351 | 650914 | 626338 | 626132 | 652096 |
-| outcome:Conflict | 1417887 | 1485077 | 1419980 | 1419040 | 1487503 |
-| outcome:NotCommitted | 67635 | 432327 | 71284 | 67498 | 427931 |
-| outcome:Unknown | 31197 | 58178 | 28560 | 30470 | 54386 |
-| outcome:Expired | 31459 | 146036 | 34848 | 29364 | 145475 |
-| C1 | 44045 | 117525 | 75709 | 101694 | 239208 |
-| C2 | 18446 | 61302 | 26698 | 64662 | 117279 |
-| C3 | 25550 | 55008 | 48888 | 35873 | 118311 |
-| C4 | 0 (unreachable) | 0 (unreachable) | 9243 | 0 (unreachable) | 0 (unreachable) |
-| C5 | 18365 | 66039 | 26558 | 72217 | 162911 |
-| C6 | 30751 | 68023 | 62832 | 63836 | 157135 |
-| C7 | 30200 | 62284 | 35851 | 55202 | 109418 |
-| C8 | 7 | 4951 | 24 | 7875 | 46363 |
-| C9 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 4 (unreachable) |
-| C10 | 1179 | 4261 | 855 | 1576 | 4670 |
+| slot:GetFailed | 475 | 2741 | 457 | 439 | 1694 |
+| outcome:Committed | 626848 | 665280 | 626288 | 624862 | 620443 |
+| outcome:Conflict | 1421782 | 1518212 | 1418288 | 1416311 | 1409527 |
+| outcome:NotCommitted | 73957 | 421160 | 70419 | 65793 | 253646 |
+| outcome:Unknown | 32084 | 65150 | 29501 | 31803 | 49947 |
+| outcome:Expired | 37658 | 181163 | 34775 | 29273 | 74099 |
+| C1 | 44679 | 131244 | 76181 | 93376 | 157249 |
+| C2 | 18345 | 63498 | 26459 | 59348 | 96245 |
+| C3 | 26275 | 66479 | 49578 | 33209 | 58565 |
+| C4 | 0 (unreachable) | 0 (unreachable) | 9509 | 0 (unreachable) | 0 (unreachable) |
+| C5 | 18270 | 69168 | 26336 | 64632 | 113810 |
+| C6 | 31373 | 80083 | 63406 | 60146 | 93129 |
+| C7 | 30830 | 73325 | 36396 | 53868 | 73994 |
+| C8 | 18 | 5904 | 36 | 5566 | 18108 |
+| C9 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1 (unreachable) | 1 (unreachable) |
+| C10 | 1264 | 4964 | 822 | 1309 | 2409 |
 | C11 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| C12 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 50913 | 103093 |
-| C13 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 41032 | 85771 |
-| C14 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 8083 | 13432 |
-| reader:Retried | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 233 | 243 |
-| reader:Trimmed | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 7801 | 9211 |
+| C12 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 53868 | 73994 |
+| C13 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 43401 | 62195 |
+| C14 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 8584 | 9158 |
+| reader:Retried | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 228 | 254 |
+| reader:Trimmed | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 7801 | 8955 |
 | reader:Busy | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| reader:Corrupt | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1815 | 1451 |
-| damage:Reader | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1815 | 1451 |
-| damage:Open | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 210 | 231 |
-| distinct pairs | 82 | 83 | 85 | 82 | 84 |
+| reader:Corrupt | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 5130 | 7188 |
+| damage:Reader | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 5130 | 7188 |
+| damage:Open | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1482 | 1986 |
+| distinct pairs | 77 | 78 | 80 | 86 | 87 |
 
 Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`); `C9` without log retention (the log is one hash chain and notices carry the bytes that landed, so only a damaged segment or notice reaches it) and, too rare to gate, with it (a lagging compactor finds a notified slot that the other compactor's GC deleted before it read it, and reloads: once in 10000 trim seeds); `C11` everywhere (the model injects no `Permanent`); `C4` without checkpoint damage (a load Gets the newest listed checkpoint, which neither thinning nor garbage collection deletes); `C12` to `C14` without log retention (only `--faults trim` turns it on); `T28` everywhere, too rare to gate (the failure witness: an owner replaying another stale owner's junk fence in a GC hole, which no sweep reaches in 10000 seeds; `corpus/0015.genome` reaches it, and `corpus_test` and the `BreakClosesCorrupt` mutation test run it); `T27` and `T29` without log retention (a restart needs a history marker above its suspect, and only GC writes them); with it, `T29` and `reader:Busy` are too rare to gate (0 in 10000 seeds each, and no corpus genome; `trim_test::scripted_restart_reaches_t29` reaches T29 deterministically by planting a larger marker mid-recovery, and core's `prop_reader_test` covers `Busy`); the reader and damage items without `--faults trim` (only it runs readers and the damage phase). T26 is reached everywhere: `--faults checkpoint-damage` damages checkpoints, and a recovery that lists a checkpoint the compactor then thins finds it missing. T27 is reached only with `--faults trim`, when a stale owner's fence lands in a hole GC made (revision 2's benign restart on a compactor's checkpoint of the owner's own fence cannot happen with markers). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
 
-T24 and T27, the rarest owner items, are reached 18, 106, 31 and 52 times and 19, 63, 26 and 77 times; C8, the rarest compactor item, 14, 4971, 35 and 5925 times (two compactors race with `--zombie` and with `--faults trim`; otherwise a crashed compactor's checkpoint lands under its replacement). The gate size stands.
+T24, the rarest gated owner item, is reached 24, 105, 22, 1251 and 1952 times, and T27 (trim only) 1132 and 1947; C8, the rarest gated compactor item, 18, 5904, 36, 5566 and 18108 times (two compactors race with `--zombie` and with `--faults trim`; otherwise a crashed compactor's checkpoint lands under its replacement). The gate size stands.
 
 ## Log retention (`--faults trim`)
 
-`FaultProfile::Trim` turns log retention on: each compactor keeps 1 eligible checkpoint (`log_retention`), checkpoints every 1 to 2 segments and sweeps every 3rd GC pass (`real::TRIM_GC_SWEEP_EVERY`), and a second compactor keeping 2 starts at a random time in the first half of the workload (`CompactorSetup::late`; a crashed compactor's replacement keeps its config), so two floors race. Every owner and compactor of a run has log retention on in the trim profile and off in the others: whether a namespace runs log retention is fixed at its first open (spec section 3.6.11; `keep_checkpoints` may differ), and `tests/log_retention_test.rs` races first opens with different settings through the faulty scheduler. The faults are the standard ones (`real::trim_faults`): their ambiguous and transient rates apply to deletes as to puts. Pauses and `--zombie` supply stale owners; with both `--faults trim` and `--zombie` the pause rate is 0.02, not 0.03 (`real::TRIM_ZOMBIE_PAUSE_RATE`): pauses are drawn per owner step and each one adds owner steps (a replacement's recovery, the resumed owner's traffic), and that configuration, with the most owner steps per run, ran near the point where the loop feeds itself (at 0.03, 34 of seeds 0..10000 reached 80 owner slots and one tripped the 400-slot runaway guard; at 0.02 the most is 46). Over seeds 0..10000, 8781 runs delete log slots (58228 in all, and 12587 blobs); in 30 a stale owner's fence lands in a hole and its witness restarts it (T27); in 8 an owner falls below every retained checkpoint (one deleted between its List and its Get) and fences into the hole at slot 2. No owner read another owner's junk fence there or in 10000 `--zombie` seeds, and no run closed `HistoryTrimmed`.
+`FaultProfile::Trim` turns log retention on: each compactor keeps 1 eligible checkpoint (`log_retention`), checkpoints every 1 to 2 segments and sweeps every 3rd GC pass (`real::TRIM_GC_SWEEP_EVERY`), and a second compactor keeping 2 starts at a random time in the first half of the workload (`CompactorSetup::late`; a crashed compactor's replacement keeps its config), so two floors race. Every owner and compactor of a run has log retention on in the trim profile and off in the others: whether a namespace runs log retention is fixed at its first open (spec section 3.6.11; `keep_checkpoints` may differ), and `tests/log_retention_test.rs` races first opens with different settings through the faulty scheduler. The faults are the standard ones (`real::trim_faults`): their ambiguous and transient rates apply to deletes as to puts. Pauses and `--zombie` supply stale owners; with both `--faults trim` and `--zombie` the pause rate is 0.02, not 0.03 (`real::TRIM_ZOMBIE_PAUSE_RATE`): pauses are drawn per owner step and each one adds owner steps (a replacement's recovery, the resumed owner's traffic), and that configuration, with the most owner steps per run, ran near the point where the loop feeds itself (at 0.03, 34 of seeds 0..10000 reached 80 owner slots and one tripped the 400-slot runaway guard; at 0.02 the most is 46). Over seeds 0..10000 the compactors run 43401 GC passes that delete 205882 objects (62195 and 373439 with `--zombie`), and a stale owner's fence lands in a hole and its witness restarts it 1132 times (T27; 1947 with `--zombie`). No sweep seed has an owner read another owner's junk fence (T28): `corpus/0015.genome` does.
 
 **Trim markers, readers and the damage phase** (spec revision 3, section 3.6). Every GC pass puts its marker `trim/<F>-<q>` before any delete (retention-off thinning deletes only redundant checkpoints and puts none: a namespace never runs both, spec section 3.6.11), and recovery restarts only on a marker above the slot it suspects. The trim profile adds, without moving any other draw (they use a second random stream seeded by the run's seed, and a reader's step draws no crash or pause):
 
@@ -190,7 +190,7 @@ Drawn values stay within: 1-8 clients, 1-400 ops and 1-32 paths (twice the stand
 
 A genome's run is capped at 50000 steps (the standard run's cap is 2000000). A run that hits the cap fails invariant 9, reported before any other end-of-run check. The cap also bounds time: a runaway's cost per step grows with its owner count, so one cut at 50000 steps takes about a second, while the one cut at 200000 took 9.4 hours.
 
-The committed corpus is 16 genomes, 6 of them under the `trim` profile (2026-12-04). `0015.genome` was added by hand: a `trim` genome that reaches T28 (a stale owner's replay reads another stale owner's junk fence in a GC hole and the failure witness restarts it), found in Task 32 by a random search over `trim` genomes (the revision 2 genome kept for the break witness no longer reaches it); `corpus_test`, `phase_names_are_triggerable` and the `BreakClosesCorrupt` mutation test run it. Every genome has a `damage` key (false in the 15 older ones; the `mixed_compactor` key was removed with the mixed compactor, ruling R68, and `0015`'s seed re-picked to keep T28). The other 15 are a greedy minimal set that keeps every transition pair and coverage item (138 in all) reached by the previous corpus and by the passing genomes a search from search seed 1 kept once genomes could draw `trim`. That search (600 s budget) drew, as the 31st genome it kept (within its first 10 s), a `trim` genome that fails: a stale owner replays through another owner's junk fence in a GC hole, then closes `Corrupt` or keeps an index that differs from the log (see "Log retention" above); from there it kept mostly mutations of that genome, all failing, and none of the failing ones is committed. With the break witness (ruling R39) that genome passes, and a 300 s search from the same seed kept 35 genomes over 40910 runs (91 pairs) with no failure. The previous corpus, also 15 genomes, kept all 81 pairs reached by a 1800 s search from search seed 1. Over the same 1800 s, unguided random genomes reached the same 81 pairs, taking 4321 runs where the search took 1336. Seeds of the standard configuration reached 75. The 6 pairs they missed all involve T26, which the standard fault profile could not reach at the time (since checkpoint thinning it can, rarely). Report: [`docs/design/measurements/2026-12-03-guided-search.md`](../../docs/design/measurements/2026-12-03-guided-search.md).
+The committed corpus is 16 genomes, 6 of them under the `trim` profile (2026-12-04). `0015.genome` was added by hand: a `trim` genome that reaches T28 (a stale owner's replay reads another stale owner's junk fence in a GC hole and the failure witness restarts it), found in Task 32 by a random search over `trim` genomes (the revision 2 genome kept for the break witness no longer reaches it); `corpus_test`, `phase_names_are_triggerable` and the `BreakClosesCorrupt` mutation test run it. Every genome has a `damage` key (false in the 15 older ones; the mixed compactor and its genome key were removed by ruling R68, and `0015`'s seed re-picked to keep T28). The other 15 are a greedy minimal set that keeps every transition pair and coverage item (138 in all) reached by the previous corpus and by the passing genomes a search from search seed 1 kept once genomes could draw `trim`. That search (600 s budget) drew, as the 31st genome it kept (within its first 10 s), a `trim` genome that fails: a stale owner replays through another owner's junk fence in a GC hole, then closes `Corrupt` or keeps an index that differs from the log (see "Log retention" above); from there it kept mostly mutations of that genome, all failing, and none of the failing ones is committed. With the break witness (ruling R39) that genome passes, and a 300 s search from the same seed kept 35 genomes over 40910 runs (91 pairs) with no failure. The previous corpus, also 15 genomes, kept all 81 pairs reached by a 1800 s search from search seed 1. Over the same 1800 s, unguided random genomes reached the same 81 pairs, taking 4321 runs where the search took 1336. Seeds of the standard configuration reached 75. The 6 pairs they missed all involve T26, which the standard fault profile could not reach at the time (since checkpoint thinning it can, rarely). Report: [`docs/design/measurements/2026-12-03-guided-search.md`](../../docs/design/measurements/2026-12-03-guided-search.md).
 
 `tests/corpus_test.rs` replays every committed `corpus/*.genome` in the normal (debug) test run, so core's debug assertions are on, and fails, naming the file, on any invariant violation. A failing genome found by `search` is a bug to fix, not one to commit.
 

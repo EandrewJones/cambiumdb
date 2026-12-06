@@ -57,7 +57,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 | `ratio_permille` | per-mille | 500 (ratio 0.5) | 250 to 2,000 | recovery tail against checkpoint bytes: write amplification ≤ 1/ratio |
 | `max_segments` | segments | 10,000 | 1,000 to 50,000 | worst recovery tail against checkpoint rate |
 | `min_segments` | segments | 100 | 10 to 1,000 | checkpoint PUTs on small namespaces against their tail |
-| `keep_checkpoints` | checkpoints | 2 | 1 to 5; `u32::MAX` is thinning off | checkpoint storage against fallback depth and `state_at` speed |
+| `keep_checkpoints` | checkpoints | 2 | 1 to 5; `u32::MAX` is thinning off | checkpoint storage against fallback depth and `state_at` speed (with log retention on, GC keeps `LogRetention::keep_checkpoints` instead) |
 
 ### Recovery (`OwnerConfig`)
 
@@ -65,7 +65,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 |---|---|---|---|---|
 | `probe_window` | segments | 32 | 32 to 256 | open latency against probe memory; raise it with `max_segments` |
 | `probe_bytes` | B | 64 MiB | 64 MiB and up, with `probe_window` | open latency against probe memory |
-| `max_recovery_restarts` | restarts | 3 | 1 to 10 | how long an open keeps chasing a moving floor before it fails `HistoryTrimmed`; a benign restart (its next load ends at the fence it abandoned) is refunded, up to 8 per open |
+| `max_recovery_restarts` | restarts | 3 | 1 to 10 | how long an open keeps chasing a moving floor before it fails `HistoryTrimmed`; every restart is proven by a trim marker |
 
 ### Compactor (`CompactorConfig`)
 
@@ -73,7 +73,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 |---|---|---|---|---|
 | `fallback_poll_us` | µs | 300,000,000 (5 min) | 60 s to 1 h | idle GETs against checkpoint staleness if notices are lost |
 | `probe_window` / `probe_bytes` | segments / B | 32 / 64 MiB | 32 to 256 / 32 MiB to 256 MiB | build latency against memory |
-| `log_retention` | `Option<LogRetention { keep_checkpoints }>` | none (no log deletion) | `keep_checkpoints` 2 to 10; 0 is rejected at open (`OpenError::InvalidConfig`) | history horizon against log storage: segments and blobs below the floor (the oldest of the newest `keep_checkpoints` summarised checkpoints) are deleted unless still live or a kept fence; `state_at` below the floor returns `ReadError::Trimmed` |
+| `log_retention` | `Option<LogRetention { keep_checkpoints }>` | none (no log deletion) | `keep_checkpoints` 2 to 10; 0 is rejected at open (`OpenError::InvalidConfig`); on or off is fixed per namespace when it is created (see Log retention) | history horizon against log storage: segments and blobs below the floor (the oldest of the newest `keep_checkpoints` summarised checkpoints) are deleted unless still live or a kept fence; `state_at` below the floor returns `ReadError::Trimmed` |
 | `gc_sweep_every` | GC passes | 100 | 10 to 1,000 | stray lifetime against LIST cost: every this many passes (and the first after a start) GC lists `log/` and `blob/` below the floor |
 
 ### Engine (`EngineConfig`)
@@ -94,36 +94,47 @@ A compactor starts once its owner serves, seeded from the owner's recovery, so a
 
 - **The recovery tail.** Opening a namespace reads the newest checkpoint, then every segment after it. The tail is bounded by `max_segments` and, once past `min_segments`, by the ratio. Worst-case tail time is about ⌈(max_segments + 32) / `probe_window`⌉ × the GET latency: 0.65 s at 1,000 segments on Standard, 6.3 s at 10,000, 31 s at 50,000. Raising `probe_window` to 128 divides that by 4 at the same cost, for more probe memory. Raise `probe_window` together with `max_segments`.
 - **Window against rate cap.** A window of 0 acks as fast as storage allows and would PUT as fast as ops arrive. Use it only with `max_put_rate`, which spaces freezes at least `1/rate` apart without delaying a lone op. A preset never sets 0 without the cap.
-- **Thinning.** After each checkpoint the compactor deletes every checkpoint older than the newest `keep_checkpoints` eligible ones (a checkpoint is eligible once its summary is written). `keep_checkpoints: 0` is treated as 1: the newest checkpoint is never deleted. `u32::MAX` turns thinning off (no listing, no deletes), so every checkpoint is kept. Each checkpoint then costs its full size and covers `ratio` times that much new log, so when the ratio is what triggers them, checkpoint storage grows at about `1/ratio` times the log's own rate (twice it at the default 0.5) instead of staying at `keep_checkpoints` checkpoints.
+- **Thinning.** With log retention off, after each checkpoint the compactor deletes every checkpoint older than the newest `keep_checkpoints` eligible ones (a checkpoint is eligible once its summary is written). With log retention on there is no separate thinning: the GC pass deletes the checkpoints below its floor, after its trim marker. `keep_checkpoints: 0` is treated as 1: the newest checkpoint is never deleted. `u32::MAX` turns thinning off (no listing, no deletes), so every checkpoint is kept. Each checkpoint then costs its full size and covers `ratio` times that much new log, so when the ratio is what triggers them, checkpoint storage grows at about `1/ratio` times the log's own rate (twice it at the default 0.5) instead of staying at `keep_checkpoints` checkpoints.
 
 ## Log retention
 
 Off by default: with `log_retention: None` the engine deletes old checkpoints (thinning) but never a log segment or a blob, so all history stays readable. Turn it on with `CompactorConfig { log_retention: Some(LogRetention { keep_checkpoints: n }), .. }` when the log's storage matters more than history older than the last few checkpoints.
 
+### One setting per namespace
+
+Whether a namespace runs log retention is fixed when it is created, by its first open, and recorded in every `epoch/<e>` object.
+- An engine whose compactor has it the other way, or that runs no compactor, on a retention-on namespace, fails `open` with `OpenError::InvalidConfig` and writes nothing. So does a retention-on engine on a namespace created without it.
+- Two first opens with different settings race: one creates the namespace, the other gets `InvalidConfig`.
+- `keep_checkpoints` may differ between engines on one namespace. The smallest decides how much history is kept.
+- Switching a namespace on or off needs a migration, which is not built.
+- A damaged or missing `epoch/` record makes the next open fail `Corrupt`: `epoch/` objects are never deleted.
+- An open of an existing namespace reads the newest `epoch/` record first: one GET round trip slower (about 20 to 30 ms on Standard) and about $0.0000004 more (cost model §8). The first open reads none.
+
 ### What it deletes
 
-After each checkpoint it writes, the compactor runs a GC pass. The **floor** is the oldest of the newest `keep_checkpoints` *eligible* checkpoints (a checkpoint whose summary is stored and matches it). Below the floor it deletes:
+After each checkpoint it writes, the compactor runs a GC pass. The **floor** is the oldest of the newest `keep_checkpoints` *eligible* checkpoints (a checkpoint whose summary is stored and matches it). The pass first puts a **trim marker** `trim/<F>-<q>` (the floor checkpoint's segment and last seq) and waits until it is confirmed. Only then does it delete, below the floor:
 
 - log segments that hold no live value and are not the first segment of an epoch (a kept fence);
 - blobs keyed to a slot at or below the floor that no live value uses;
 - checkpoints and summaries older than the floor's.
 
-It never deletes `epoch/` objects, kept fences, the floor's own log segment or the newest checkpoint. Steady-state passes delete by number and list nothing in `log/` or `blob/`; every `gc_sweep_every` passes, and on the first pass after the compactor starts, a sweep lists `log/` below the floor and `blob/` at or below it to remove strays (empty fences abandoned by restarting owners, and blobs of batches that lost their slot). Request costs per pass are in cost model §5.4; the request budget pins them (`trim` rows of `crates/sim/budgets/requests.txt`).
+Last, it deletes the markers of the checkpoints it deleted. It never deletes `epoch/` objects, kept fences, the floor's own log segment, the newest checkpoint or the largest marker. Steady-state passes delete by number and list nothing in `log/` or `blob/`; every `gc_sweep_every` passes, and on the first pass after the compactor starts, a sweep lists `log/` below the floor and `blob/` at or below it, and `trim/`, to remove strays (empty fences abandoned by restarting owners, blobs of batches that lost their slot, and markers below its own). Request costs per pass are in cost model §5.4; the request budget pins them (`trim` rows of `crates/sim/budgets/requests.txt`).
 
-Deletion is safe without coordination: a stale owner cannot write history back into a deleted slot (it hits a kept fence, or its recovery sees a checkpoint above its fence and starts over), and two compactors on one namespace each delete only below a floor that a stored checkpoint and summary witness.
+Deletion is safe without coordination: a stale owner cannot write history back into a deleted slot (it hits a kept fence, or its recovery finds a trim marker above its fence and starts over), and two compactors on one namespace each delete only below a floor that a stored checkpoint and summary witness, and only after their own marker for it is confirmed.
+
+**What you see under `trim/`.** Usually one or two keys: each pass puts one and deletes the previous floor's. A compactor that stopped between its deletes can leave an extra one, which the next sweep removes. A marker has an empty body (the key is the record), so it costs one PUT per GC pass and no storage to speak of (cost model §5.4). Do not delete markers by hand: like everything in the bucket they belong to the engine, and readers and recovery rely on them.
 
 ### What readers see
 
-- **`ReadError::Trimmed { oldest }`.** `state_at(seq)` for a `seq` below the floor, once retention has deleted history, returns `Trimmed`; `oldest` is the `last_seq` of the trim marker that proves it, and reads at or above it do not meet that trim. A snapshot or a `state_at` in progress that the floor overtakes (an object it needs is deleted under it), and a stale owner's live read whose view the floor overtook, also get `Trimmed`, never wrong data. Everything at or above the floor stays readable. With retention off, `state_at` below the oldest checkpoint replays from `log/1` instead.
-- **Classification is by trim marker, not by the reader's configuration.** Before a GC pass deletes anything it puts `trim/<F>-<q>` (and thinning with retention off puts `trim/<F>-<q>-ckpt` before its deletes); a read that fails lists `trim/` once and decides from the largest markers (spec section 3.6.6). So any engine reads the same answer, whatever its own `log_retention`: one with retention off, or with another `keep_checkpoints`, reads another engine's trim as `Trimmed`. `ReadError::Corrupt` means the store is damaged.
-- **`ReadError::Busy { seq, attempts }`.** A `state_at` whose checkpoints changed under every one of its 3 attempts (a compactor checkpointing or thinning faster than the read could fetch). It never means damage: retry with backoff, and if it persists, raise `checkpoint_min_segments`.
-- **`OpenError::HistoryTrimmed`.** Opening a namespace restarts recovery when it finds that history it was about to replay may have been deleted under it: its fence landed in a deleted slot (a checkpoint and its summary stand at or above the fence: the fence witness), or its replay met a segment that does not chain onto the one before while a summary stands at or above that slot (the break witness: another stale owner's empty fence in a deleted slot). After `max_recovery_restarts` counted restarts it fails `HistoryTrimmed`: no readable checkpoint covers the trimmed history. A restart that turns out benign (the next load accepts a checkpoint ending at the very fence it abandoned, because a compactor checkpointed that fence before the witness ran) is not counted, up to 8 per open. Retrying the open is safe.
+The rule: **`Trimmed` and `HistoryTrimmed` mean history was deliberately deleted; `Corrupt` means the store is damaged; `Busy` means retry.** None of them depends on the reader's own configuration: a read that fails lists `trim/` once and decides from the largest marker G = (F_g, q_g) (spec section 3.6.6). Since every delete follows a confirmed marker that covers it, a failure below `q_g` is history given up, and a failure at or above it is damage.
+
+- **`ReadError::Trimmed { oldest }`.** `state_at(seq)` for a `seq` below `q_g` that fails, because log retention deleted what it needs, returns `Trimmed`; `oldest` is `q_g`, and reads at or above it do not meet that trim. A snapshot or a `state_at` in progress that the floor overtakes, and a stale owner's live read whose view the floor overtook, also get `Trimmed`, never wrong data. Everything at or above the floor stays readable. With retention off no marker exists, so nothing reads `Trimmed`: `state_at` below the oldest checkpoint replays from `log/1`.
+- **`ReadError::Corrupt`.** An object that a read at a seq at or above `q_g` needs is missing or fails its check: the store is damaged. Damage below `q_g` reads `Trimmed`, since that history is given up either way.
+- **`ReadError::Busy { seq, attempts }`.** A `state_at` whose checkpoints changed under every one of its 3 attempts (a compactor checkpointing or thinning faster than the read could fetch). It never means damage: retry with backoff, and if it persists, raise `min_segments`.
+- **`OpenError::HistoryTrimmed`.** Recovery restarts when a trim marker proves that history it was about to use was deleted under it: its fence landed in a deleted slot below the marker's floor (the fence witness, which lists `trim/` after the fence lands), or a replay failure that would close `Corrupt` suspects a slot below that floor (the failure witness: another stale owner's empty fence in a deleted slot breaks the hash chain there). After `max_recovery_restarts` restarts, each needing a larger marker than the last, it fails `HistoryTrimmed`: GC overtook this open that many times. Retrying the open is safe.
+- **`OpenError::Corrupt`.** A failure recovery cannot explain by a marker: damage at or above the floor, or a damaged `epoch/` record. Damage costs at most one restart before the open fails `Corrupt`, never `HistoryTrimmed`.
+- **`OpenError::InvalidConfig`.** The engine's log retention setting differs from the namespace's (above).
 - **Exactly-once is unaffected.** Op-id outcomes expire by `op_retention_ms` and `max_outcomes`, independently of the floor.
-
-How to read `HistoryTrimmed` and `Corrupt` with log retention on:
-
-- **`HistoryTrimmed` is not proof that history was lost.** A broken hash chain below a summarised checkpoint restarts recovery instead of closing `Corrupt`. This holds with retention off too: compactors write summaries either way, so a real break with a summary at or above it restarts, and can close `HistoryTrimmed`. If the log really is damaged there and every retained checkpoint at or above it is also unreadable, the restarts run out and the open fails `HistoryTrimmed`, though the cause was damage. A summary whose checkpoint was deleted first (an orphan, left by a compactor that stopped between the two deletes) is enough to witness such a break, so newer checkpoints need not be damaged for the restart path to be taken. Check the newest checkpoints and the log around the floor before assuming retention trimmed something a client needed.
-- **`Corrupt` still means a broken log or checkpoint** wherever no summary witnesses the break.
 - **Compactors may be notified of a junk fence.** When an opening owner absorbs another stale owner's empty fence while writing its own, it forwards that segment to the compactors before replay finds the break and restarts. Compactors check the hash chain of every notice and reload on a mismatch, so this costs a reload, not wrong data.
 
 ### How much it reclaims: `pinned_bytes / live_bytes`

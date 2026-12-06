@@ -16,7 +16,7 @@ The eight findings that matter most, each with the number that matters:
 4. **The #9 compactor's 1 s poll costs $1.05 per idle namespace-month on Standard** (2.6 million GETs). At 10,000 open idle namespaces that is $10,500/month for nothing. An idle owner itself issues no requests (measured: zero in 5 s). Commit notices with a 5-minute fallback poll bring this to $0.0035.
 5. **Retention reclaims much less log than it seems, and bigger batches make it worse.** Under uniform overwrites, the pinned log is H_k × live data, where H_k is the k-th harmonic number and k is ops/segment: 3.8× at k = 25 and 6.8× at k = 500 (simulated; it matches to 1%). Under a Zipf(1) workload it is 10× to 29×. For write-once keys, which are common in agent memory, log retention reclaims nothing at all until values are relocated.
 6. **Compactor memory option (a), a resident second index, does not scale.** An index costs about 207 B per path and 78 B per remembered op id (measured). Option (a) doubles that for every open namespace. Option (b) peaks at workers × 2 × the largest index, plus 3.5× the CPU per checkpoint. On price alone, (a) pays for itself only for a namespace that checkpoints more often than about every 20 s, which the default trigger produces only on Express. Use (b), with a bounded resident cache as the hybrid (§5).
-7. **Opening a namespace is cheap once and expensive in a loop.** An open costs 3 LIST (one is the fence witness), 2 PUT and (tail + 34) GETs: about $0.00008 on Standard with a 100-segment tail and $0.00044 with a 1,000-segment tail (measured counts, plus the witness). It also leaves an epoch object and a fence segment behind for ever, so `List epoch/` grows by one key per open. More than one open per ~100 commits makes opens a top cost driver.
+7. **Opening a namespace is cheap once and expensive in a loop.** An open costs 3 LIST (one is the fence witness), 2 PUT and (tail + 35) GETs (one is the newest `epoch/` record): about $0.00008 on Standard with a 100-segment tail and $0.00044 with a 1,000-segment tail (measured counts, plus the witness and the record). It also leaves an epoch object and a fence segment behind for ever, so `List epoch/` grows by one key per open. More than one open per ~100 commits makes opens a top cost driver.
 8. **The silent deployment costs can exceed the engine's own.** CloudTrail S3 data events cost $1 per million requests. That is 20% of a Standard PUT, 88% of an Express PUT and 33× an Express GET. A NAT gateway adds about $0.045/GB where a free gateway endpoint would do. Bucket versioning turns every GC delete into a delete marker that frees nothing.
 
 The proposed knobs and presets are in §10. The short version: cap PUTs/s per namespace (the window is that knob, made explicit); trigger checkpoints on a ratio of tail to checkpoint size with a segment cap; bound the op-id set by count as well as time; delete old checkpoints by default, independently of log retention; use transient compaction with a memory budget; and use a notice-driven compactor with a slow fallback poll.
@@ -130,7 +130,7 @@ Reaching k = 8 on Standard needs λ·max(W, L) ≥ 7: λ ≥ 270 ops/s at the de
 
 **Today (owner, slice 1).**
 - A checkpoint is written after K = 1,000 segments or 256 MiB of log, whichever comes first.
-- Each one costs 1 PUT of C bytes; the compactor in #9 adds a `List ckpt/` first.
+- Each one costs 1 PUT of C bytes; the compactor in #9 adds a `List ckpt/` first, and with log retention on the GC pass that follows adds one PUT, its trim marker (§5.4).
 - Nothing is ever deleted.
 - C = 30·P + 20·N_out, and today N_out is the count of every op ever submitted.
 
@@ -186,7 +186,7 @@ tail on open ≤ min(r·C / (h + k·b), K_max) segments
 **Without and with retention.**
 - Without retention (the #9 default), stored checkpoint bytes are Σ C_i. That is O(t²) under the K trigger with a growing C, and O(log bytes / r) under the ratio trigger.
 - With `keep_checkpoints = N`, stored checkpoint bytes are N·C.
-- **Deleting old checkpoints loses no history.** The log remains, `state_at` below the oldest kept checkpoint can replay from `log/1`, and rule 2's witness only matters once log segments are deleted. Recommendation: checkpoint thinning (keep the newest N, default 2 or 3) should be **on by default and separate from log retention**, which deletes history and rightly stays opt-in. Thinning must still never delete the newest checkpoint, or one that witnesses a deleted log slot, so it reuses #9's rules unchanged.
+- **Deleting old checkpoints loses no history.** The log remains, `state_at` below the oldest kept checkpoint can replay from `log/1`, and rule 2's witness only matters once log segments are deleted. Recommendation: checkpoint thinning (keep the newest N, default 2 or 3) should be **on by default and separate from log retention**, which deletes history and rightly stays opt-in. Thinning must still never delete the newest checkpoint. With log retention on there is no separate thinning: the GC pass deletes the checkpoints below its floor, after its trim marker (§5.4), so a checkpoint a reader needs is never thinned before the marker that explains its absence exists.
 
 ## 5. The compactor
 
@@ -255,15 +255,17 @@ Cost of one GC pass, as built (the request budget's `trim` rows pin it):
 
 | step | requests | notes |
 |---|---|---|
-| list `sum/`, then `ckpt/` | 2 LIST | 1 page each with thinning on; the budget's `per-gc-pass-max 2` |
+| list `sum/`, then `ckpt/` | 2 LIST | 1 page each, since GC deletes old checkpoints and summaries; the budget's `per-gc-pass-max 2` |
 | read summaries this compactor does not hold | GETs, small, usually 0 | its own summaries are kept in memory from writing them; after a restart, about `keep_checkpoints` |
+| put the trim marker `trim/<F>-<q>` | 1 PUT, empty body | before any delete, which waits until it is confirmed (retention spec section 3.6.3); $0.000005 on Standard, $0.0000011 on Express |
 | delete log slots in [F_prev, F) minus pins and fences | DELETEs, free | `log/F` is kept (ruling R36); computed from known slot numbers, **no LIST needed** |
 | delete blobs keyed to slots in (F_prev, F] not pinned | DELETEs, free | blob keys are slot-keyed and the pin set is in the summary: no LIST |
-| delete checkpoints and summaries older than the floor | DELETEs, free | |
-| stray sweep, every `gc_sweep_every` passes | about 2 × Σ digits(F) LIST, plus ⌈keys ≤ F / 1,000⌉ further pages | one LIST per digit prefix of `1..=F`, for `log/` and for `blob/`; measured 46 per sweep in the `trim` budget run |
+| delete checkpoints and summaries older than the floor | DELETEs, free | with log retention on there is no separate thinning; these are its deletes |
+| delete the marker of each checkpoint deleted | 1 DELETE per deleted checkpoint, free | usually the previous floor's marker; a missing key is `Ok` |
+| stray sweep, every `gc_sweep_every` passes | about 2 × Σ digits(F) LIST, plus ⌈keys ≤ F / 1,000⌉ further pages, plus 1 LIST `trim/` | one LIST per digit prefix of `1..=F`, for `log/` and for `blob/`; the budget's `per-gc-sweep` row measures 43.8 LISTs per sweeping pass in the `trim` budget run (every List of the pass); the `trim/` List is one page, since passes delete markers as they are superseded |
 
 - **Steady-state passes need no `log/` LIST at all.** Strays (junk fences abandoned by rule 2) can only appear at slots that were already deleted, so they are rare and lie below the floor. Sweep them every `gc_sweep_every` passes (for example 100), or when a `CheckpointSkipped`/T27 notice suggests one.
-- A sweep issues one LIST per digit prefix (Express has no `start-after`), about 2 × Σ digits(F): 46 measured in the budget run, roughly 2 × 9 × 20 = 360 at most. At $5 per million LISTs that is about $0.0002 to $0.002 per sweep, and a sweep runs once every 100 passes by default: negligible.
+- A sweep issues one LIST per digit prefix (Express has no `start-after`), about 2 × Σ digits(F), plus one `List trim/`: 43.8 measured in the budget run, roughly 2 × 9 × 20 = 360 at most. At $5 per million LISTs that is about $0.0002 to $0.002 per sweep, and a sweep runs once every 100 passes by default: negligible.
 - It also pages through the keys it finds, about P·H_k/k + epochs keys. For example P = 1 M and k = 25 gives about 152,000 keys: 152 more pages, $0.00076 on Standard.
 - On Standard, `start-after = log/<F_prev>` can bound a listing to the new range. On Express there is no `start-after` and no order, so narrow with digit prefixes of the 20-digit slot instead (`log/000000000000012…`). That works on both.
 - **The first pass lists the whole history** in the #9 design: s × age keys. A month at 38 segments/s is 10⁸ keys: 10⁵ LISTs, $0.50, about 50 minutes serial. That is cheap but slow. The range-delete design avoids it: delete (0, F] by number in windows of `probe_window`, and DELETE is free.
@@ -275,7 +277,7 @@ Cost of one GC pass, as built (the request budget's `trim` rows pin it):
 stored = N_keep · C                                   (checkpoints)
        + log retained window ≈ N_keep · interval · λ · b
        + pinned log ≈ P · H_k · b                     (uniform overwrites; H_k ≈ ln k + 0.577)
-       + kept fences + epoch objects ≈ opens · (h + 21 B)
+       + kept fences + epoch objects ≈ opens · (h + 26 B)
        + blobs: live blobs + blobs in the retained window
 ```
 
@@ -321,16 +323,17 @@ The owner holds the set in RAM, (a) doubles it, the checkpoint carries it, and o
 Measured counts per open (§12.3), for a tail of n segments:
 
 ```
-requests = LIST epoch/ (⌈opens_ever / 1000⌉ pages) + PUT epoch
+requests = LIST epoch/ (⌈opens_ever / 1000⌉ pages) + GET epoch (the newest record; none on a first open) + PUT epoch
          + LIST ckpt/ (⌈N_ckpt / 1000⌉ pages) + GET ckpt (C bytes)
          + (n + 1) GET log  + probe_window GET misses (32)  + PUT fence
-         + LIST ckpt/ (the fence witness, retention rule 2)
-time     ≈ RTT_list + L + RTT_list + C / BW + 0.5 µs·P + 0.2 µs·N_out
+         + LIST trim/ (the fence witness, retention rule 2)
+time     ≈ RTT_list + L_get + L + RTT_list + C / BW + 0.5 µs·P + 0.2 µs·N_out
            + ⌈(n + 32) / 32⌉ · L_get + replay(n) + L + RTT_list
 ```
 
-- The break witness (#9 PR 3, ruling R39) adds one `LIST sum/` only when replay meets a broken hash chain: a stale owner reading another's junk fence in a GC hole, or a damaged log. It is not on any normal open's path and costs nothing in the table below.
-- The fence witness (#9 PR 3) adds one LIST and one round trip to every open, after the fence lands: $0.000005 on Standard, $0.0000011 on Express, and one `RTT_list` (about 35 ms on Standard). The measured counts and timings (§12.3) predate it; the cost table below includes it, and so does `cost_estimate`.
+- The failure witness (#9 PR 3, retention spec section 3.6.7) adds one `LIST trim/` only when a replay failure would close `Corrupt`: a stale owner reading another's junk fence in a GC hole, or a damaged log. It is not on any normal open's path and costs nothing in the table below.
+- The fence witness (#9 PR 3) adds one LIST and one round trip to every open, after the fence lands: $0.000005 on Standard, $0.0000011 on Express, and one `RTT_list` (about 35 ms on Standard). It lists `trim/` (one page: markers are deleted as they are superseded). The measured counts and timings (§12.3) predate it; the cost table below includes it, and so does `cost_estimate`.
+- The log retention setting check (retention spec section 3.6.11) adds one GET of the newest `epoch/` record, 26 B, to every open of an existing namespace: $0.0000004 on Standard, $0.00000003 on Express, and one `L_get` (about 20 to 30 ms on Standard, a few ms on Express) before the epoch claim. An open is then 3 LIST, 2 PUT and 135 GETs at a 100-segment tail. It moves no cell of the table below at its precision ($0.0000786 to $0.0000790 on Standard: 5 PUT-class requests at $5 per million and 135 GETs at $0.40 per million; the cell reads $0.000079); `cost_estimate` counts it. Each `epoch/` object is 26 B (it was 21).
 
 - BW ≈ 90 MB/s on Standard and 145 MB/s on Express, from the AWS 1 M-path checkpoint GETs.
 - **Check against the AWS cold-start table** (Standard, 1 M paths, 100-segment tail): 35 + 336 + 543 + ⌈133/32⌉ × 20 + 28 ≈ 1,040 ms against 1,079 measured. On Express the tail term predicts 5 × 5 = 25 ms; 25.0 ms was measured.
@@ -367,7 +370,7 @@ cost per read = (1 − hit) · (p_get + p_down · bytes)
 - Ranged GETs are right: whole-segment GETs would cost up to 8 MiB of retrieval each on Express.
 - Commits do not seed the cache, so the first read of a value just written always misses. Seeding the cache from the owner's committed bytes is a cheap latency and cost win for read-your-writes workloads.
 - `state_at` costs one GET of C plus whole-segment GETs of the replayed tail.
-- With log retention on, a read that meets a missing object or failed check costs one `sum/` LIST to tell `Trimmed` from `Corrupt` (ruling R48: the floor is estimated from the summaries alone). A `state_at` that fails also re-lists `ckpt/` once per attempt to look for a newer checkpoint. Only failing reads pay this, so it is not a cost driver.
+- A read that meets a missing object or failed check lists `trim/` once (one page) to tell `Trimmed` from `Corrupt` by the largest trim marker (retention spec section 3.6.6). A `state_at` that fails also re-lists `ckpt/` once per attempt (at most 3) to look for a changed checkpoint set; if the set changed under every attempt it returns `Busy` after that one `trim/` List, and the caller's retry pays the read again. Only failing reads pay this, so it is not a cost driver.
 
 **Blobs.** A value over `inline_threshold` (16 KiB) costs its own PUT, before the segment PUT and serial with it:
 - an op with one 17 KiB value costs $5 per million in blob PUTs on Standard on top of its segment share, whatever the batching;
@@ -440,18 +443,18 @@ Predicted request cost per namespace-month, with $ per million ops in brackets. 
 | Express, balanced | $2.8 ($1.08) | $50 ($0.19) | $68* ($0.026) | 35 to 58 ms | 1.6 s |
 | Express, cost-first | $2.0 ($0.75) | $6.3 ($0.024) | $11.6* ($0.004) | 0.3 to 0.5 s | 7.8 s |
 
-\* Corrected 2026-12-04 (`cost_estimate` in `crates/core/src/cost.rs` reproduces every cell within 5%). The first version of this table left out the compactor's requests, which the spec's design adds. A resident compactor (latency-first) reads each checkpoint back once after its put and follows the log from the commit notices' bytes. A transient one (balanced, cost-first) also GETs the previous checkpoint and every tail segment to build its index: two GETs of C per checkpoint plus one GET per segment (+8% on Standard, §5.1), with retrieval bytes on Express. Every compactor also polls once per fallback interval. Unmarked cells moved by less than 5% under this accounting and are left as first published. The terms of the corrected cells, in $/month:
+\* Corrected 2026-12-04 (`cost_estimate` in `crates/core/src/cost.rs` reproduces every cell within 5%; the trim marker added 2026-12-05, below). The first version of this table left out the compactor's requests, which the spec's design adds. A resident compactor (latency-first) reads each checkpoint back once after its put and follows the log from the commit notices' bytes. A transient one (balanced, cost-first) also GETs the previous checkpoint and every tail segment to build its index: two GETs of C per checkpoint plus one GET per segment (+8% on Standard, §5.1), with retrieval bytes on Express. Every compactor also polls once per fallback interval. Unmarked cells moved by less than 5% under this accounting and are left as first published. With log retention on (this table's workload), each checkpoint is followed by a GC pass that puts one trim marker (§5.4), so the "checkpoint PUT + LIST" term counts three PUT-class requests per checkpoint, not two: the term grows by half. No published cell changes: the largest move is Standard cost-first at 1,000/s, $28.80 to $29.02 (+0.8%), which still reads $29; every other cell moves by under 0.3%. (The summary PUT and GC's `List sum/` and `List ckpt/` per pass are not in the term either; counting them would add about as much again.) The terms of the corrected cells, in $/month:
 
-| cell | segment PUTs | upload bytes | checkpoint PUT + LIST | compactor GETs and polls | total |
+| cell | segment PUTs | upload bytes | checkpoint PUT + LIST + marker PUT | compactor GETs and polls | total |
 |---|---|---|---|---|---|
-| Standard, balanced, 1/s | 12.51 | 0 | 0.01 | 1.00 | 13.52 |
-| Standard, balanced, 100/s | 219.00 | 0 | 0.14 | 17.53 | 236.67 |
-| Standard, balanced, 1,000/s | 257.65 | 0 | 0.58 | 20.66 | 278.89 |
-| Standard, cost-first, 1/s | 8.76 | 0 | 0.00 | 0.70 | 9.46 |
-| Standard, cost-first, 100/s | 25.77 | 0 | 0.16 | 2.07 | 28.00 |
-| Standard, cost-first, 1,000/s | 26.23 | 0 | 0.44 | 2.13 | 28.80 |
-| Express, balanced, 1,000/s | 58.23 | 6.39 | 0.13 | 3.55 | 68.30 |
-| Express, cost-first, 1,000/s | 5.93 | 4.24 | 0.10 | 1.35 | 11.62 |
+| Standard, balanced, 1/s | 12.51 | 0 | 0.01 | 1.00 | 13.53 |
+| Standard, balanced, 100/s | 219.00 | 0 | 0.20 | 17.53 | 236.74 |
+| Standard, balanced, 1,000/s | 257.65 | 0 | 0.87 | 20.66 | 279.18 |
+| Standard, cost-first, 1/s | 8.76 | 0 | 0.00 | 0.70 | 9.47 |
+| Standard, cost-first, 100/s | 25.77 | 0 | 0.24 | 2.07 | 28.08 |
+| Standard, cost-first, 1,000/s | 26.23 | 0 | 0.66 | 2.13 | 29.02 |
+| Express, balanced, 1,000/s | 58.23 | 6.39 | 0.20 | 3.55 | 68.36 |
+| Express, cost-first, 1,000/s | 5.93 | 4.24 | 0.15 | 1.35 | 11.67 |
 
 - An idle open namespace adds $0.0175 (latency-first), $0.0035 (balanced) or $0.0003 (cost-first) per month on Standard, from the fallback poll.
 - At λ = 1/s no preset gets far from one PUT per op. Only `target_ops_per_segment` with W_max ≥ 1 s moves that point, and it costs about a second of latency.

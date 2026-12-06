@@ -141,7 +141,7 @@ pub enum ReadError {
     /// The checkpoints a `state_at` at `seq` depends on changed under every one of its
     /// `attempts` (a compactor checkpointing or thinning faster than the read could fetch).
     /// Never damage. Retry with backoff; if it persists, the namespace is checkpointing very
-    /// often (raise `checkpoint_min_segments`).
+    /// often (raise `CheckpointPolicy::min_segments`).
     #[error("state at seq {} changed under {attempts} attempts; retry", seq.0)]
     Busy { seq: Seq, attempts: u32 },
 }

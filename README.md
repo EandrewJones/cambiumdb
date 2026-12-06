@@ -42,7 +42,7 @@ cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000
 
 - Compaction ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 2): a separate compactor, off the commit path, that writes the checkpoints and their summaries and thins old ones, on a pool of worker threads with round-robin grants and a memory budget; modelled in the simulator and the model checker.
 
-- Log retention ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 3; #9 is done): opt-in deletion of history below a retention floor. The compactor garbage-collects log segments and slot-keyed blobs that no retained checkpoint pins, kept fences stop stale owners from resurrecting deleted history, and reads below the floor answer `Trimmed`. Gated by a 10,000-seed `--faults trim` sweep with racing compactors and faulted deletes, and a Stateright model of a deleting compactor and two owners.
+- Log retention ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 3; #9 is done): opt-in deletion of history below a retention floor, fixed per namespace when it is created. The compactor garbage-collects log segments and slot-keyed blobs that no retained checkpoint pins, each pass only after it writes a trim marker; kept fences stop stale owners from resurrecting deleted history, and readers and recovery classify every failure by the markers: `Trimmed` and `HistoryTrimmed` only for deliberate deletion, `Corrupt` only for damage, `Busy` for contention. Gated by a 10,000-seed `--faults trim` sweep with racing compactors, faulted deletes, readers and a damage phase, and a Stateright model of a deleting compactor, two owners, a damage and a read.
 
 **Next**
 
