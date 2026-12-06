@@ -415,7 +415,6 @@ impl Owner {
         self.outbox.push_back(Output::Storage { req, request });
     }
 
-    /// Re-issues `request` after the current backoff delay.
     /// Sends `request` after a fixed `delay_us` (at once for 0), on the retry timer path.
     fn send_after(&mut self, delay_us: u64, purpose: Purpose, request: StorageRequest) {
         if delay_us == 0 {
@@ -428,6 +427,7 @@ impl Owner {
         });
     }
 
+    /// Re-issues `request` after the current backoff delay.
     fn send_later(&mut self, purpose: Purpose, request: StorageRequest) {
         let delay = self
             .backoff

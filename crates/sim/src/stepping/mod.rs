@@ -15,7 +15,7 @@ pub use snapshot::{
 use crate::invariants::LogChecker;
 use crate::real::{check_parts, namespace, RealRun};
 use crate::scenario::{Action, Override, Scenario, Trigger};
-use crate::scheduler::{Sim, SimReport};
+use crate::scheduler::{CompactorSetup, Sim, SimReport};
 use cambiumdb_core::owner::{Owner, Retention};
 use cambiumdb_core::types::{InstanceId, Instant};
 use rand_chacha::rand_core::RngCore;
@@ -179,13 +179,7 @@ impl Run {
         }
         let instances = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::clone(&instances);
-        // Every owner opens with the run's compactors' setting, which the namespace records; a
-        // run without compactors stands for engines that run none (ruling R77).
-        let retention = if cfg.compactors.count == 0 {
-            Retention::NoCompactor
-        } else {
-            Retention::Compactor(cfg.compactors.config.log_retention)
-        };
+        let retention = owner_retention(&cfg.compactors);
         let sim = Sim::build(
             cfg,
             move |now, rng| {
@@ -458,6 +452,18 @@ impl Run {
     }
 }
 
+/// The retention every owner of a run opens with: the run's compactors' setting, which the
+/// namespace records. A run that never starts a compactor (none at the start and no late one)
+/// stands for engines that run none (ruling R77); with a late compactor the owners open with
+/// the run's setting, so the late one is checked against it.
+fn owner_retention(compactors: &CompactorSetup) -> Retention {
+    if compactors.count == 0 && compactors.late.is_none() {
+        Retention::NoCompactor
+    } else {
+        Retention::Compactor(compactors.config.log_retention)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +663,26 @@ mod tests {
         }
         let kinds: Vec<&str> = events.iter().map(Event::kind).collect();
         assert_eq!(kinds, EVENT_KINDS);
+    }
+
+    #[test]
+    fn only_a_run_that_never_starts_a_compactor_opens_without_one() {
+        use cambiumdb_core::retention::LogRetention;
+        let mut setup = CompactorSetup::none();
+        assert_eq!(owner_retention(&setup), Retention::NoCompactor);
+        setup.config.log_retention = Some(LogRetention {
+            keep_checkpoints: 1,
+        });
+        setup.late = Some(setup.config);
+        assert_eq!(
+            owner_retention(&setup),
+            Retention::Compactor(setup.config.log_retention)
+        );
+        setup.late = None;
+        setup.count = 1;
+        assert_eq!(
+            owner_retention(&setup),
+            Retention::Compactor(setup.config.log_retention)
+        );
     }
 }
