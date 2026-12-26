@@ -146,8 +146,9 @@ fn trim_model_holds_at_two_checkpoints() {
 }
 
 /// The two trim searches combined: a crash and two checkpoints, so a restarted owner meets a
-/// rising floor. Too slow for every PR (over 55M states, 15 minutes), so the weekly
-/// `model-check-full` workflow runs it with `--ignored` (ruling R45).
+/// rising floor, without the damage and reads the per-PR trim searches check. Too slow for
+/// every PR, so the weekly `model-check-full` workflow runs it with `--ignored` (ruling R45;
+/// state counts in the README).
 #[test]
 #[ignore = "weekly: cargo test -p cambiumdb-check --profile sweep -- --ignored"]
 fn trim_model_holds_full() {

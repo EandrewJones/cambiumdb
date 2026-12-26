@@ -132,11 +132,14 @@ impl Bounds {
     }
 
     /// The two trim searches combined (a crash and two checkpoints: a restarted owner meets a
-    /// rising floor), with a damage and reads, run weekly by `trim_model_holds_full` (ruling
-    /// R45; not measured to completion locally).
+    /// rising floor), run weekly by `trim_model_holds_full` (ruling R45). No damage or reads:
+    /// both per-PR trim searches check those, and with them this search took 328 minutes on a
+    /// hosted runner, one minute under its job's limit (README, "trim_full()").
     pub fn trim_full() -> Bounds {
         Bounds {
             checkpoints: 2,
+            damage: 0,
+            reads: 0,
             ..Bounds::trim_ci()
         }
     }
