@@ -20,7 +20,9 @@ Each namespace is an append-only, hash-chained log stored in an S3-compatible bu
 | [`cambiumdb-core`](crates/core) | Sans-IO core: data model, encoding, index, owner state machine |
 | [`cambiumdb-storage`](crates/storage) | `Storage` trait; memory, local filesystem and S3 backends; conformance suite |
 | [`cambiumdb-engine`](crates/engine) | Tokio driver and Rust API; demo binary |
-| [`cambiumdb-sim`](crates/sim) | Seeded simulator with fault injection and invariant checks |
+| [`cambiumdb-sim`](crates/sim) | Seeded simulator with fault injection and invariant checks; steppable API and scenarios |
+| [`cambiumdb-check`](crates/check) | Exhaustive Stateright model checking of the real owner and compactor |
+| [`cambiumdb-wasm`](crates/wasm) | The simulator's stepping API for the browser, released as `wasm-vX.Y.Z` |
 
 Architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Design: the [log engine spec](docs/superpowers/specs/2026-11-29-log-engine-slice-1-design.md) and the [storage architecture comparison](docs/design/2026-11-29-storage-architecture-comparison.md) that chose it.
 
@@ -44,16 +46,20 @@ cargo run --profile sweep -p cambiumdb-sim -- run --seeds 0..1000
 
 - Log retention ([#9](https://github.com/EandrewJones/cambiumdb/issues/9), PR 3; #9 is done): opt-in deletion of history below a retention floor, fixed per namespace when it is created. The compactor garbage-collects log segments and slot-keyed blobs that no retained checkpoint pins, each pass only after it writes a trim marker; kept fences stop stale owners from resurrecting deleted history, and readers and recovery classify every failure by the markers: `Trimmed` and `HistoryTrimmed` only for deliberate deletion, `Corrupt` only for damage, `Busy` for contention. Gated by a 10,000-seed `--faults trim` sweep with racing compactors, faulted deletes, readers and a damage phase, and a Stateright model of a deleting compactor, two owners, a damage and a read.
 
+- Verification ([#7](https://github.com/EandrewJones/cambiumdb/issues/7)): property tests, transition coverage, mutation testing in CI, and exhaustive model checking of the real owner with Stateright, per PR at split bounds and weekly at the combined ones.
+
+- A steppable simulator with scenarios, compiled to WebAssembly for interactive write-ups and released as a browser package ([crates/wasm](crates/wasm)).
+
 **Next**
 
-- Verification: property tests, transition coverage, mutation testing in CI, and model checking the real owner with Stateright ([#7](https://github.com/EandrewJones/cambiumdb/issues/7)).
-- Failover: leases so a new owner can take over a namespace safely.
+- Failover ([#15](https://github.com/EandrewJones/cambiumdb/issues/15)): first end the fence chase, so a takeover always finishes while the old owner is still writing; then leases, so a new owner can take over a dead or hung one.
+- Bound the growth of epoch records and kept fences ([#20](https://github.com/EandrewJones/cambiumdb/issues/20)), and switch log retention on an existing namespace ([#21](https://github.com/EandrewJones/cambiumdb/issues/21)).
+- An optional local-disk content cache for the log engine ([#8](https://github.com/EandrewJones/cambiumdb/issues/8)).
 
 **The research part**
 
 - Trace taint from a compromised writer through everything that depended on its data, then quarantine it and replay the clean history.
 - Simulate DDIL networks and adversarial actors, and score consistency, robustness and how well recovery works.
-- Compile the core to WebAssembly for interactive write-ups.
 
 ## The cache-over-S3 service
 
