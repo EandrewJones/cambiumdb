@@ -13,9 +13,8 @@ jobs:
   # checkpoints. The per-PR `model-check` and `model-check-trim` jobs in ci.yml run the same
   # properties at the split bounds. State counts and times: crates/check/README.md.
   #
-  # One job per search, so they run side by side and each gets its own limit. `full()` took
-  # 38 minutes on the first run (2026-12-06); `trim_full()` had not finished after 82, so it
-  # gets 330 of the 360 minutes a hosted job may run, until its first run records its time.
+  # One job per search, so they run side by side and each gets its own limit, about twice its
+  # measured time (2026-12-26): `full()` 40 minutes, `trim_full()` 67.
   model-check-full:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -28,7 +27,7 @@ jobs:
 
   model-check-trim-full:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
