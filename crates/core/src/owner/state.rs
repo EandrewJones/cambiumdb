@@ -140,9 +140,9 @@ pub(crate) struct ServingState {
     /// Pending op_id -> the client tags to ack once its outcome is durable (the original's
     /// tag first, then any duplicates' in arrival order).
     pub(crate) waiters: BTreeMap<OpId, Vec<ClientTag>>,
-    /// Batches frozen since the last successor check, modulo `epoch_check_every`: the batch
-    /// frozen at 0 sends one.
-    pub(crate) since_check: u32,
+    /// Batches left to freeze before the next successor check: the batch frozen at 0 sends
+    /// one and resets this to `epoch_check_every - 1`.
+    pub(crate) until_check: u32,
     /// A successor check is out: no batch freezes until it answers.
     pub(crate) check_pending: bool,
     /// The successor check found `epoch/<e+1>`: no batch freezes again, and the owner closes
@@ -156,7 +156,7 @@ impl ServingState {
             building: Batch::default(),
             inflight: None,
             waiters: BTreeMap::new(),
-            since_check: 0,
+            until_check: 0,
             check_pending: false,
             replaced: false,
         }

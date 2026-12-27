@@ -379,6 +379,10 @@ fn successor_checks_cost_scales_with_one_over_n() {
     };
     let (one, four) = (cost_estimate(&at(1)), cost_estimate(&at(4)));
     assert!(one.successor_checks > 0.0);
+    // At N = 1, one GET per segment PUT: the check costs commit PUTs times the GET/PUT ratio.
+    let p = Prices::us_list_2026_12(BucketKind::Standard);
+    let ratio = p.get_per_1000 / p.put_per_1000;
+    assert!((one.successor_checks / one.commit_puts - ratio).abs() < 1e-9);
     assert!((one.successor_checks / four.successor_checks - 4.0).abs() < 1e-9);
     assert!((one.total - four.total - (one.successor_checks - four.successor_checks)).abs() < 1e-9);
 }

@@ -562,8 +562,9 @@ impl Owner {
         let Some(st) = self.serving_mut() else {
             return;
         };
-        let due = st.since_check == 0;
-        st.since_check = (st.since_check + 1) % every;
+        // Counts down to the next checked batch: 0 means this one (batches 1, N+1, 2N+1, ...).
+        let due = st.until_check == 0;
+        st.until_check = if due { every - 1 } else { st.until_check - 1 };
         // With the last epoch ours, no successor can claim one.
         let (Some((next, key)), true) = (key, due) else {
             return;
