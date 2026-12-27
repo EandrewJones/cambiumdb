@@ -113,9 +113,13 @@ fn has(run: &real::RealRun, kind: &str) -> bool {
         .any(|k| k.as_str().contains(kind))
 }
 
-/// A serving owner's slot rule found a higher epoch at a batch slot and closed it `Fenced`
-/// (T23): the one place `HigherEpochAbsorbable` acts. A `Fenced` close alone is not enough
-/// since the successor check (#15): an owner it closes (T30) never meets the higher epoch.
+/// The clean run reached T23 (ResolvingSlot -> Closed). Every case where
+/// `HigherEpochAbsorbable` can act, a serving owner's slot rule meeting a higher epoch at a
+/// batch slot, is a T23, but T23 also counts a higher epoch at a fence slot and the `Corrupt`
+/// closes (another nonce, an older epoch, bytes that do not decode). So this is a conservative
+/// superset: it can only add seeds the mutation cannot bite, never drop one it can. A `Fenced`
+/// close alone is not enough since the successor check (#15): an owner it closes (T30) never
+/// meets the higher epoch.
 fn slot_rule_fenced(run: &real::RealRun) -> bool {
     run.coverage().count(Item::Transition(Transition::T23)) > 0
 }

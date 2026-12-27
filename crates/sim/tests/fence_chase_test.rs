@@ -101,13 +101,14 @@ fn bounded_chases(n: u32) {
     eprintln!(
         "N={n}: absorbs per seed {absorbs:?}, T30 in {t30} runs, slot 0 old in {slot_zero_old}"
     );
-    // Not vacuous: the old owner was busy when the fence went in, so some fences were chased,
-    // and the successor check closed most old owners. Measured over seeds 0..50: the largest
-    // chase was 1, 4 and 16 segments for N = 1, 4 and 16; T30 in 50, 49 and 44 runs; slot 0
-    // was the old owner in 49 runs.
+    // Not vacuous: the old owner was busy when the fence went in, so some chase ran at least
+    // half the bound, and the successor check closed most old owners. Measured over seeds
+    // 0..50: the largest chase was 1, 4 and 16 segments for N = 1, 4 and 16; T30 in 50, 49 and
+    // 44 runs; slot 0 was the old owner in 49 runs.
+    let longest = absorbs.iter().copied().max().unwrap_or(0);
     assert!(
-        absorbs.iter().any(|&a| a > 0),
-        "N={n}: no seed chased the fence"
+        longest >= n.div_ceil(2),
+        "N={n}: the longest chase was {longest} segments, under N / 2"
     );
     assert!(
         t30 * 10 >= SEEDS * 8,
