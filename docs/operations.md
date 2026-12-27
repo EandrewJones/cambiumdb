@@ -17,13 +17,13 @@ let engine = Engine::with_config(storage, config);
 
 | Preset | Settings |
 |---|---|
-| `LatencyFirst` | Window 10 ms on Standard; on Express no window (`window_us` 0) with `max_put_rate` 140. At most 1,000 segments between checkpoints. Op window 1 h. Keep 2 checkpoints. Fallback poll 60 s. Resident compactor indexes up to RAM/8. |
-| `Balanced` (the default) | The defaults in the table below. |
-| `CostFirst` | Window 500 ms. Checkpoint ratio 1 with at most 50,000 segments between checkpoints. Op window 10 min. Keep 1 checkpoint. Fallback poll 1 h. |
+| `LatencyFirst` | Window 10 ms on Standard; on Express no window (`window_us` 0) with `max_put_rate` 140. At most 1,000 segments between checkpoints. Op window 1 h. Keep 2 checkpoints. Fallback poll 60 s. Resident compactor indexes up to RAM/8. Successor check every batch (`epoch_check_every` 1). |
+| `Balanced` (the default) | The defaults in the table below, including a successor check every 4 batches. |
+| `CostFirst` | Window 500 ms. Checkpoint ratio 1 with at most 50,000 segments between checkpoints. Op window 10 min. Keep 1 checkpoint. Fallback poll 1 h. Successor check every 16 batches (`epoch_check_every` 16). |
 
 `EngineConfig::preset` sizes latency-first's `compactor_memory_bytes` (RAM/8) from the host's total memory as `/proc/meminfo` reports it, capped by a cgroup v2 `memory.max` limit, taking 8 GiB where neither can be read. Every preset runs one compaction worker.
 
-Predicted request cost per preset, bucket kind and load is in cost model §10. To price your own workload and settings, call `cambiumdb_core::cost::cost_estimate` with a `CostInputs` and a `Prices` table (`Prices::us_list_2026_12(BucketKind)`). It is a pure function that implements the cost model's formulas and reproduces its preset table within 5%.
+Predicted request cost per preset, bucket kind and load is in cost model §10. To price your own workload and settings, call `cambiumdb_core::cost::cost_estimate` with a `CostInputs` and a `Prices` table (`Prices::us_list_2026_12(BucketKind)`). It is a pure function that implements the cost model's formulas and reproduces its preset table within 5%, excluding the successor check (which that table predates).
 
 The estimate includes the owner's successor check (`CostBreakdown::successor_checks`): one GET of `epoch/<e+1>` per `epoch_check_every` segment PUTs.
 
