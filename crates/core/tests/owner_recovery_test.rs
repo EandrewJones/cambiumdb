@@ -2013,6 +2013,9 @@ fn absorbed_junk_break_restarts() {
     let owner = s.start(cfg(), &ns(), US);
     assert_serving(&owner, &s);
     assert_eq!(restarts(&s), vec![(Transition::T28, SegNo(2), pair(3))]);
+    // The junk was absorbed before the restart, and nothing after it: the restart reset the
+    // count.
+    assert_eq!(owner.fence_absorbs(), 0);
     #[cfg(feature = "coverage")]
     {
         // The slot rule found an older epoch twice: the junk at 2 (absorbed, T22), then the

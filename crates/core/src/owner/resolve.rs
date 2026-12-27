@@ -218,7 +218,7 @@ impl Owner {
             return self.check_trim(slot, e.reason, Transition::T24);
         }
         self.coverage.record(Transition::T22);
-        self.fence_absorbs += 1;
+        self.fence_absorbs.0 += 1;
         self.outbox.push_back(Output::Committed {
             segment: slot,
             bytes,

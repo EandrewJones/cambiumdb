@@ -225,7 +225,7 @@ pub struct Owner {
     restarts: u32,
     /// Predecessor segments absorbed while fencing (T22) since our claim or the last recovery
     /// restart: how long the fence chased a busy predecessor.
-    fence_absorbs: u32,
+    fence_absorbs: FenceAbsorbs,
     /// After a restart, the largest history marker `(F, q)` that proved one. Recovery then
     /// tries only checkpoints at segment `F` or above, and when none of them loads lists
     /// `trim/` again instead of replaying from older history.
@@ -244,6 +244,25 @@ struct Recovered {
     /// is not seen here; the compactor lists `ckpt/` before each put anyway.
     newest_listed: u64,
     tail_bytes: u64,
+}
+
+/// How many predecessor segments the fence absorbed: an observation for tests and the
+/// simulator. Like `Recovered` and `Coverage`, it never changes what the owner does, so it
+/// takes no part in equality or hashing: two owners that differ only in how long their fence
+/// chased behave alike, and the model checker keeps merging them.
+#[derive(Debug, Clone, Copy, Default)]
+struct FenceAbsorbs(u32);
+
+impl PartialEq for FenceAbsorbs {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FenceAbsorbs {}
+
+impl std::hash::Hash for FenceAbsorbs {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 impl PartialEq for Recovered {
@@ -346,7 +365,7 @@ impl Owner {
             recovered: Recovered::default(),
             restarts: 0,
             restart_marker: None,
-            fence_absorbs: 0,
+            fence_absorbs: FenceAbsorbs::default(),
         }
     }
 
@@ -381,7 +400,7 @@ impl Owner {
     /// last recovery restart: how many slots its fence lost to a busy predecessor.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fence_absorbs(&self) -> u32 {
-        self.fence_absorbs
+        self.fence_absorbs.0
     }
 
     /// Mutable coverage, so tests can show that coverage never splits states.

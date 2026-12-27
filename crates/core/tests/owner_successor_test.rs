@@ -312,7 +312,7 @@ fn claim_while_blobs_pending_never_puts_segment() {
     let (mut s, mut owner) = serving(1);
     s.insert(claim_key(), claim());
     s.on(is_blob_put, Action::Hold);
-    let big = vec![7u8; (16 << 10) + 1];
+    let big = vec![7u8; OwnerConfig::default().inline_threshold as usize + 1];
     s.submit(&mut owner, put_op(1, &big), ClientTag(1));
     s.run(&mut owner);
     assert_eq!(s.closed, Some(CloseReason::Fenced));
@@ -350,6 +350,44 @@ fn failed_check_releases_gate() {
     // No re-sent check: one with batches 1, 3 and 5 only.
     assert_eq!(s.count_issued(is_check), 3);
     assert_eq!(slots_after_checks(&s), vec![2, 4, 6]);
+}
+
+#[test]
+fn permanent_check_closes_storage_permanent() {
+    let (mut s, mut owner) = serving(1);
+    s.on(
+        is_check,
+        Action::Respond(StorageResponse::Get(Err(StorageError::Permanent(
+            "denied".into(),
+        )))),
+    );
+    s.submit(&mut owner, put_op(1, b"x"), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(
+        s.closed,
+        Some(CloseReason::StoragePermanent("denied".into()))
+    );
+    // The check is answered before the batch's put, which may still land: `Unknown`.
+    assert_eq!(s.acks, vec![(ClientTag(1), Outcome::Unknown)]);
+}
+
+#[test]
+fn wrong_kind_check_answer_closes_mismatched() {
+    let (mut s, mut owner) = serving(1);
+    s.on(
+        is_check,
+        Action::Respond(StorageResponse::Put(Ok(
+            cambiumdb_core::storage::PutOutcome::Created,
+        ))),
+    );
+    s.submit(&mut owner, put_op(1, b"x"), ClientTag(1));
+    s.run(&mut owner);
+    assert_eq!(
+        s.closed,
+        Some(CloseReason::StoragePermanent(
+            "response kind does not match request".into()
+        ))
+    );
 }
 
 #[test]

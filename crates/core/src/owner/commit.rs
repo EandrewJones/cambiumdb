@@ -686,11 +686,11 @@ impl Owner {
         }
     }
 
-    /// Closes `Fenced` for a claim the successor check found (T30). No segment put of ours is
-    /// in flight any more (none was, its blobs were still pending, or it has landed), so every
-    /// op still waiting is acked `NotCommitted`.
+    /// Closes `Fenced` for a claim the successor check found (T30). It is called only once no
+    /// segment put of ours is in flight (none was, its blobs were still pending, or it has
+    /// landed), so `close` acks every op still waiting `NotCommitted`; were an issued put ever
+    /// still in flight here, its ops would get `Unknown`, as for any close.
     fn close_replaced(&mut self) {
-        self.ack_batches(Outcome::NotCommitted);
         self.close_as(Transition::T30, CloseReason::Fenced);
     }
 
