@@ -62,6 +62,9 @@ pub enum Mutation {
     /// instead of its `last_seq` `q_g`, so a read at a seq in `[q_g, F_g)` that meets damage
     /// reads `Trimmed`.
     ReaderTrimmedAbove,
+    /// The owner ignores a claim its successor check finds at `epoch/<e+1>` (as if the Get had
+    /// found nothing), so a busy old owner keeps winning slots from its successor's fence.
+    SkipSuccessorClose,
 }
 
 thread_local! {

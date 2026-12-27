@@ -223,6 +223,9 @@ pub struct Owner {
     /// Recovery restarts so far (T27, T28 and T29), each proven by a trim marker; at
     /// `max_recovery_restarts` the next one closes `HistoryTrimmed` instead.
     restarts: u32,
+    /// Predecessor segments absorbed while fencing (T22) since our claim or the last recovery
+    /// restart: how long the fence chased a busy predecessor.
+    fence_absorbs: u32,
     /// After a restart, the largest history marker `(F, q)` that proved one. Recovery then
     /// tries only checkpoints at segment `F` or above, and when none of them loads lists
     /// `trim/` again instead of replaying from older history.
@@ -343,6 +346,7 @@ impl Owner {
             recovered: Recovered::default(),
             restarts: 0,
             restart_marker: None,
+            fence_absorbs: 0,
         }
     }
 
@@ -371,6 +375,13 @@ impl Owner {
     /// What this owner reached so far; empty unless the `coverage` feature is on.
     pub fn coverage(&self) -> &Coverage {
         &self.coverage
+    }
+
+    /// Segments of a predecessor absorbed while fencing (T22) since this owner's claim or its
+    /// last recovery restart: how many slots its fence lost to a busy predecessor.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fence_absorbs(&self) -> u32 {
+        self.fence_absorbs
     }
 
     /// Mutable coverage, so tests can show that coverage never splits states.
@@ -484,7 +495,7 @@ impl Owner {
         self.close_as(Transition::T24, reason);
     }
 
-    /// `close`, counted as transition `t` (T6 and T23 name their closes; T24 is the rest).
+    /// `close`, counted as transition `t` (T6, T23 and T30 name their closes; T24 is the rest).
     fn close_as(&mut self, t: Transition, reason: CloseReason) {
         if matches!(self.phase, Phase::Closed) {
             return;

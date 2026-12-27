@@ -313,6 +313,7 @@ impl Owner {
     fn claimed(&mut self, e: Epoch) {
         self.coverage.record(Transition::T2);
         self.epoch = e;
+        self.fence_absorbs = 0;
         self.enter(Phase::LoadCheckpoint(LoadState::default()));
         self.send(
             Purpose::ListCheckpoints,
@@ -640,6 +641,7 @@ impl Owner {
             return self.close(CloseReason::HistoryTrimmed);
         }
         self.restarts += 1;
+        self.fence_absorbs = 0;
         self.coverage.record(cause);
         self.restart_marker = Some(self.restart_marker.map_or(marker, |m| m.max(marker)));
         self.outbox

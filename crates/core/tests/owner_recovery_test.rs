@@ -687,6 +687,7 @@ fn fence_collision_with_lower_epoch_absorbs_and_retries_next_slot() {
     let want = replay_all(&all);
     assert_same_entries(owner.index(), &want, &BTreeSet::from(["a", "z"]));
     assert_eq!(owner.index().last_segment(), SegNo(3));
+    assert_eq!(owner.fence_absorbs(), 1);
 }
 
 #[test]

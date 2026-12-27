@@ -1,4 +1,4 @@
-//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T29), slot-rule
+//! Transition coverage (`coverage` feature): the owner counts the transitions (T1-T30), slot-rule
 //! cases and ack outcomes it reaches, and the transition pairs it takes; the compactor counts
 //! its transitions (C1-C14).
 mod support;
@@ -246,18 +246,19 @@ fn coverage_hash_and_eq_ignore_counts() {
 #[test]
 fn items_list_and_display() {
     let all = Item::all();
-    assert_eq!(all.len(), 29 + 7 + 5 + 14 + 4 + 2);
-    assert_eq!(all[55], Item::Reader(ReaderItem::Retried));
+    assert_eq!(all.len(), 30 + 7 + 5 + 14 + 4 + 2);
+    assert_eq!(all[56], Item::Reader(ReaderItem::Retried));
     assert_eq!(Item::Reader(ReaderItem::Busy).to_string(), "reader:Busy");
-    assert_eq!(all[59], Item::Damage(DamageItem::Reader));
+    assert_eq!(all[60], Item::Damage(DamageItem::Reader));
     assert_eq!(Item::Damage(DamageItem::Open).to_string(), "damage:Open");
     assert_eq!(all[0], Item::Transition(T1));
     assert_eq!(all[26], Item::Transition(T27));
     assert_eq!(all[27], Item::Transition(T28));
     assert_eq!(all[28], Item::Transition(T29));
-    assert_eq!(all[29], Item::SlotCase(SlotCase::Ours));
-    assert_eq!(all[36], Item::Outcome(OutcomeKind::Committed));
-    assert_eq!(all[41], Item::Compactor(CompactorTransition::C1));
+    assert_eq!(all[29], Item::Transition(T30));
+    assert_eq!(all[30], Item::SlotCase(SlotCase::Ours));
+    assert_eq!(all[37], Item::Outcome(OutcomeKind::Committed));
+    assert_eq!(all[42], Item::Compactor(CompactorTransition::C1));
     assert_eq!(Item::Compactor(CompactorTransition::C10).to_string(), "C10");
     assert!(CompactorTransition::C8.describe().contains("reload"));
     assert_eq!(Item::Transition(T7).to_string(), "T7");
@@ -274,6 +275,7 @@ fn items_list_and_display() {
     assert!(T27.describe().contains("fence slot"));
     assert!(T28.describe().contains("replay failure"));
     assert!(T29.describe().contains("restart floor"));
+    assert!(T30.describe().contains("successor check"));
 }
 
 /// GC deleted `log/2` under `ckpt/3` and its marker `trim/3`, which the owner's listing
