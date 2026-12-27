@@ -550,11 +550,13 @@ fn forced_crash_at_step() {
 }
 
 /// A zombie run whose owner 0 has a request in flight at the end of the step that first
-/// leaves it serving, replying within 20 s (most runs have none then), with `overrides`.
+/// leaves it serving, replying within 20 s (most runs have none then), with `overrides`. The
+/// seed is the first from 0 for which `forced_pause_with_inflight_holds_replies` passes; it
+/// was 166 until the successor check's Gets (#15) moved the shared random stream.
 fn inflight_at_serving(overrides: serde_json::Value) -> Scenario {
     let json = serde_json::json!({
         "schema": 1,
-        "run": {"seed": 166, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
+        "run": {"seed": 346, "zombie": true, "ops": 20, "crash_rate": 0.0, "pause_rate": 0.0},
         "overrides": overrides,
     });
     parse(&json.to_string())

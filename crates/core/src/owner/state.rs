@@ -92,6 +92,8 @@ pub(crate) enum Purpose {
     ListWitness,
     /// The failure witness's List of `trim/`.
     ListTrim,
+    /// The successor check's Get of `epoch/<e+1>` while serving.
+    CheckSuccessor(Epoch),
 }
 
 /// A failure met in recovery, while the failure witness's `trim/` List runs.
@@ -138,6 +140,14 @@ pub(crate) struct ServingState {
     /// Pending op_id -> the client tags to ack once its outcome is durable (the original's
     /// tag first, then any duplicates' in arrival order).
     pub(crate) waiters: BTreeMap<OpId, Vec<ClientTag>>,
+    /// Batches left to freeze before the next successor check: the batch frozen at 0 sends
+    /// one and resets this to `epoch_check_every - 1`.
+    pub(crate) until_check: u32,
+    /// A successor check is out: no batch freezes until it answers.
+    pub(crate) check_pending: bool,
+    /// The successor check found `epoch/<e+1>`: no batch freezes again, and the owner closes
+    /// `Fenced` once its in-flight put settles.
+    pub(crate) replaced: bool,
 }
 
 impl ServingState {
@@ -146,7 +156,15 @@ impl ServingState {
             building: Batch::default(),
             inflight: None,
             waiters: BTreeMap::new(),
+            until_check: 0,
+            check_pending: false,
+            replaced: false,
         }
+    }
+
+    /// Whether the successor check holds the next freeze: one is out, or it found a claim.
+    pub(crate) fn check_holds(&self) -> bool {
+        self.check_pending || self.replaced
     }
 }
 

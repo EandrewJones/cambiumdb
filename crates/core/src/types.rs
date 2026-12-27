@@ -1,5 +1,6 @@
 //! Shared data model. See spec sections 5.3 and 5.4.
 use bytes::Bytes;
+use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -431,6 +432,15 @@ pub struct OwnerConfig {
     ///
     /// Trades: how long recovery chases a moving retention floor against how soon it gives up.
     pub max_recovery_restarts: u32,
+    /// Batches per successor check: every Nth batch also GETs `epoch/<e+1>`.
+    ///
+    /// Unit: batches. Default: 4. Safe range: 1 to 64.
+    ///
+    /// Trades: GET cost (one GET per N segment PUTs) against how long a takeover can chase a
+    /// busy old owner (at most N + 1 segments). A checked batch holds the next freeze until the
+    /// GET answers, which adds up to one GET round trip of latency on checked batches (most
+    /// noticeable with N = 1, `LatencyFirst`, on Express).
+    pub epoch_check_every: NonZeroU32,
 }
 
 impl Default for OwnerConfig {
@@ -452,6 +462,7 @@ impl Default for OwnerConfig {
             max_outcomes: 1_000_000,
             max_future_ms: 300_000,
             max_recovery_restarts: 3,
+            epoch_check_every: NonZeroU32::new(4).expect("4 is nonzero"),
         }
     }
 }

@@ -48,7 +48,7 @@ Success means:
 - **Storage reclamation:** compaction, retention, trimming, blob GC. Storage `delete` is not part of this slice.
 - **Migration** from the current per-object format. There is no deployed data.
 - **Other backends:** GCS and Azure.
-- **Fence chase (liveness):** without leases, a new owner may fail to fence an old owner that writes continuously, because each fence attempt can lose the slot race. Safety holds (no double-commit, no fork). Deferred to the failover slice, which adds leases.
+- **Fence chase (liveness):** without leases, a new owner may fail to fence an old owner that writes continuously, because each fence attempt can lose the slot race. Safety holds (no double-commit, no fork). Deferred to the failover slice, which adds leases. Resolved by the successor check; see `2026-12-26-fence-chase-design.md`.
 - **Linearizable reads.** A fenced zombie may serve stale reads until it next writes.
 
 **Anti-goals** (a failure even if everything else works)

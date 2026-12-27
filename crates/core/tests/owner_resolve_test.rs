@@ -460,6 +460,17 @@ fn only_storage(outs: &[Output]) -> (ReqId, StorageRequest) {
     reqs[0].clone()
 }
 
+/// `outs` without the successor check (the Get of `epoch/<next>` a batch's freeze may send
+/// beside its put), which must be among them exactly once.
+fn without_check(outs: Vec<Output>, next: Epoch) -> Vec<Output> {
+    let k = keys::epoch(&ns(), next);
+    let (checks, rest): (Vec<Output>, Vec<Output>) = outs
+        .into_iter()
+        .partition(|o| matches!(o, Output::Storage { request, .. } if is_get_of(request, &k)));
+    assert_eq!(checks.len(), 1, "one successor check: {checks:?}");
+    rest
+}
+
 #[test]
 fn stale_created_for_superseded_put_is_dropped() {
     // Put r1 is answered Ambiguous, the slot reads None, and the identical bytes are re-put as
@@ -482,7 +493,10 @@ fn stale_created_for_superseded_put_is_dropped() {
         0,
     );
     assert_eq!(outs, vec![Output::WakeAt(Instant(WINDOW))]);
-    let (r1, put1) = only_storage(&step(&mut owner, Input::Tick, WINDOW));
+    let (r1, put1) = only_storage(&without_check(
+        step(&mut owner, Input::Tick, WINDOW),
+        Epoch(2),
+    ));
     assert!(is_put_to(&put1, &log_key(1)));
     let (r2, get) = only_storage(&step(
         &mut owner,

@@ -99,6 +99,7 @@ cost per namespace-month = s · 2.628e6 · p_put  +  s · (h + k·b) · 2.628e6 
 | 1 s | 1 PUT/s, $13/mo | 1 PUT/s, $3/mo |
 
 - **The guarantee.** For W > 0, segments/s ≤ 1/W on any storage. This is the only bound that holds independently of the backend. With W = 0 the bound is 1/L_min. That makes W = 0 unsafe for cost on fast storage: the local harness with near-zero latency committed **1,000 segments/s at 1,000 ops/s**, one PUT per op.
+- **The successor check.** Every `epoch_check_every` = N batches the owner also GETs `epoch/<e+1>` to see whether a successor has claimed the namespace. That is s/N GETs per second per busy namespace, priced at the GET price (`CostBreakdown::successor_checks`), about 8%/N of segment PUT cost on Standard and 3%/N on Express. The tables in §3 and §10 predate it and exclude it.
 - **Many namespaces:** cost is additive. n busy namespaces cost n × the ceiling; nothing is shared between namespaces' commit paths.
 
 **Cost per million ops, request part only:**
@@ -432,7 +433,7 @@ Workload for the predictions: P = 100,000 live paths, 200 B values, Poisson arri
 | **balanced** | W = 50 ms; r = 0.5 with K_max = 10,000; op window 1 h with `max_outcomes` 10⁶; compactor (b); fallback poll 300 s; keep 2 |
 | **cost-first** | W = 500 ms (max 2 PUT/s); r = 1 with K_max = 50,000; op window 10 min; compactor (b); fallback poll 1 h; keep 1 |
 
-Predicted request cost per namespace-month, with $ per million ops in brackets. Cells marked * were recomputed with the compactor's requests (note below the table):
+Predicted request cost per namespace-month, with $ per million ops in brackets. The table predates the successor check (§3) and excludes it. Cells marked * were recomputed with the compactor's requests (note below the table):
 
 | | λ = 1/s | λ = 100/s | λ = 1,000/s | ack p50 (approx.) | worst recovery tail |
 |---|---|---|---|---|---|

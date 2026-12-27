@@ -35,6 +35,15 @@
 //!   segment put at `last + 1` follows once all of them are stored.
 //! - **`Created`** applies the segment to the index and acks every op of the batch. Any other
 //!   answer goes to the slot rule (resolve.rs).
+//! - **The successor check** (fence-chase spec). Every `epoch_check_every`th frozen batch also
+//!   Gets `epoch/<e+1>`, sent just before its first put, and no batch freezes until that Get
+//!   answers. Any object there is a claim, decoded or not: the owner freezes nothing more,
+//!   lets an in-flight segment put settle through the slot rule (if it lands, its ops are
+//!   acked `Committed`), then acks the rest `NotCommitted` and closes `Fenced` (T30). A failed
+//!   check is dropped; the next one retries. So after a claim lands, at most N + 1 of our
+//!   segments do, which bounds how long a successor's fence chases us. Safety never rests on
+//!   the check: fencing rests only on create-only puts, and a late or failed check only
+//!   lengthens the chase.
 use super::state::{
     Batch, BatchOp, FrozenPut, InFlight, PathState, Phase, Purpose, ServingState, Verdict,
 };
@@ -138,8 +147,8 @@ impl Owner {
     /// The window deadline to wake for, if the building batch could be frozen when it passes.
     pub(super) fn window_wake(&self) -> Option<Instant> {
         let st = self.serving()?;
-        if st.inflight.is_some() {
-            // Frozen when the in-flight batch commits, not on a timer.
+        if st.inflight.is_some() || st.check_holds() {
+            // Frozen when the in-flight batch commits or the check answers, not on a timer.
             return None;
         }
         let full = self.building_full(&st.building) || self.room_blocked();
@@ -247,7 +256,9 @@ impl Owner {
         let verdict = self.evaluate(&op);
         let size = entry_size(&op, &verdict, self.config.inline_threshold);
         if self.would_overflow(size) {
-            if self.serving().is_some_and(|st| st.inflight.is_some())
+            if self
+                .serving()
+                .is_some_and(|st| st.inflight.is_some() || st.check_holds())
                 || self.now < self.freeze_gate()
             {
                 return Err((op, tag));
@@ -404,7 +415,7 @@ impl Owner {
             return;
         };
         let b = &st.building;
-        if st.inflight.is_some() || b.is_empty() {
+        if st.inflight.is_some() || st.check_holds() || b.is_empty() {
             return;
         }
         if now >= self.freeze_gate()
@@ -518,6 +529,7 @@ impl Owner {
             put: None,
         });
         self.batch_counter += 1;
+        self.check_successor_if_due();
 
         if blobs.is_empty() {
             self.coverage.record(Transition::T12);
@@ -535,6 +547,33 @@ impl Owner {
                 StorageRequest::PutIfAbsent { key, bytes },
             );
         }
+    }
+
+    /// Gets `epoch/<e+1>` with every `epoch_check_every`th frozen batch, holding the next
+    /// freeze until it answers. `e+1` is the only key to watch: every claim takes the listed
+    /// maximum plus one, and ours is the maximum until someone claims after it.
+    fn check_successor_if_due(&mut self) {
+        let every = self.config.epoch_check_every.get();
+        let key = self
+            .epoch
+            .0
+            .checked_add(1)
+            .map(|e| (Epoch(e), keys::epoch(&self.ns, Epoch(e))));
+        let Some(st) = self.serving_mut() else {
+            return;
+        };
+        // Counts down to the next checked batch: 0 means this one (batches 1, N+1, 2N+1, ...).
+        let due = st.until_check == 0;
+        st.until_check = if due { every - 1 } else { st.until_check - 1 };
+        // With the last epoch ours, no successor can claim one.
+        let (Some((next, key)), true) = (key, due) else {
+            return;
+        };
+        st.check_pending = true;
+        self.send(
+            Purpose::CheckSuccessor(next),
+            StorageRequest::Get { key, range: None },
+        );
     }
 
     /// Encodes the in-flight segment (once: its bytes are frozen from the first put on) and
@@ -614,8 +653,46 @@ impl Owner {
                 }
                 Err(StorageError::Permanent(m)) => self.close(CloseReason::StoragePermanent(m)),
             },
+            (Purpose::CheckSuccessor(_), StorageResponse::Get(r)) => self.on_successor_check(r),
             _ => self.close(mismatched()),
         }
+    }
+
+    /// The successor check's answer. Any object at `epoch/<e+1>` is a claim: it is not
+    /// decoded (a bad record is the successor's to report). `Transient` and `Ambiguous` count
+    /// as no claim and are not retried: the next check, N batches on, is the retry.
+    fn on_successor_check(&mut self, r: Result<Option<bytes::Bytes>, StorageError>) {
+        let claimed = match r {
+            Ok(got) => got.is_some(),
+            Err(StorageError::Transient | StorageError::Ambiguous) => false,
+            Err(StorageError::Permanent(m)) => return self.close(CloseReason::StoragePermanent(m)),
+        };
+        #[cfg(feature = "mutation-testing")]
+        let claimed =
+            claimed && !crate::mutation::on(crate::mutation::Mutation::SkipSuccessorClose);
+        let Some(st) = self.serving_mut() else {
+            return;
+        };
+        st.check_pending = false;
+        if !claimed {
+            // `serving_pump`, which runs after every input, freezes the batch this check held.
+            return;
+        }
+        st.replaced = true;
+        // A segment put in flight settles first, through the slot rule: if it lands it lies
+        // before the successor's fence, and `commit_inflight` acks it and then closes; if the
+        // slot holds that fence, `close_fenced` acks it `NotCommitted` (T23).
+        if st.inflight.as_ref().is_none_or(|f| f.put.is_none()) {
+            self.close_replaced();
+        }
+    }
+
+    /// Closes `Fenced` for a claim the successor check found (T30). It is called only once no
+    /// segment put of ours is in flight (none was, its blobs were still pending, or it has
+    /// landed), so `close` acks every op still waiting `NotCommitted`; were an issued put ever
+    /// still in flight here, its ops would get `Unknown`, as for any close.
+    fn close_replaced(&mut self) {
+        self.close_as(Transition::T30, CloseReason::Fenced);
     }
 
     fn blob_stored(&mut self, hash: [u8; 32]) {
@@ -683,6 +760,9 @@ impl Owner {
             segment: slot,
             bytes,
         });
+        if self.serving().is_some_and(|st| st.replaced) {
+            self.close_replaced();
+        }
     }
 
     /// Acks every op of both batches, in-flight first, then building, each in arrival order:

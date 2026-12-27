@@ -640,6 +640,7 @@ impl Owner {
             return self.close(CloseReason::HistoryTrimmed);
         }
         self.restarts += 1;
+        self.fence_absorbs.0 = 0;
         self.coverage.record(cause);
         self.restart_marker = Some(self.restart_marker.map_or(marker, |m| m.max(marker)));
         self.outbox

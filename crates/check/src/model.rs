@@ -32,6 +32,7 @@ use cambiumdb_core::types::{
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU32;
 
 mod judge;
 
@@ -421,6 +422,8 @@ pub(crate) fn namespace() -> Namespace {
 /// - 1 us backoff, so a retry is one tick and the backoff state is tiny.
 /// - A probe window of one: one tail Get at a time (out-of-order probe completion is covered
 ///   by core's recovery tests). A window of two put the CI run near 280 s.
+/// - A successor check on every batch (N = 1): the largest share of check interleavings for the
+///   fewest batches.
 fn owner_config() -> OwnerConfig {
     OwnerConfig {
         window_us: 0,
@@ -429,6 +432,7 @@ fn owner_config() -> OwnerConfig {
         probe_window: 1,
         backoff_initial_us: 1,
         backoff_max_us: 1,
+        epoch_check_every: NonZeroU32::MIN,
         ..OwnerConfig::default()
     }
 }

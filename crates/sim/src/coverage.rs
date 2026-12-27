@@ -31,7 +31,10 @@ use std::fmt::Write;
 /// (2026-12-04). With trim markers (spec revision 3) T27 needs a history marker, so only the
 /// trim profile reaches it: 203 times, and 566 with `--zombie` (2026-12-05). With log retention
 /// fixed per namespace (ruling R68) and the trim+zombie pause rate 0.02, T27 is reached 1132 and
-/// 1947 times, and T24 24, 105, 22, 1251 and 1952 times (2026-12-05).
+/// 1947 times, and T24 24, 105, 22, 1251 and 1952 times (2026-12-05). The successor check (#15)
+/// closes most stale owners before they race a newer owner, so the rare race items fell: T26 is
+/// now the rarest gated item, 8 times in the standard configuration (15, 15721, 1658 and 1902
+/// in the others), then C8 9 and T24 10 there (2026-12-26). The gate size stands, at the floor.
 pub const GATE_MIN_SEEDS: u64 = 10_000;
 
 /// The items the configuration (`--zombie`, `--faults`) cannot reach, each with its reason.

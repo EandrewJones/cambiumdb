@@ -24,80 +24,81 @@ Options: `--profile s3-standard|s3-express|seaweedfs-local` (default `s3-standar
 
 ## Coverage
 
-`run` prints, after its summary, how often the owners reached each transition (T1-T29, named in `cambiumdb_core::coverage`), each slot-rule case and each ack outcome, summed over every owner of every seed (crashed, paused and closed ones included), then how often the compactors reached theirs (C1-C14, summed the same way), and how many distinct transition pairs occurred. With at least 10000 seeds (`GATE_MIN_SEEDS`, sized so the rarest expected items, T24 and T27, average at least 7 per sweep in every configuration) it also exits 1 if an item the configuration can reach never occurred (`MISSING ...`); with fewer it prints `coverage gate skipped`. Items a configuration cannot reach are listed in `src/coverage.rs` with the reason, and show `unreachable: <reason>` in the table. CI runs the four sweeps above, and `--faults trim --zombie`, over seeds 0..10000.
+`run` prints, after its summary, how often the owners reached each transition (T1-T30, named in `cambiumdb_core::coverage`), each slot-rule case and each ack outcome, summed over every owner of every seed (crashed, paused and closed ones included), then how often the compactors reached theirs (C1-C14, summed the same way), and how many distinct transition pairs occurred. With at least 10000 seeds (`GATE_MIN_SEEDS`, sized so the rarest expected item averages at least 7 per sweep in every configuration; since the successor check the rarest is T26 in the standard configuration, 8 in seeds 0..10000, then C8 9 and T24 10) it also exits 1 if an item the configuration can reach never occurred (`MISSING ...`); with fewer it prints `coverage gate skipped`. Items a configuration cannot reach are listed in `src/coverage.rs` with the reason, and show `unreachable: <reason>` in the table. CI runs the four sweeps above, and `--faults trim --zombie`, over seeds 0..10000.
 
 The pause rate (0.03 per step, in `real::sim_config`) is set high enough that pauses during recovery and just before a fence reach T6, T21, T22 and T24 without `--zombie`; at 0.005 none of them occurred in 2000 seeds.
 
-Counts for seeds 0..10000, `s3-standard` (2026-12-05, after log retention became fixed per namespace, ruling R68, and with the trim+zombie pause rate 0.02; 106 s, 164 s, 104 s, 137 s, 161 s wall on 2 jobs, `sweep` profile, on a loaded machine). Reader and damage items count only under `--faults trim`.
+Counts for seeds 0..10000, `s3-standard` (2026-12-26, after the successor check, #15, with the default `epoch_check_every` of 4; 84 s, 95 s, 89 s, 115 s, 117 s wall on 4 jobs, `sweep` profile). The check closes most stale owners (T30) before they race a newer owner's fence, so the race items fell (T21 and T22 from 57958 to 5287 with `--zombie`, T23 from 55612 to 10220). Reader and damage items count only under `--faults trim`.
 
 | Item | standard | --zombie | --faults checkpoint-damage | --faults trim | --faults trim --zombie |
 |---|---:|---:|---:|---:|---:|
-| T1 | 673 | 4946 | 592 | 546 | 2902 |
-| T2 | 39175 | 89459 | 38089 | 36530 | 52864 |
-| T3 | 38776 | 88562 | 36906 | 35526 | 51499 |
-| T4 | 77790 | 245491 | 75322 | 29688 | 80692 |
-| T5 | 37796 | 86004 | 36800 | 35196 | 50772 |
-| T6 | 39 | 211 | 39 | 302 | 336 |
-| T7 | 36882 | 82818 | 35979 | 33254 | 46792 |
-| T8 | 2695 | 64583 | 2626 | 2375 | 57139 |
-| T9 | 41432 | 133402 | 39515 | 37029 | 62457 |
-| T10 | 907094 | 1415773 | 909282 | 910130 | 1261009 |
-| T11 | 14366 | 17537 | 14398 | 14297 | 15179 |
-| T12 | 131188 | 248161 | 128520 | 125104 | 159424 |
-| T13 | 1056 | 1225 | 1049 | 1133 | 1190 |
-| T14 | 14055 | 17238 | 14083 | 13962 | 14886 |
-| T15 | 102191 | 130068 | 101492 | 100590 | 110096 |
-| T16 | 1081256 | 863448 | 1074964 | 1070819 | 812007 |
-| T17 | 21313 | 67333 | 20160 | 18941 | 30500 |
-| T18 | 6823 | 11696 | 6601 | 6535 | 8010 |
-| T19 | 475 | 2741 | 457 | 439 | 1694 |
-| T20 | 2699 | 4286 | 2630 | 2495 | 3058 |
-| T21 | 289 | 57958 | 245 | 167 | 53312 |
-| T22 | 289 | 57958 | 245 | 167 | 53312 |
-| T23 | 13251 | 55612 | 12382 | 11247 | 21819 |
-| T24 | 24 | 105 | 22 | 1251 | 1952 |
-| T25 | 24788 | 73839 | 23765 | 22442 | 37562 |
-| T26 | 22 | 122 | 18103 | 1756 | 2106 |
-| T27 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1132 | 1947 |
+| T1 | 423 | 2226 | 436 | 389 | 2071 |
+| T2 | 34921 | 46187 | 34712 | 34333 | 40141 |
+| T3 | 34586 | 45615 | 33532 | 33397 | 38791 |
+| T4 | 60155 | 80954 | 61820 | 21079 | 44617 |
+| T5 | 33715 | 44046 | 33545 | 33084 | 38077 |
+| T6 | 30 | 31 | 17 | 316 | 311 |
+| T7 | 32898 | 42457 | 32772 | 31239 | 35297 |
+| T8 | 2192 | 8264 | 2295 | 2165 | 6462 |
+| T9 | 32275 | 42831 | 32148 | 31898 | 32176 |
+| T10 | 909141 | 1462261 | 910792 | 924098 | 1441660 |
+| T11 | 14236 | 14434 | 14177 | 14131 | 13967 |
+| T12 | 118206 | 95217 | 117351 | 116380 | 81536 |
+| T13 | 1006 | 1093 | 1061 | 1065 | 950 |
+| T14 | 13806 | 12584 | 13748 | 13670 | 12186 |
+| T15 | 98352 | 72974 | 97545 | 96803 | 69586 |
+| T16 | 1060393 | 631041 | 1057434 | 1047441 | 616265 |
+| T17 | 16158 | 16034 | 16406 | 15957 | 10632 |
+| T18 | 6127 | 5728 | 6463 | 6223 | 4988 |
+| T19 | 359 | 502 | 362 | 367 | 375 |
+| T20 | 2482 | 1925 | 2530 | 2484 | 1775 |
+| T21 | 155 | 5287 | 144 | 87 | 3981 |
+| T22 | 155 | 5287 | 144 | 87 | 3981 |
+| T23 | 8760 | 10220 | 8723 | 8520 | 5356 |
+| T24 | 10 | 22 | 11 | 1180 | 1540 |
+| T25 | 20064 | 21223 | 20018 | 19840 | 15502 |
+| T26 | 8 | 15 | 15721 | 1658 | 1902 |
+| T27 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1073 | 1451 |
 | T28 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | T29 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:Ours | 3507 | 6082 | 3422 | 3229 | 4035 |
-| slot:Empty | 6823 | 11696 | 6601 | 6535 | 8010 |
-| slot:Newer | 13251 | 55612 | 12382 | 11247 | 21819 |
-| slot:OlderWhileFencing | 289 | 57958 | 245 | 167 | 53312 |
+| T30 | 603 | 9526 | 615 | 565 | 9207 |
+| slot:Ours | 3169 | 2828 | 3243 | 3163 | 2570 |
+| slot:Empty | 6127 | 5728 | 6463 | 6223 | 4988 |
+| slot:Newer | 8760 | 10220 | 8723 | 8520 | 5356 |
+| slot:OlderWhileFencing | 155 | 5287 | 144 | 87 | 3981 |
 | slot:OlderAfterFence | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
 | slot:SameEpochOtherNonce | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| slot:GetFailed | 475 | 2741 | 457 | 439 | 1694 |
-| outcome:Committed | 626848 | 665280 | 626288 | 624862 | 620443 |
-| outcome:Conflict | 1421782 | 1518212 | 1418288 | 1416311 | 1409527 |
-| outcome:NotCommitted | 73957 | 421160 | 70419 | 65793 | 253646 |
-| outcome:Unknown | 32084 | 65150 | 29501 | 31803 | 49947 |
-| outcome:Expired | 37658 | 181163 | 34775 | 29273 | 74099 |
-| C1 | 44679 | 131244 | 76181 | 93376 | 157249 |
-| C2 | 18345 | 63498 | 26459 | 59348 | 96245 |
-| C3 | 26275 | 66479 | 49578 | 33209 | 58565 |
-| C4 | 0 (unreachable) | 0 (unreachable) | 9509 | 0 (unreachable) | 0 (unreachable) |
-| C5 | 18270 | 69168 | 26336 | 64632 | 113810 |
-| C6 | 31373 | 80083 | 63406 | 60146 | 93129 |
-| C7 | 30830 | 73325 | 36396 | 53868 | 73994 |
-| C8 | 18 | 5904 | 36 | 5566 | 18108 |
-| C9 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1 (unreachable) | 1 (unreachable) |
-| C10 | 1264 | 4964 | 822 | 1309 | 2409 |
+| slot:GetFailed | 359 | 502 | 362 | 367 | 375 |
+| outcome:Committed | 622106 | 612765 | 621549 | 621595 | 605189 |
+| outcome:Conflict | 1410074 | 1392926 | 1408971 | 1408930 | 1374604 |
+| outcome:NotCommitted | 55619 | 224550 | 55292 | 54558 | 200459 |
+| outcome:Unknown | 29403 | 44131 | 34171 | 36502 | 42332 |
+| outcome:Expired | 22984 | 52823 | 24259 | 22318 | 37584 |
+| C1 | 41620 | 72081 | 71747 | 89210 | 108717 |
+| C2 | 17926 | 44754 | 26359 | 59100 | 74928 |
+| C3 | 23639 | 26733 | 45265 | 29283 | 32260 |
+| C4 | 0 (unreachable) | 0 (unreachable) | 9116 | 0 (unreachable) | 0 (unreachable) |
+| C5 | 17855 | 46629 | 26228 | 63670 | 82117 |
+| C6 | 28551 | 34065 | 58996 | 56178 | 56311 |
+| C7 | 28135 | 31741 | 33829 | 50604 | 48225 |
+| C8 | 9 | 1987 | 29 | 4846 | 7503 |
+| C9 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
+| C10 | 1086 | 2168 | 861 | 1239 | 1249 |
 | C11 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| C12 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 53868 | 73994 |
-| C13 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 43401 | 62195 |
-| C14 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 8584 | 9158 |
-| reader:Retried | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 228 | 254 |
-| reader:Trimmed | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 7801 | 8955 |
+| C12 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 50604 | 48225 |
+| C13 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 40882 | 40101 |
+| C14 | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 7936 | 6673 |
+| reader:Retried | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 227 | 158 |
+| reader:Trimmed | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 7859 | 7525 |
 | reader:Busy | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) |
-| reader:Corrupt | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 5130 | 7188 |
-| damage:Reader | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 5130 | 7188 |
-| damage:Open | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1482 | 1986 |
-| distinct pairs | 77 | 78 | 80 | 86 | 87 |
+| reader:Corrupt | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 5070 | 6452 |
+| damage:Reader | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 5070 | 6452 |
+| damage:Open | 0 (unreachable) | 0 (unreachable) | 0 (unreachable) | 1454 | 1798 |
+| distinct pairs | 83 | 86 | 86 | 95 | 94 |
 
-Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`); `C9` without log retention (the log is one hash chain and notices carry the bytes that landed, so only a damaged segment or notice reaches it) and, too rare to gate, with it (a lagging compactor finds a notified slot that the other compactor's GC deleted before it read it, and reloads: once in 10000 trim seeds); `C11` everywhere (the model injects no `Permanent`); `C4` without checkpoint damage (a load Gets the newest listed checkpoint, which neither thinning nor garbage collection deletes); `C12` to `C14` without log retention (only `--faults trim` turns it on); `T28` everywhere, too rare to gate (the failure witness: an owner replaying another stale owner's junk fence in a GC hole, which no sweep reaches in 10000 seeds; `corpus/0015.genome` reaches it, and `corpus_test` and the `BreakClosesCorrupt` mutation test run it); `T27` and `T29` without log retention (a restart needs a history marker above its suspect, and only GC writes them); with it, `T29` and `reader:Busy` are too rare to gate (0 in 10000 seeds each, and no corpus genome; `trim_test::scripted_restart_reaches_t29` reaches T29 deterministically by planting a larger marker mid-recovery, and core's `prop_reader_test` covers `Busy`); the reader and damage items without `--faults trim` (only it runs readers and the damage phase). T26 is reached everywhere: `--faults checkpoint-damage` damages checkpoints, and a recovery that lists a checkpoint the compactor then thins finds it missing. T27 is reached only with `--faults trim`, when a stale owner's fence lands in a hole GC made (revision 2's benign restart on a compactor's checkpoint of the owner's own fence cannot happen with markers). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
+Unreachable: `slot:SameEpochOtherNonce` and `slot:OlderAfterFence` everywhere (only a corrupt store produces them; each closes the owner `Corrupt`); `C9` without log retention (the log is one hash chain and notices carry the bytes that landed, so only a damaged segment or notice reaches it) and, too rare to gate, with it (a lagging compactor finds a notified slot that the other compactor's GC deleted before it read it, and reloads: once in 10000 trim seeds before the successor check, 0 times since); `C11` everywhere (the model injects no `Permanent`); `C4` without checkpoint damage (a load Gets the newest listed checkpoint, which neither thinning nor garbage collection deletes); `C12` to `C14` without log retention (only `--faults trim` turns it on); `T28` everywhere, too rare to gate (the failure witness: an owner replaying another stale owner's junk fence in a GC hole, which no sweep reaches in 10000 seeds; `corpus/0015.genome` reaches it, and `corpus_test` and the `BreakClosesCorrupt` mutation test run it); `T27` and `T29` without log retention (a restart needs a history marker above its suspect, and only GC writes them); with it, `T29` and `reader:Busy` are too rare to gate (0 in 10000 seeds each, and no corpus genome; `trim_test::scripted_restart_reaches_t29` reaches T29 deterministically by planting a larger marker mid-recovery, and core's `prop_reader_test` covers `Busy`); the reader and damage items without `--faults trim` (only it runs readers and the damage phase). T26 is reached everywhere: `--faults checkpoint-damage` damages checkpoints, and a recovery that lists a checkpoint the compactor then thins finds it missing. T27 is reached only with `--faults trim`, when a stale owner's fence lands in a hole GC made (revision 2's benign restart on a compactor's checkpoint of the owner's own fence cannot happen with markers). `outcome:Expired` is reached everywhere: the simulator gives each owner a wall clock and each client a clock (both skewed by up to 2 s), the standard owner keeps op ids for 20 s, and a resubmit or a resumed owner's traffic after a long stall or pause finds its id's outcome pruned.
 
-T24, the rarest gated owner item, is reached 24, 105, 22, 1251 and 1952 times, and T27 (trim only) 1132 and 1947; C8, the rarest gated compactor item, 18, 5904, 36, 5566 and 18108 times (two compactors race with `--zombie` and with `--faults trim`; otherwise a crashed compactor's checkpoint lands under its replacement). The gate size stands.
+The rarest gated owner items are T24, reached 10, 22, 11, 1180 and 1540 times, and T26, reached 8 times in the standard configuration (T27, trim only, 1073 and 1451); C8, the rarest gated compactor item, 9, 1987, 29, 4846 and 7503 times (two compactors race with `--zombie` and with `--faults trim`; otherwise a crashed compactor's checkpoint lands under its replacement). The gate size stands.
 
 ## Log retention (`--faults trim`)
 
