@@ -82,6 +82,21 @@ fn predicted_ckpt_puts_per_1000(preset: Preset, k: f64, run: &RequestCounts) -> 
     f64::from(checkpoints) * 1000.0 / f64::from(run.ops)
 }
 
+/// The successor check's GETs per 1,000 ops: one `Get epoch/<e+1>` with every
+/// `epoch_check_every`-th batch put (the first included), so at most the run's log PUTs over
+/// N, rounded up. The count of log PUTs includes the open's fence, which carries no check, so
+/// this is at most one over. No other `epoch/` GET is counted: the run's only open is the first
+/// (which reads no epoch record), and the final owner's open is left out.
+fn check_budget_per_1000(preset: Preset, run: &RequestCounts) -> f64 {
+    let n = u64::from(
+        preset
+            .owner_config(BucketKind::Standard)
+            .epoch_check_every
+            .get(),
+    );
+    run.count(ReqOp::Put, "log").div_ceil(n) as f64 * 1000.0 / f64::from(BUDGET_OPS)
+}
+
 /// 1.1 times the log-PUT prediction, rounded up to whole segments over the run: a run ends
 /// mid-window, so it holds up to one more segment than the rate predicts.
 fn log_budget_per_1000(predicted_per_1000: f64) -> f64 {
@@ -107,6 +122,7 @@ fn rows() -> Vec<Row> {
             let formula = match (op, prefix) {
                 (ReqOp::Put, "log") => Some(log_budget_per_1000(1000.0 / k)),
                 (ReqOp::Put, "ckpt") => Some(SLACK * predicted_ckpt_puts_per_1000(preset, k, &run)),
+                (ReqOp::Get, "epoch") => Some(check_budget_per_1000(preset, &run)),
                 _ => None,
             };
             out.push(Row {
@@ -196,6 +212,7 @@ fn table(rows: &[Row]) -> String {
         "# preset request prefix count_per_1000_ops budget_per_1000_ops\n\
          # budget: PUT log = 1.1 * 1000 / k_model, rounded up to whole segments per run;\n\
          # PUT ckpt = 1.1 * the trigger's prediction;\n\
+         # GET epoch = the successor check, one per epoch_check_every log PUTs, rounded up;\n\
          # GET log-while-idle = the fallback polls in the run's final 60 s of idle (0, but 1\n\
          #   at latency-first's 60 s poll): a caught-up compactor reads nothing else;\n\
          # others = their own count (a ratchet). Rewrite with UPDATE_BUDGETS=1.\n\
@@ -220,6 +237,12 @@ fn table(rows: &[Row]) -> String {
     s
 }
 
+// The successor check (#15) added the `GET epoch` rows: 30.1, 4.9 and 0.2 per 1,000 ops at
+// N = 1, 4 and 16, one per N batch puts. Its gate (a batch freezes only once the previous
+// check has answered) and its draws on the shared random stream also moved batch boundaries:
+// Balanced writes 19.5 segments per 1,000 ops (was 19.3) and LatencyFirst 30.2 (was 30.4), and
+// the ratchet rows that follow segment timing moved with them (Balanced `GET log`, the
+// compactor's reads, 12.5 to 12.9; the trim run's GC rows fell slightly).
 #[test]
 fn requests_within_budget_per_preset() {
     let rows = rows();

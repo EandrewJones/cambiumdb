@@ -1,9 +1,10 @@
 //! Non-vacuity: each deliberate owner bug (core's `mutation-testing` feature) is caught by the
 //! invariant checker in most seeds where it can bite. Thresholds are set below what was
 //! measured; see the Task 14 report.
+use cambiumdb_core::coverage::{Item, Transition};
 use cambiumdb_core::mutation::{self, Mutation};
-use cambiumdb_core::owner::{CloseReason, Notice};
-use cambiumdb_core::types::Outcome;
+use cambiumdb_core::owner::Notice;
+use cambiumdb_core::types::{Outcome, OwnerConfig};
 use cambiumdb_sim::real::{self, FaultProfile};
 use cambiumdb_sim::{LatencyProfile, SimConfig};
 
@@ -36,15 +37,25 @@ fn run_mutated_when(
     profile: FaultProfile,
     eligible: impl Fn(&real::RealRun, &real::RealRun) -> bool,
 ) -> Caught {
-    run_mutated_with(m, seeds, zombie, profile, |_| {}, eligible)
+    run_mutated_with(
+        m,
+        seeds,
+        zombie,
+        profile,
+        profile.owner_config(),
+        |_| {},
+        eligible,
+    )
 }
 
-/// [`run_mutated_when`] with `tweak` applied to each seed's configuration.
+/// [`run_mutated_when`] with `owner` for the owners' configuration and `tweak` applied to each
+/// seed's simulator configuration.
 fn run_mutated_with(
     m: Mutation,
     seeds: std::ops::Range<u64>,
     zombie: bool,
     profile: FaultProfile,
+    owner: OwnerConfig,
     tweak: impl Fn(&mut SimConfig),
     eligible: impl Fn(&real::RealRun, &real::RealRun) -> bool,
 ) -> Caught {
@@ -60,10 +71,10 @@ fn run_mutated_with(
     };
     for seed in seeds {
         mutation::set(None);
-        let clean = real::simulate(cfg(seed), profile.owner_config());
+        let clean = real::simulate(cfg(seed), owner.clone());
         clean.check().expect("the clean run passes");
         mutation::set(Some(m));
-        let mutated = real::simulate(cfg(seed), profile.owner_config());
+        let mutated = real::simulate(cfg(seed), owner.clone());
         mutation::set(None);
         let can_bite = eligible(&clean, &mutated);
         let result = mutated.check();
@@ -102,8 +113,11 @@ fn has(run: &real::RealRun, kind: &str) -> bool {
         .any(|k| k.as_str().contains(kind))
 }
 
-fn fenced(run: &real::RealRun) -> bool {
-    run.report.closed.contains(&CloseReason::Fenced)
+/// A serving owner's slot rule found a higher epoch at a batch slot and closed it `Fenced`
+/// (T23): the one place `HigherEpochAbsorbable` acts. A `Fenced` close alone is not enough
+/// since the successor check (#15): an owner it closes (T30) never meets the higher epoch.
+fn slot_rule_fenced(run: &real::RealRun) -> bool {
+    run.coverage().count(Item::Transition(Transition::T23)) > 0
 }
 
 #[test]
@@ -167,13 +181,24 @@ fn segment_before_blobs_is_caught() {
 #[test]
 fn higher_epoch_absorbed_is_caught() {
     // Measured: 71/74 zombie seeds where an owner is fenced (32/38 at pause rate 0.005; the
-    // mutated run can diverge before the fencing write).
-    let c = run_mutated(
+    // mutated run can diverge before the fencing write). The successor check (#15) then closed
+    // most fenced owners before their slot rule met the higher epoch (T30, not T23), where the
+    // mutation cannot act: at the default N = 4 only 37 of 99 fenced seeds still reached T23,
+    // and the mutation was caught in exactly those 37. The mutation targets the slot rule, not
+    // the check, so the owners here check only every 64 batches, which keeps the slot rule's
+    // path common, and a seed is eligible when its clean run reached T23. Measured: 58/58.
+    let owner = OwnerConfig {
+        epoch_check_every: std::num::NonZeroU32::new(64).expect("nonzero"),
+        ..FaultProfile::Standard.owner_config()
+    };
+    let c = run_mutated_with(
         Mutation::HigherEpochAbsorbable,
         0..100,
         true,
         FaultProfile::Standard,
-        fenced,
+        owner,
+        |_| {},
+        |clean, _| slot_rule_fenced(clean),
     );
     assert!(c.eligible >= 30, "eligible {}", c.eligible);
     assert!(
@@ -184,6 +209,12 @@ fn higher_epoch_absorbed_is_caught() {
     );
     assert!(c.ids.contains(&8));
 }
+
+// `Mutation::SkipSuccessorClose` has no test here: it breaks liveness, not safety. An owner
+// that ignores its successor's claim is still fenced by the slot rule, so every run passes the
+// invariant check. Core's `owner_successor_test::skip_successor_close_is_caught` catches it, and
+// in the simulator `fence_chase_test::skip_successor_close_breaks_the_bound` does, by the chase
+// bound.
 
 #[test]
 fn close_on_bad_checkpoint_is_caught() {
@@ -351,6 +382,7 @@ fn catches_compactor_skips_list_before_checkpoint() {
         0..100,
         false,
         FaultProfile::CheckpointDamage,
+        FaultProfile::CheckpointDamage.owner_config(),
         |cfg| cfg.compactors.count = 2,
         |clean, mutated| wrote_a_checkpoint(clean) && checkpoint_put_without_list(mutated),
     );

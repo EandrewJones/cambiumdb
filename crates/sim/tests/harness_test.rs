@@ -343,8 +343,11 @@ fn standard_trace_is_unchanged_by_the_new_fault() {
     // newest epoch record before claiming (spec section 3.6.11; "steps 357, trace 102"): the
     // one Get, and its draw. Ruling R68 then removed retention-off thinning's checkpoint
     // marker ("steps 355, trace 100"): its put and delete, and their draws.
-    assert_eq!(run.report.steps, 355);
-    assert_eq!(run.report.trace_len, 100);
+    // The successor check (`epoch_check_every`, default 4) then sent `Get epoch/<e+1>` with
+    // every 4th batch ("steps 400, trace 129"): three check Gets, whose draws moved the shared
+    // random stream so that this seed now crashes its first owner and starts 3 owners, not 2.
+    assert_eq!(run.report.steps, 400);
+    assert_eq!(run.report.trace_len, 129);
 }
 
 mod storage_model_delete {
