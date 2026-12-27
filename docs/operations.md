@@ -25,6 +25,8 @@ let engine = Engine::with_config(storage, config);
 
 Predicted request cost per preset, bucket kind and load is in cost model §10. To price your own workload and settings, call `cambiumdb_core::cost::cost_estimate` with a `CostInputs` and a `Prices` table (`Prices::us_list_2026_12(BucketKind)`). It is a pure function that implements the cost model's formulas and reproduces its preset table within 5%.
 
+The estimate includes the owner's successor check (`CostBreakdown::successor_checks`): one GET of `epoch/<e+1>` per `epoch_check_every` segment PUTs.
+
 The demo's `bench` and `cold-start` commands take `--preset <latency|balanced|cost>` (default `balanced`). The bucket kind is taken from the backend: an S3 bucket named `*--x-s3` is Express, anything else Standard. `bench --window-ms` replaces the preset's `window_us`, so it overrides the preset's window (and on Express a `LatencyFirst` window of 0). `bench --checkpoint-ratio <fraction>` and `--checkpoint-max-segments <n>` likewise replace the preset's checkpoint ratio and segment cap.
 
 ## Knobs
@@ -41,6 +43,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 | `window_max_us` | µs | 1,000,000 | at least `window_us`, at most 1 s | the most adaptive batching may wait (only with `target_ops_per_segment`) |
 | `max_batch_bytes` / `max_batch_ops` | B / ops | 8 MiB / 10,000 | leave as is | segment size against put latency |
 | `inline_threshold` | B | 16 KiB | 16 KiB to 1 MiB | blob PUTs and ack latency against segment size and pinned dead bytes |
+| `epoch_check_every` | batches | 4 | 1 to 64 | GET cost (+8%/N of segment PUT cost on Standard, about 3%/N on Express) against takeover time under load (at most N + 1 segments) |
 
 ### Op outcomes (`OwnerConfig`)
 

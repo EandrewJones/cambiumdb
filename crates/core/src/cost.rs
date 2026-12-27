@@ -12,6 +12,7 @@
 use crate::checkpoint_policy::CheckpointPolicy;
 use crate::compactor::CompactorConfig;
 use crate::types::OwnerConfig;
+use core::num::NonZeroU32;
 
 /// Seconds in a billing month (730 h, as AWS bills).
 const MONTH_S: f64 = 2.628e6;
@@ -120,6 +121,7 @@ impl Preset {
                 OwnerConfig {
                     window_us,
                     max_put_rate,
+                    epoch_check_every: NonZeroU32::MIN,
                     op_retention_ms: 3_600_000,
                     ..d
                 }
@@ -127,6 +129,7 @@ impl Preset {
             Preset::CostFirst => OwnerConfig {
                 window_us: 500_000,
                 op_retention_ms: 600_000,
+                epoch_check_every: NonZeroU32::new(16).expect("16 is nonzero"),
                 ..d
             },
         }
@@ -227,6 +230,8 @@ pub struct CostBreakdown {
     pub segments_per_s: f64,
     /// Segment PUTs.
     pub commit_puts: f64,
+    /// The successor check: one GET of `epoch/<e+1>` per `epoch_check_every` segments.
+    pub successor_checks: f64,
     /// One PUT per value over the inline threshold.
     pub blob_puts: f64,
     /// Upload bytes of segments, blobs and checkpoints (Express only).
@@ -295,6 +300,7 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
 
     let per_busy = busy * MONTH_S;
     let commit_puts = per_busy * s * p.put();
+    let successor_checks = per_busy * s / f64::from(o.epoch_check_every.get()) * p.get();
     let blob_puts = if blob {
         per_busy * lambda * p.put()
     } else {
@@ -363,6 +369,7 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
     };
 
     let total = commit_puts
+        + successor_checks
         + blob_puts
         + upload_bytes
         + checkpoint_puts
@@ -384,6 +391,7 @@ pub fn cost_estimate(i: &CostInputs) -> CostBreakdown {
         ops_per_segment: k,
         segments_per_s: s,
         commit_puts,
+        successor_checks,
         blob_puts,
         upload_bytes,
         checkpoint_puts,

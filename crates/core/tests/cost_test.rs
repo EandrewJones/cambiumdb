@@ -51,9 +51,10 @@ fn row(preset: Preset, bucket: BucketKind, ops_per_s: f64) -> CostInputs {
     }
 }
 
-/// §10's figures are request cost; storage is reported apart.
+/// §10's figures are request cost; storage is reported apart. They predate the successor
+/// check (issue 15), so that is reported apart too.
 fn request_cost(c: &CostBreakdown) -> f64 {
-    c.total - c.log_storage - c.checkpoint_storage
+    c.total - c.log_storage - c.checkpoint_storage - c.successor_checks
 }
 
 fn assert_within_5pct(what: &str, got: f64, published: f64) {
@@ -350,4 +351,34 @@ fn gc_pass_puts_one_marker_per_checkpoint_with_log_retention() {
     // Off: the checkpoint's PUT and its `List ckpt/`, two per checkpoint; on: and the marker.
     assert!(off > 0.0);
     assert!((on / off - 1.5).abs() < 1e-12, "{on} against {off}");
+}
+
+#[test]
+fn presets_set_epoch_check_every() {
+    for b in [BucketKind::Standard, BucketKind::Express] {
+        assert_eq!(
+            Preset::LatencyFirst.owner_config(b).epoch_check_every.get(),
+            1
+        );
+        assert_eq!(Preset::Balanced.owner_config(b).epoch_check_every.get(), 4);
+        assert_eq!(
+            Preset::CostFirst.owner_config(b).epoch_check_every.get(),
+            16
+        );
+    }
+    assert_eq!(OwnerConfig::default().epoch_check_every.get(), 4);
+}
+
+#[test]
+fn successor_checks_cost_scales_with_one_over_n() {
+    // Same inputs, N = 1 vs N = 4: the check cost divides by 4, and is in the total.
+    let at = |n: u32| {
+        let mut i = row(Preset::Balanced, BucketKind::Standard, 1000.0);
+        i.owner.epoch_check_every = std::num::NonZeroU32::new(n).unwrap();
+        i
+    };
+    let (one, four) = (cost_estimate(&at(1)), cost_estimate(&at(4)));
+    assert!(one.successor_checks > 0.0);
+    assert!((one.successor_checks / four.successor_checks - 4.0).abs() < 1e-9);
+    assert!((one.total - four.total - (one.successor_checks - four.successor_checks)).abs() < 1e-9);
 }
