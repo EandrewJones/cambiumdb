@@ -43,7 +43,7 @@ Balanced defaults. A range given as "0 only with `max_put_rate`" means a window 
 | `window_max_us` | µs | 1,000,000 | at least `window_us`, at most 1 s | the most adaptive batching may wait (only with `target_ops_per_segment`) |
 | `max_batch_bytes` / `max_batch_ops` | B / ops | 8 MiB / 10,000 | leave as is | segment size against put latency |
 | `inline_threshold` | B | 16 KiB | 16 KiB to 1 MiB | blob PUTs and ack latency against segment size and pinned dead bytes |
-| `epoch_check_every` | batches | 4 | 1 to 64 | GET cost (+8%/N of segment PUT cost on Standard, about 3%/N on Express) against takeover time under load (at most N + 1 segments) |
+| `epoch_check_every` | batches | 4 | 1 to 64 | GET cost (+8%/N of segment PUT cost on Standard, about 3%/N on Express) against takeover time under load (at most N + 1 segments); a checked batch holds the next freeze until the GET answers, adding up to one GET round trip of latency (most noticeable at N = 1 on Express) |
 
 ### Op outcomes (`OwnerConfig`)
 

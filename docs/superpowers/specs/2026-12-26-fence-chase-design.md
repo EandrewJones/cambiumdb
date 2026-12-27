@@ -57,13 +57,16 @@ contiguous) and conditional puts on another key are not offered by S3.
 | `Balanced` (default) | 4 |
 | `CostFirst` | 16 |
 
-Safe range 1 to 64; 0 is rejected by config validation. Doc comment in the usual Unit /
+Safe range 1 to 64; N is a `NonZeroU32`, so 0 is unrepresentable. Doc comment in the usual Unit /
 Default / Safe range / Trades form.
 
-**Check.** When the owner issues the first put of a batch whose number (`batch_counter`) is a
-multiple of N, it also sends `Get epoch/<e+1>` with a new purpose `CheckSuccessor(Epoch)`.
+**Check.** When the owner issues the first put of a batch whose count since the last check
+(`since_check`, reset each time Serving starts) reaches N, it also sends `Get epoch/<e+1>` with a new purpose `CheckSuccessor(Epoch)`.
 `e+1` is the only key to watch: every claim takes the listed maximum plus one, and ours is the
-maximum until someone claims after it. The GET goes out beside the put, so it adds no latency.
+maximum until someone claims after it. The GET goes out beside the put, but the check gates the next freeze, so
+a checked batch can add up to one GET round trip of latency.
+
+*Amended during implementation:* the three statements above (`NonZeroU32`, `since_check`, the gate's latency) match what shipped.
 
 **Responses.**
 - *Absent:* nothing happens.
